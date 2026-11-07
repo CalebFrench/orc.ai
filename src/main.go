@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 )
@@ -131,10 +132,31 @@ func serve(cfgPath string) {
 	// where it landed.
 	go serveMailbox(ctx, cfg, cfg.Mailbox.Active, submissions)
 
-	log.Printf("Watching %s (max %d run(s) at once, %d agent(s) configured)",
-		cfg.Mailbox.Active, max(cfg.Agent.Max, 1), len(cfg.Agents))
+	log.Printf("Watching %s (max runs at once per agent: %s)",
+		cfg.Mailbox.Active, agentSlots(cfg))
 
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
+}
+
+// agentSlots is the startup log's one statement of concurrency: what each agent
+// may run at once. agent.max is deliberately left out - it is not enforced, so
+// saying it would be advertising a limit the server does not keep.
+func agentSlots(cfg *OrcAiConfig) string {
+	if len(cfg.Agents) == 0 {
+		return "none configured"
+	}
+
+	names := make([]string, 0, len(cfg.Agents))
+	for name := range cfg.Agents {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		parts = append(parts, fmt.Sprintf("%s: %d", name, cfg.Agents[name].Max))
+	}
+	return strings.Join(parts, ", ")
 }

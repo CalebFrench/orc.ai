@@ -32,7 +32,8 @@ func newAgentServer(cfg *OrcAiConfig, run string, submissions *submissions) *mcp
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "SubmitResults",
 		Description: "Submit the results of this task stage. They are appended to the task " +
-			"file; nothing already there is changed.",
+			"file; nothing already there is changed. Your run identifies you and the task, so " +
+			"results is the only argument.",
 	}, submitResultsHandler(cfg, run, submissions))
 
 	return server

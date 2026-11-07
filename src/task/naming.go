@@ -11,16 +11,24 @@ import (
 )
 
 // A task id is its name plus the uniqueness suffix, as in deploy-1a4b3c4d, and a
-// task file is <task id>.md. Suffixes may follow: a task is only eligible when the
-// file is plainly <task id>.md, because .draft means a person is still writing it,
-// .frozen means its contents are being edited, .wip means an agent is running it,
-// and .log is a run's output rather than a task.
+// task file is <task id>.<ext>, where <ext> is one of a configured list of
+// extensions (mailbox.taskExt, default .md). State suffixes may follow: a task is
+// only eligible when the file is plainly <task id>.<ext>, because .draft means a
+// person is still writing it, .frozen means its contents are being edited, .wip
+// means an agent is running it, and .log is a run's output rather than a task.
+//
+// Eligibility is by extension, not by exclusion: a file the mailbox did not name
+// with an accepted extension is nobody else's, and the watcher must not claim it.
+// That is what IsTask answers, and the extension list belongs to the caller, so
+// the same list drives the watcher, the CLI and Resolve: they all agree about
+// what a task file is.
 //
 // .frozen and .wip are mutually exclusive. A file is either being written or being
 // worked, never both, so the name alone answers "can I act on this" either way.
 //
 // A run id is something else again: one per agent attempt, unrelated to the file's
-// name, recorded in the header's run field.
+// name, recorded in the header's run field. In a name in progress it sits between
+// the task id and the extension, as in <task id>.<run id>.md.wip.
 const (
 	MarkdownSuffix = ".md"
 	DraftSuffix    = ".draft"
@@ -28,6 +36,69 @@ const (
 	WIPSuffix      = ".wip"
 	LogSuffix      = ".log"
 )
+
+// stateSuffixes are the claim states a name can carry on top of the task
+// extension; what each one means is in the package comment.
+var stateSuffixes = []string{DraftSuffix, FrozenSuffix, WIPSuffix, LogSuffix}
+
+// stripState removes every state suffix a name carries. They never stack, so one
+// trim each is the whole of it.
+func stripState(base string) string {
+	for _, s := range stateSuffixes {
+		base = strings.TrimSuffix(base, s)
+	}
+	return base
+}
+
+// Plain reports whether name is a task file with nothing on it: it ends in one
+// of the accepted extensions and in no state suffix. This is the only shape the
+// watcher may claim, and the caller's extensions are what it tests against. A
+// .md.draft is still being written, a .md.frozen is mid-transfer, a .md.wip is
+// running and a .md.log is a run's output: all ours, and none of them starts
+// anything.
+func Plain(name string, exts []string) bool {
+	base := strings.ToLower(filepath.Base(name))
+	return endsInAccepted(base, exts)
+}
+
+// IsTask reports whether name is a task file for the extensions exts: its name,
+// once the state suffixes are removed, ends with one of them. This is the
+// ownership rule - what a ticket is, whatever state it is in - and the one the
+// CLI and Resolve filter through, so both agree with the watcher about what a
+// task file is. State suffixes still mean nothing may start, which is Plain.
+func IsTask(name string, exts []string) bool {
+	return endsInAccepted(stripState(strings.ToLower(filepath.Base(name))), exts)
+}
+
+// endsInAccepted says whether a lowercased, state-free name ends in one of the
+// accepted extensions. A name that is nothing but the extension is not a task,
+// and matching is case-insensitive because the caller lowercases first.
+func endsInAccepted(base string, exts []string) bool {
+	for _, ext := range exts {
+		ext = strings.ToLower(ext)
+		if len(base) > len(ext) && strings.HasSuffix(base, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// ExtOf is the extension a name carries, from exts, or "" for a file the mailbox
+// does not own. The test is: strip the state suffixes, then require the remainder
+// to end with an accepted extension. deploy-1a4b3c4d.9f2c1a7b3d4e.md.wip and
+// build-1a4b3c4d.task both qualify for [.md, .task]; notes.txt, .orc.lock,
+// #deploy.md# and deploy.md.swp do not, because what is left over does not end in
+// an accepted extension at all.
+func ExtOf(path string, exts []string) string {
+	base := stripState(strings.ToLower(filepath.Base(path)))
+	for _, ext := range exts {
+		ext = strings.ToLower(ext)
+		if len(base) > len(ext) && strings.HasSuffix(base, ext) {
+			return ext
+		}
+	}
+	return ""
+}
 
 // The task directories themselves come from config (mailbox.blocked,
 // .active, .complete) and are not related to each other by path.
@@ -59,12 +130,12 @@ func NewRunID() (string, error) {
 // RunFromName is the run id a filename carries, or "" when the name has none,
 // which is every file with no run behind it. A frozen file being claimed already
 // carries the id it is about to run under, so one listing pattern finds a run in
-// either name. It reads the name only; nothing is opened.
-func RunFromName(path string) string {
-	base := filepath.Base(path)
-	base = strings.TrimSuffix(base, FrozenSuffix)
-	base = strings.TrimSuffix(base, WIPSuffix)
-	base = strings.TrimSuffix(base, MarkdownSuffix)
+// either name. It reads the name only; nothing is opened. The run id sits
+// between the task id and the extension, so state suffixes and an accepted
+// extension are off it before the name is read.
+func RunFromName(path string, exts []string) string {
+	base := stripState(filepath.Base(path))
+	base = strings.TrimSuffix(base, ExtOf(base, exts))
 
 	run := runPart.FindString(base)
 	if run == "" {
@@ -87,33 +158,31 @@ func Slug(name string) (string, error) {
 }
 
 // Stem is the task id a filename stands for - name and uniqueness suffix both -
-// with .md, any state suffix, and any run id removed, so that <task id>.md,
-// .md.draft, .md.wip, .md.log and the in progress <task id>.<run id>.md.wip all
-// give <task id>.
-func Stem(path string) string {
-	base := filepath.Base(path)
-	base = strings.TrimSuffix(base, DraftSuffix)
-	base = strings.TrimSuffix(base, FrozenSuffix)
-	base = strings.TrimSuffix(base, WIPSuffix)
-	base = strings.TrimSuffix(base, LogSuffix)
-	base = strings.TrimSuffix(base, MarkdownSuffix)
+// with any accepted extension, any state suffix, and any run id removed, so that
+// <task id>.md, .md.draft, .md.wip, .md.log, <task id>.task and the in progress
+// <task id>.<run id>.md.wip all give <task id>.
+func Stem(path string, exts []string) string {
+	base := stripState(filepath.Base(path))
+	base = strings.TrimSuffix(base, ExtOf(base, exts))
 	return strings.TrimSuffix(base, runPart.FindString(base))
 }
 
 // Resolve finds the file in dir that ref points at. A ref matches the whole
 // task id, or the task name - the task id without its uniqueness suffix - when
-// only one file there shares that name. It does not look in subdirectories.
+// only one file there shares that name. It does not look in subdirectories, and
+// it sees only task files: a name that carries none of the extensions exts is
+// not a ticket to point at, whatever else sits in the directory.
 //
 // Frozen files are invisible: that name means someone is mid-edit, so it is not
 // yet a task anyone may pick up, and offering it would hand a caller a file that
 // is about to change name.
-func Resolve(dir, ref string) (string, error) {
+func Resolve(dir, ref string, exts []string) (string, error) {
 	// Reject paths before Stem, which would silently take the basename, then match
 	// on the slug so "login crash" finds login-crash-<hex>.
 	if strings.ContainsAny(ref, `/\`) {
 		return "", fmt.Errorf("no task matches %q: not a task name", ref)
 	}
-	want, err := Slug(Stem(ref))
+	want, err := Slug(Stem(ref, exts))
 	if err != nil {
 		return "", fmt.Errorf("no task matches %q: %w", ref, err)
 	}
@@ -131,8 +200,11 @@ func Resolve(dir, ref string) (string, error) {
 		if entry.IsDir() || strings.HasSuffix(entry.Name(), FrozenSuffix) {
 			continue
 		}
+		if !IsTask(entry.Name(), exts) {
+			continue // not a task file for this mailbox; nothing to resolve to
+		}
 		path := filepath.Join(dir, entry.Name())
-		stem := Stem(entry.Name())
+		stem := Stem(entry.Name(), exts)
 
 		switch {
 		case stem == want:

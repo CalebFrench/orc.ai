@@ -7,6 +7,12 @@
 agent:
   logDir: ./logs
 
+docker:
+  image: orc-ai:latest
+  # The router, as a container reaches it. Asked at startup for the models it has
+  # loaded, and the answer becomes the catalog pi reads as models.json.
+  modelBaseURL: http://192.168.1.77:8192
+
 agents:
   coder:
     provider: llama.cpp

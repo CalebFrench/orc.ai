@@ -22,11 +22,12 @@ var defaultPromptTemplate string
 // work back. agent.submitInstructions replaces it.
 const defaultSubmitInstructions = `## Submitting results
 
-When you are done, call the SubmitResults tool exactly once:
+When you are done, call the SubmitResults tool exactly once, with one argument:
 
-  agent:   your own agent name
-  taskId:  the id attribute of the <task> tag above
   results: what you did, what you found, and what the next agent needs to know
+
+You do not say who you are or which task this is. The orchestrator knows both from
+the run you were started with, and files your results under that task alone.
 
 Write results as markdown, and never write a line of three dashes yourself: the
 orchestrator uses --- to separate one submission from the next, and it adds the
@@ -35,10 +36,7 @@ answer; calling the tool a second time is refused.
 
 Your results are appended to the task file, which is how the next stage reads
 them. Do not edit that file yourself, and do not put your work in a file of your
-own. If you cannot finish, still call SubmitResults and say why in results.
-
-The orchestrator knows which task you are running and checks taskId against it, so a
-submission aimed at another task is refused rather than filed somewhere else.`
+own. If you cannot finish, still call SubmitResults and say why in results.`
 
 // PromptTask is the task as a prompt template sees it, under .Task.
 type PromptTask struct {
@@ -71,7 +69,7 @@ func renderPrompt(cfg *OrcAiConfig, agent AgentSpec, path string) (string, error
 
 	id := header.ID
 	if id == "" {
-		id = task.Stem(path)
+		id = task.Stem(path, cfg.Mailbox.TaskExt)
 	}
 
 	c := *cfg // shallow: the agents map is only ever read

@@ -211,6 +211,42 @@ func TestBothFilesAreOptional(t *testing.T) {
 	}
 }
 
+// taskExt has a default like the directories do, and entries are normalized to
+// a lowercase dotted form, so [md, .TASK] and [.md, .task] mean the same thing.
+func TestTaskExtDefaultsAndNormalizes(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Chdir(t.TempDir())
+
+	cfg, err := loadConfig("")
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if len(cfg.Mailbox.TaskExt) != 1 || cfg.Mailbox.TaskExt[0] != ".md" {
+		t.Errorf("mailbox.taskExt = %v, want the default [.md]", cfg.Mailbox.TaskExt)
+	}
+
+	writeLocal(t, "mailbox:\n  taskExt: [md, .TASK]\n")
+	cfg, err = loadConfig("")
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if len(cfg.Mailbox.TaskExt) != 2 || cfg.Mailbox.TaskExt[0] != ".md" || cfg.Mailbox.TaskExt[1] != ".task" {
+		t.Errorf("mailbox.taskExt = %v, want [.md, .task]", cfg.Mailbox.TaskExt)
+	}
+}
+
+// An explicitly empty list is a mailbox that accepts no tasks at all, which is
+// never what anyone means and would fail silently, so it is refused at load time.
+func TestTaskExtExplicitlyEmptyIsRefused(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	writeLocal(t, "mailbox:\n  taskExt: []\n")
+
+	_, err := loadConfig("")
+	if err == nil || !strings.Contains(err.Error(), "mailbox.taskExt") {
+		t.Errorf("err = %v, want it to say an empty taskExt is refused", err)
+	}
+}
+
 // A file named with -config has to exist, in either layer.
 func TestNamedConfigMustExist(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())

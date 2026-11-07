@@ -15,9 +15,13 @@ import (
 // for a person, active is the watched directory holding queued work, the .wip
 // suffix on a file there means an agent is running it, and complete is finished.
 type Header struct {
-	// ID is the work item's identity, unchanged across every hop, and survives
-	// the .wip rename. It is what SubmitResults reports as taskId. Seeded from
-	// the filename stem when a file arrives without one.
+	// ID is the work item's identity, minted once by task new and never changed, so
+	// it says the same thing in the frontmatter and in the file name. Nothing reads it
+	// to decide where work goes - the file name is what the pipeline resolves, claims
+	// and logs against, and an agent identifies itself with a run header rather than
+	// with anything in a tool call - but it is what a person reading the file, or a
+	// log line quoted back at them, recognizes. task send settles it: taken from the
+	// name when absent, and refused when it disagrees with the name.
 	ID string `yaml:"id"`
 
 	// Agent names who runs this file next. Whoever re-drops the file into the

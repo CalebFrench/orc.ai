@@ -111,13 +111,14 @@ func serve(cfgPath string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Printf("MCP server listening @%s/mcp", ln.Addr())
+	log.Printf("MCP server listening @%s/mcp", srv.Addr)
 
 	go shutdownOnSignal(ctx, srv)
 
-	// The active directory holds every queued and in-flight task: a bare <task id>.md
-	// there is eligible for an agent, <task id>.<run id>.md.wip means one is running
-	// it now.
+	// The active directory holds every queued and in-flight task: a bare <task
+	// id>.<ext> there is eligible for an agent, <task id>.<run id>.<ext>.wip means
+	// one is running it now, and anything that is not a task file at all is left
+	// where it landed.
 	go serveMailbox(ctx, cfg, cfg.Mailbox.Active, submissions)
 
 	log.Printf("Watching %s (max %d run(s) at once, %d agent(s) configured)",

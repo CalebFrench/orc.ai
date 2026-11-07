@@ -26,7 +26,8 @@ import (
 // to it, so the only writing that happens in the open is an agent's single
 // submission.
 func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string, submissions *submissions, taskPath string) {
-	id := task.Stem(taskPath)
+	exts := cfg.Mailbox.TaskExt
+	id := task.Stem(taskPath, exts)
 	defer submissions.release(run)
 
 	prompt, err := renderPrompt(cfg, agent, taskPath)
@@ -92,7 +93,7 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	// route - frozen first, because the attempt is about to be written into it.
 	// Handing off straight to another agent isn't implemented, so every finished
 	// task waits there, whether it worked or not.
-	frozen, err := freeze(taskPath, cfg.Mailbox.Blocked, "")
+	frozen, err := freeze(taskPath, cfg.Mailbox.Blocked, "", exts)
 	if err != nil {
 		log.Printf("agent[%s]: %v", id, err)
 		return
@@ -113,7 +114,7 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 		log.Printf("agent[%s]: history: %v", id, err)
 	}
 
-	to, err := unfreeze(frozen, plainName(frozen))
+	to, err := unfreeze(frozen, plainName(frozen, exts))
 	if err != nil {
 		log.Printf("agent[%s]: %v", id, err)
 		return
@@ -125,7 +126,7 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 // the file cannot be read or parsed, names no agent, or names one that isn't
 // configured; the reason is logged either way.
 func taskAgent(cfg *OrcAiConfig, taskPath string) (AgentSpec, bool) {
-	id := task.Stem(taskPath)
+	id := task.Stem(taskPath, cfg.Mailbox.TaskExt)
 
 	data, err := os.ReadFile(taskPath)
 	if err != nil {

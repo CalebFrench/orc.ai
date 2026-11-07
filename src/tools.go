@@ -9,13 +9,17 @@ import (
 	"os"
 	"strings"
 
-	"github.com/CalebFrench/task"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// submitResultsIn is the whole of the tool: results, and nothing else. The run
+// header says which run is calling, that run's <task id>.<run id>.md.wip file says
+// which task it is, and that file's header says which agent it was routed to, so
+// there is no identity left for a model to mistype and no argument left for it to
+// be refused over.
+//
+// This is the only reason the header exists.
 type submitResultsIn struct {
-	Agent   string `json:"agent" jsonschema:"the name of the agent calling this tool"`
-	TaskId  string `json:"taskId" jsonschema:"the id attribute of the <task> tag you were given"`
 	Results string `json:"results" jsonschema:"the results of this task stage, in markdown. Write no line of three dashes: that separates submissions in the task file, and one submission is appended at a time."`
 }
 
@@ -25,9 +29,8 @@ type submitResultsOut struct {
 }
 
 // submitResultsHandler builds the SubmitResults handler for one run, whose id
-// arrived on the request header. The task is decided by that id, not by what the
-// model types: taskId stays as a cross-check, so an agent confusing two tickets
-// shows up as a refused call instead of a paragraph in someone else's file.
+// arrived on the request header. That header is the only identification the call
+// carries, and it is enough: from the run id come the task and the agent.
 //
 // Appending is the whole contract. A submission can add to the log a task carries
 // and nothing more.
@@ -55,16 +58,6 @@ func submitResults(cfg *OrcAiConfig, run string, submissions *submissions, in su
 		return "", fmt.Errorf("submit: %w", err)
 	}
 
-	// The run picked the task from its name; taskId only has to point at the same
-	// file. A name or a filename is fine, another task is not, and a refusal does
-	// not use up the run's one submission.
-	id := task.Stem(path)
-	if want := strings.TrimSpace(in.TaskId); want != "" && want != id {
-		if got, err := task.Resolve(cfg.Mailbox.Active, want); err != nil || got != path {
-			return "", fmt.Errorf("submit: %s was called with taskId %q, but this run is %s", run, want, id)
-		}
-	}
-
 	if strings.TrimSpace(in.Results) == "" {
 		return "", fmt.Errorf("submit: %s results are empty; say what happened, even if it is that the work could not be done", run)
 	}
@@ -75,11 +68,13 @@ func submitResults(cfg *OrcAiConfig, run string, submissions *submissions, in su
 		return "", fmt.Errorf("submit: %s already submitted results; a run gets one", run)
 	}
 
-	// The heading names the agent the task was routed to, from the file's own
-	// header, so the block is attributable even when a model misnames itself.
+	// The heading names the agent from the in-flight file, which is the one written
+	// when the run claimed it. A task in flight that names no agent has been
+	// rewritten under us, and a submission filed under a blank name is worse than no
+	// submission at all.
 	agent := strings.TrimSpace(header.Agent)
 	if agent == "" {
-		agent = strings.TrimSpace(in.Agent)
+		return "", fmt.Errorf("submit: %s is running %s, which names no agent; refusing to file results nobody owns", run, path)
 	}
 
 	if err := appendResults(path, agent, run, in.Results); err != nil {

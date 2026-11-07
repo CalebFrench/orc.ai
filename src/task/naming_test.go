@@ -36,23 +36,118 @@ func TestSlug(t *testing.T) {
 	}
 }
 
+var mdExt = []string{".md"}
+var mdAndTask = []string{".md", ".task"}
+
 func TestStem(t *testing.T) {
 	tests := []struct {
 		in   string
+		exts []string
 		want string
 	}{
-		{"login-crash-a3f19c2b.md", "login-crash-a3f19c2b"},
-		{"login-crash-a3f19c2b.md.draft", "login-crash-a3f19c2b"},
-		{"login-crash-a3f19c2b.md.wip", "login-crash-a3f19c2b"},
-		{"login-crash-a3f19c2b.md.frozen", "login-crash-a3f19c2b"},
-		{"login-crash-a3f19c2b.md.log", "login-crash-a3f19c2b"},
-		{filepath.Join("tickets", "blocked", "t-1.md.draft"), "t-1"},
-		{"no-suffix", "no-suffix"},
+		{"login-crash-a3f19c2b.md", mdExt, "login-crash-a3f19c2b"},
+		{"login-crash-a3f19c2b.md.draft", mdExt, "login-crash-a3f19c2b"},
+		{"login-crash-a3f19c2b.md.wip", mdExt, "login-crash-a3f19c2b"},
+		{"login-crash-a3f19c2b.md.frozen", mdExt, "login-crash-a3f19c2b"},
+		{"login-crash-a3f19c2b.md.log", mdExt, "login-crash-a3f19c2b"},
+		{filepath.Join("tickets", "blocked", "t-1.md.draft"), mdExt, "t-1"},
+		{"no-suffix", mdExt, "no-suffix"},
+		{"build-1ae4cd69.task", mdAndTask, "build-1ae4cd69"},
+		{"build-1ae4cd69.9f2c1a7b3d4e.task.wip", mdAndTask, "build-1ae4cd69"},
 	}
 
 	for _, tt := range tests {
-		if got := Stem(tt.in); got != tt.want {
+		if got := Stem(tt.in, tt.exts); got != tt.want {
 			t.Errorf("Stem(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+// A task file is one whose name, once the state suffixes are off it, ends in an
+// accepted extension - everything else in the mailbox is somebody else's file and
+// has to stay untouched.
+func TestIsTask(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		exts []string
+		want bool
+	}{
+		{"deploy-1ae4cd69.md", mdExt, true},
+		{"deploy-1ae4cd69.md.draft", mdExt, true},
+		{"deploy-1ae4cd69.md.wip", mdExt, true},
+		{"deploy-1ae4cd69.md.frozen", mdExt, true},
+		{"deploy-1ae4cd69.md.log", mdExt, true},
+		{"deploy-1ae4cd69.a1b2c3d4e5f6.md.wip", mdExt, true}, // run id in flight
+
+		// Foreign files that used to get claimed because nothing rejected them.
+		{"notes.txt", mdExt, false},
+		{"README", mdExt, false},
+		{".orc.lock", mdExt, false},
+
+		// An editor's own files: after the state suffixes the names do not end in
+		// an accepted extension.
+		{"#deploy.md#", mdExt, false},
+		{"deploy.md.swp", mdExt, false},
+
+		// A name that is nothing but the extension is not a task.
+		{".md", mdExt, false},
+
+		// Matching is case-insensitive.
+		{"DEPLOY-1AE4CD69.MD.DRAFT", mdExt, true},
+
+		// A second extension, once configured, is a task file too.
+		{"build-1ae4cd69.task", mdAndTask, true},
+		{"build-1ae4cd69.task.wip", mdAndTask, true},
+		{"build-1ae4cd69.task", mdExt, false}, // ...but not with the default list
+	} {
+		if got := IsTask(tt.name, tt.exts); got != tt.want {
+			t.Errorf("IsTask(%q) = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+// Plain is the claim rule: the task file with nothing on it. The state-suffixed
+// shapes are all ours, and IsTask says so, but none of them starts anything.
+func TestPlain(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		exts []string
+		want bool
+	}{
+		{"deploy-1ae4cd69.md", mdExt, true},
+		{"build-1ae4cd69.task", mdAndTask, true},
+		{"DEPLOY-1AE4CD69.MD", mdExt, true},
+		{"deploy-1ae4cd69.md.draft", mdExt, false},
+		{"deploy-1ae4cd69.md.wip", mdExt, false},
+		{"deploy-1ae4cd69.md.frozen", mdExt, false},
+		{"deploy-1ae4cd69.md.log", mdExt, false},
+		{"build-1ae4cd69.task.wip", mdAndTask, false},
+		{"notes.txt", mdAndTask, false},
+		{".orc.lock", mdExt, false},
+		{"#deploy.md#", mdExt, false},
+		{"deploy.md.swp", mdAndTask, false},
+		{".md", mdExt, false},
+	} {
+		if got := Plain(tt.name, tt.exts); got != tt.want {
+			t.Errorf("Plain(%q) = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestExtOf(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		exts []string
+		want string
+	}{
+		{"deploy-1ae4cd69.md.draft", mdExt, ".md"},
+		{"deploy-1ae4cd69.a1b2c3d4e5f6.md.wip", mdExt, ".md"},
+		{"build-1ae4cd69.task", mdAndTask, ".task"},
+		{"notes.txt", mdAndTask, ""},
+		{"deploy.md.swp", mdAndTask, ""},
+	} {
+		if got := ExtOf(tt.name, tt.exts); got != tt.want {
+			t.Errorf("ExtOf(%q) = %q, want %q", tt.name, got, tt.want)
 		}
 	}
 }
@@ -63,7 +158,11 @@ func TestResolve(t *testing.T) {
 		"login-crash-11111111.md",
 		"login-crash-22222222.md",
 		"deploy-33333333.md",
+		"build-44444444.task",
 		"notes.md.draft",
+		"notes.txt",
+		"deploy.md.swp",
+		"parked-55555555.md.frozen",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("x\n"), 0o644); err != nil {
 			t.Fatal(err)
@@ -72,20 +171,33 @@ func TestResolve(t *testing.T) {
 
 	tests := []struct {
 		ref     string
+		exts    []string
 		want    string // "" means expect an error
 		wantErr string
 	}{
-		{ref: "deploy-33333333", want: "deploy-33333333.md"},
-		{ref: "deploy", want: "deploy-33333333.md"}, // by name
-		{ref: "notes", want: "notes.md.draft"},      // state suffix included
-		{ref: "login-crash-22222222", want: "login-crash-22222222.md"},
-		{ref: "login crash", wantErr: "ambiguous"}, // two tasks share the name
-		{ref: "nope", wantErr: "no task"},
-		{ref: "a/b", wantErr: "not a task name"},
+		{ref: "deploy-33333333", exts: mdExt, want: "deploy-33333333.md"},
+		{ref: "deploy", exts: mdExt, want: "deploy-33333333.md"}, // by name
+		{ref: "notes", exts: mdExt, want: "notes.md.draft"},      // state suffix included
+		{ref: "login-crash-22222222", exts: mdExt, want: "login-crash-22222222.md"},
+		{ref: "login crash", exts: mdExt, wantErr: "ambiguous"}, // two tasks share the name
+		{ref: "nope", exts: mdExt, wantErr: "no task"},
+		{ref: "a/b", exts: mdExt, wantErr: "not a task name"},
+
+		// A second extension, once configured, is findable the same way.
+		{ref: "build-44444444", exts: mdAndTask, want: "build-44444444.task"},
+		{ref: "build", exts: mdAndTask, want: "build-44444444.task"}, // by name
+		{ref: "build", exts: mdExt, wantErr: "no task"},              // not with the default list
+
+		// Foreign files are not tickets, whatever they are called.
+		{ref: "notes.txt", exts: mdAndTask, wantErr: "no task"},
+		{ref: "deploy.md.swp", exts: mdAndTask, wantErr: "no task"},
+
+		// Frozen files stay invisible, in either extension.
+		{ref: "parked-55555555", exts: mdExt, wantErr: "no task"},
 	}
 
 	for _, tt := range tests {
-		got, err := Resolve(dir, tt.ref)
+		got, err := Resolve(dir, tt.ref, tt.exts)
 		switch {
 		case tt.wantErr != "":
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
@@ -105,19 +217,28 @@ func TestStemAndRunFromName(t *testing.T) {
 	const id = "deploy-1a4b3c4d"
 	const run = "9f2c1a7b3d4e"
 
-	for _, tt := range []struct{ path, stem, run string }{
-		{id + ".md", id, ""},
-		{id + ".md.draft", id, ""},
-		{id + ".md.wip", id, ""},
-		{id + ".md.log", id, ""},
-		{id + "." + run + ".md.frozen", id, run}, // claimed, not yet running
-		{id + "." + run + ".md.wip", id, run},
-		{id + "." + run + ".md", id, run},
+	for _, tt := range []struct {
+		path string
+		exts []string
+		stem string
+		run  string
+	}{
+		{id + ".md", mdExt, id, ""},
+		{id + ".md.draft", mdExt, id, ""},
+		{id + ".md.wip", mdExt, id, ""},
+		{id + ".md.log", mdExt, id, ""},
+		{id + "." + run + ".md.frozen", mdExt, id, run}, // claimed, not yet running
+		{id + "." + run + ".md.wip", mdExt, id, run},
+		{id + "." + run + ".md", mdExt, id, run},
+		// The run id sits before the extension, so a second extension reads the
+		// same.
+		{id + ".task", mdAndTask, id, ""},
+		{id + "." + run + ".task.wip", mdAndTask, id, run},
 	} {
-		if got := Stem(tt.path); got != tt.stem {
+		if got := Stem(tt.path, tt.exts); got != tt.stem {
 			t.Errorf("Stem(%q) = %q, want %q", tt.path, got, tt.stem)
 		}
-		if got := RunFromName(tt.path); got != tt.run {
+		if got := RunFromName(tt.path, tt.exts); got != tt.run {
 			t.Errorf("RunFromName(%q) = %q, want %q", tt.path, got, tt.run)
 		}
 	}
@@ -125,7 +246,7 @@ func TestStemAndRunFromName(t *testing.T) {
 	// Only a dot followed by twelve hex is a run id, so an ordinary name that
 	// happens to end in hex characters keeps reading as a task id.
 	for _, notRun := range []string{"notes-deadbeefbeef.md", "notes.md", "notes.Xf2c1a7b3d4.md", "notes.deadbeefbeefg.md"} {
-		if got := RunFromName(notRun); got != "" {
+		if got := RunFromName(notRun, mdExt); got != "" {
 			t.Errorf("RunFromName(%q) = %q, want nothing", notRun, got)
 		}
 	}

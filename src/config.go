@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/CalebFrench/task"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -101,6 +102,14 @@ type OrcAiConfig struct {
 		Active   string        `yaml:"active"`
 		Complete string        `yaml:"complete"`
 		Debounce time.Duration `yaml:"debounce"`
+
+		// TaskExt is the list of extensions a task file may carry, as in
+		// mailbox.taskExt: a file is a task only if its name, once the state
+		// suffixes are removed, ends in one of these. Unset defaults to [.md]; an
+		// explicitly empty list is refused, because a mailbox that accepts nothing
+		// is never what anyone means, and it would fail silently. resolvePaths
+		// normalizes each entry to a lowercase dotted form.
+		TaskExt []string `yaml:"taskExt"`
 	} `yaml:"mailbox"`
 }
 
@@ -242,6 +251,26 @@ func (c *OrcAiConfig) resolvePaths() error {
 		return errors.New("config: mailbox.active must be set")
 	case c.Mailbox.Blocked == c.Mailbox.Active:
 		return errors.New("config: mailbox.blocked and mailbox.active must be different directories")
+	}
+
+	// Unset means the default; an explicitly empty list is a mailbox that accepts
+	// no tasks at all, which is never what anyone means, and it would fail
+	// silently - a warning a person would never read - so it is refused.
+	switch {
+	case c.Mailbox.TaskExt == nil:
+		c.Mailbox.TaskExt = []string{task.MarkdownSuffix}
+	case len(c.Mailbox.TaskExt) == 0:
+		return errors.New("config: mailbox.taskExt must not be empty: no extension means no task is ever claimed")
+	}
+	for i, ext := range c.Mailbox.TaskExt {
+		ext = strings.ToLower(strings.TrimSpace(ext))
+		if ext == "" {
+			return errors.New("config: mailbox.taskExt contains an empty entry")
+		}
+		if !strings.HasPrefix(ext, ".") {
+			ext = "." + ext
+		}
+		c.Mailbox.TaskExt[i] = ext
 	}
 	return nil
 }

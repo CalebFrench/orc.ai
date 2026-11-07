@@ -40,7 +40,7 @@ func submitFixture(t *testing.T) (*OrcAiConfig, string, string, *submissions) {
 		t.Fatalf("write task: %v", err)
 	}
 
-	if parked, err = moveTask(parked, cfg.Mailbox.Active); err != nil {
+	if parked, err = moveTask(parked, cfg.Mailbox.Active, cfg.Mailbox.TaskExt); err != nil {
 		t.Fatalf("moveTask: %v", err)
 	}
 
@@ -49,7 +49,7 @@ func submitFixture(t *testing.T) (*OrcAiConfig, string, string, *submissions) {
 		t.Fatalf("NewRunID: %v", err)
 	}
 
-	frozen, err := freeze(parked, cfg.Mailbox.Active, run)
+	frozen, err := freeze(parked, cfg.Mailbox.Active, run, cfg.Mailbox.TaskExt)
 	if err != nil {
 		t.Fatalf("freeze: %v", err)
 	}
@@ -87,8 +87,6 @@ func TestSubmitResultsAppends(t *testing.T) {
 	}
 
 	out := call(t, cfg, run, submissions, submitResultsIn{
-		Agent:   "planner",
-		TaskId:  submitID,
 		Results: "Restarted auth. Root cause: an expired token.",
 	})
 	if !out.Success || out.Error != "" {
@@ -111,7 +109,7 @@ func TestSubmitResultsAppends(t *testing.T) {
 	// A run gets one submission, so a second call changes nothing. Note "\n---\n"
 	// also matches the closing frontmatter fence, so the checks below are about the
 	// submissions themselves.
-	out = call(t, cfg, run, submissions, submitResultsIn{Agent: "planner", TaskId: submitID, Results: "Actually, one more thing."})
+	out = call(t, cfg, run, submissions, submitResultsIn{Results: "Actually, one more thing."})
 	if out.Success || !strings.Contains(out.Error, "a run gets one") {
 		t.Errorf("second submit should be refused: %+v", out)
 	}
@@ -143,7 +141,7 @@ func TestSubmitResultsRunIdentification(t *testing.T) {
 	t.Run("no run id at all", func(t *testing.T) {
 		cfg, path, _, submissions := submitFixture(t)
 
-		out := call(t, cfg, "", submissions, submitResultsIn{Agent: "planner", TaskId: submitID, Results: "done"})
+		out := call(t, cfg, "", submissions, submitResultsIn{Results: "done"})
 		if out.Success || !strings.Contains(out.Error, "no run id") {
 			t.Errorf("out = %+v", out)
 		}
@@ -155,11 +153,11 @@ func TestSubmitResultsRunIdentification(t *testing.T) {
 
 		// The container exited and the file went back to blocked, the way the
 		// runner does it.
-		if _, err := moveTask(path, cfg.Mailbox.Blocked); err != nil {
+		if _, err := moveTask(path, cfg.Mailbox.Blocked, cfg.Mailbox.TaskExt); err != nil {
 			t.Fatalf("moveTask: %v", err)
 		}
 
-		out := call(t, cfg, run, submissions, submitResultsIn{Agent: "planner", TaskId: submitID, Results: "done"})
+		out := call(t, cfg, run, submissions, submitResultsIn{Results: "done"})
 		if out.Success || !strings.Contains(out.Error, "nothing is running") {
 			t.Errorf("out = %+v", out)
 		}
@@ -170,7 +168,7 @@ func TestSubmitResultsRunIdentification(t *testing.T) {
 	t.Run("the run before this one", func(t *testing.T) {
 		cfg, path, first, submissions := submitFixture(t)
 
-		parked, err := moveTask(path, cfg.Mailbox.Blocked)
+		parked, err := moveTask(path, cfg.Mailbox.Blocked, cfg.Mailbox.TaskExt)
 		if err != nil {
 			t.Fatalf("moveTask: %v", err)
 		}
@@ -182,7 +180,7 @@ func TestSubmitResultsRunIdentification(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewRunID: %v", err)
 		}
-		frozen, err := freeze(parked, cfg.Mailbox.Active, second)
+		frozen, err := freeze(parked, cfg.Mailbox.Active, second, cfg.Mailbox.TaskExt)
 		if err != nil {
 			t.Fatalf("freeze: %v", err)
 		}
@@ -191,13 +189,13 @@ func TestSubmitResultsRunIdentification(t *testing.T) {
 			t.Fatalf("unfreeze: %v", err)
 		}
 
-		out := call(t, cfg, first, submissions, submitResultsIn{Agent: "planner", TaskId: submitID, Results: "done"})
+		out := call(t, cfg, first, submissions, submitResultsIn{Results: "done"})
 		if out.Success || !strings.Contains(out.Error, "nothing is running") {
 			t.Errorf("the finished run should be refused: %+v", out)
 		}
 		assertUnchanged(t, claim)
 
-		out = call(t, cfg, second, submissions, submitResultsIn{Agent: "planner", TaskId: submitID, Results: "done"})
+		out = call(t, cfg, second, submissions, submitResultsIn{Results: "done"})
 		if !out.Success {
 			t.Errorf("the live run should still be able to submit: %+v", out)
 		}
@@ -206,18 +204,29 @@ func TestSubmitResultsRunIdentification(t *testing.T) {
 	t.Run("a run id that was never handed out", func(t *testing.T) {
 		cfg, path, _, submissions := submitFixture(t)
 
-		out := call(t, cfg, "planner:1", submissions, submitResultsIn{Agent: "planner", TaskId: submitID, Results: "done"})
+		out := call(t, cfg, "planner:1", submissions, submitResultsIn{Results: "done"})
 		if out.Success || !strings.Contains(out.Error, "nothing is running") {
 			t.Errorf("out = %+v", out)
 		}
 		assertUnchanged(t, path)
 	})
 
-	t.Run("taskId that disagrees with the run", func(t *testing.T) {
+	// A task in flight that names no agent has been rewritten under us, and results
+	// filed under a blank name are worse than no results.
+	t.Run("a task that lost its agent", func(t *testing.T) {
 		cfg, path, run, submissions := submitFixture(t)
 
-		out := call(t, cfg, run, submissions, submitResultsIn{Agent: "planner", TaskId: "other-task-11111111", Results: "done"})
-		if out.Success || !strings.Contains(out.Error, "this run is "+submitID) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		cleared := strings.Replace(string(data), "agent: planner", "agent:", 1)
+		if err := os.WriteFile(path, []byte(cleared), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+
+		out := call(t, cfg, run, submissions, submitResultsIn{Results: "done"})
+		if out.Success || !strings.Contains(out.Error, "names no agent") {
 			t.Errorf("out = %+v", out)
 		}
 		assertUnchanged(t, path)
@@ -228,7 +237,7 @@ func TestSubmitResultsRefusals(t *testing.T) {
 	t.Run("empty results", func(t *testing.T) {
 		cfg, path, run, submissions := submitFixture(t)
 
-		out := call(t, cfg, run, submissions, submitResultsIn{Agent: "planner", TaskId: submitID, Results: "   \n"})
+		out := call(t, cfg, run, submissions, submitResultsIn{Results: "   \n"})
 		if out.Success || !strings.Contains(out.Error, "empty") {
 			t.Errorf("out = %+v", out)
 		}
@@ -239,7 +248,7 @@ func TestSubmitResultsRefusals(t *testing.T) {
 // mcpSession drives one MCP session against a running server the way an agent
 // container does, with the run id on the header of every request. Returns the
 // result of the tools/call as text.
-func mcpSession(t *testing.T, url, run, taskID, results string) string {
+func mcpSession(t *testing.T, url, run, results string) string {
 	t.Helper()
 
 	post := func(body, sessionID string) (string, http.Header) {
@@ -280,33 +289,9 @@ func mcpSession(t *testing.T, url, run, taskID, results string) string {
 	post(`{"jsonrpc":"2.0","method":"notifications/initialized"}`, sessionID)
 
 	call := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"SubmitResults",`+
-		`"arguments":{"agent":"planner","taskId":%q,"results":%q}}}`, taskID, results)
+		`"arguments":{"results":%q}}}`, results)
 	out, _ := post(call, sessionID)
 	return out
-}
-
-// The id resolves the way the watcher resolves work, so a name, an id or a
-// filename all find the same file. Each needs its own run, since one run submits
-// once.
-func TestSubmitResultsResolvesTheTask(t *testing.T) {
-	for _, ref := range []string{submitID, "login-crash", submitID + ".md"} {
-		t.Run(ref, func(t *testing.T) {
-			cfg, path, run, submissions := submitFixture(t)
-
-			out := call(t, cfg, run, submissions, submitResultsIn{Agent: "planner", TaskId: ref, Results: "done"})
-			if !out.Success {
-				t.Fatalf("ref %q: %+v", ref, out)
-			}
-
-			data, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatalf("read: %v", err)
-			}
-			if want := submitted(run, "done"); !strings.HasSuffix(string(data), want) {
-				t.Errorf("ref %q did not reach the task file:\n%s", ref, data)
-			}
-		})
-	}
 }
 
 // The header is what ties a call to a task, so this goes through the real HTTP
@@ -318,7 +303,7 @@ func TestSubmitOverHTTPCarriesTheRun(t *testing.T) {
 	defer https.Close()
 	url := https.URL + "/mcp"
 
-	out := mcpSession(t, url, run, submitID, "root cause: an expired token")
+	out := mcpSession(t, url, run, "root cause: an expired token")
 	if !strings.Contains(out, `"success":true`) {
 		t.Fatalf("submit over HTTP failed: %s", out)
 	}
@@ -333,7 +318,7 @@ func TestSubmitOverHTTPCarriesTheRun(t *testing.T) {
 
 	// A call that arrives without the header - not from an agent container - is
 	// refused, and writes nothing.
-	out = mcpSession(t, url, "", submitID, "should not land")
+	out = mcpSession(t, url, "", "should not land")
 	if !strings.Contains(out, "no run id") {
 		t.Errorf("a call with no run header should be refused: %s", out)
 	}

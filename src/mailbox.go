@@ -23,10 +23,13 @@ var errCrossDevice = syscall.EXDEV
 
 // serveMailbox runs a container for each task already queued in root - the
 // mailbox's active directory, which holds every queued and in-flight task - and
-// then for each file that arrives afterwards. A bare <task id>.md is eligible for
-// an agent; claiming renames it to <task id>.<run id>.md.wip, which keeps the
-// backlog scan and the watcher from both firing, keeps logs and appends from
-// looking like new work, and puts the run id where a listing can see it.
+// then for each file that arrives afterwards. A bare <task id>.<ext> - ext one of
+// the mailbox's task extensions - is eligible for an agent; anything else in the
+// directory is somebody else's file and is never claimed, mentioned or touched.
+// Claiming renames the file to <task id>.<run id>.<ext>.wip, keeping its own
+// extension, which keeps the backlog scan and the watcher from both firing, keeps
+// logs and appends from looking like new work, and puts the run id where a
+// listing can see it.
 //
 // A claimed task runs on its own goroutine. How many may run at once is set twice
 // over: agent.max across the whole server and agents.<name>.max for the agent the
@@ -53,7 +56,7 @@ func serveMailbox(ctx context.Context, cfg *OrcAiConfig, root string, submission
 			return
 		}
 
-		frozen, err := freeze(path, root, run)
+		frozen, err := freeze(path, root, run, cfg.Mailbox.TaskExt)
 		if err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
 				log.Printf("mailbox: %v", err)
@@ -67,13 +70,15 @@ func serveMailbox(ctx context.Context, cfg *OrcAiConfig, root string, submission
 			// Nothing watches the blocked directory, so this waits for a person
 			// instead of arriving again in a loop. The run id goes out of the name
 			// with it: nothing ran.
-			if _, err := moveTask(frozen, cfg.Mailbox.Blocked); err != nil {
+			if _, err := moveTask(frozen, cfg.Mailbox.Blocked, cfg.Mailbox.TaskExt); err != nil {
 				log.Printf("mailbox: %v", err)
 			}
 			return
 		}
 
-		claimed, err := unfreeze(frozen, task.Stem(frozen)+"."+run+task.MarkdownSuffix+task.WIPSuffix)
+		// The file keeps the extension it arrived with: renaming a .task into a .md
+		// would change its identity out from under it.
+		claimed, err := unfreeze(frozen, task.Stem(frozen, cfg.Mailbox.TaskExt)+"."+run+taskFileExt(frozen, cfg.Mailbox.TaskExt)+task.WIPSuffix)
 		if err != nil {
 			log.Printf("mailbox: %v", err)
 			return
@@ -91,11 +96,11 @@ func serveMailbox(ctx context.Context, cfg *OrcAiConfig, root string, submission
 		}()
 	}
 
-	if err := watcher.Backlog(root, claim); err != nil {
+	opts := watcher.Options{Debounce: cfg.Mailbox.Debounce, Ext: cfg.Mailbox.TaskExt}
+	if err := watcher.Backlog(root, opts, claim); err != nil {
 		log.Printf("mailbox: backlog: %v", err)
 	}
 
-	opts := watcher.Options{Debounce: cfg.Mailbox.Debounce}
 	if err := watcher.Watch(ctx, root, opts, claim); err != nil && !errors.Is(err, context.Canceled) {
 		log.Printf("mailbox: watcher stopped: %v", err)
 	}
@@ -134,10 +139,15 @@ func taskForRun(cfg *OrcAiConfig, token string) (string, task.Header, error) {
 		return "", task.Header{}, fmt.Errorf("nothing is running as %q", token)
 	}
 
-	matches, err := filepath.Glob(filepath.Join(cfg.Mailbox.Active,
-		"*."+token+task.MarkdownSuffix+task.WIPSuffix))
-	if err != nil {
-		return "", task.Header{}, err
+	// One pattern per extension: the file keeps its own through a run, and glob
+	// has no way to say either of them.
+	var matches []string
+	for _, ext := range cfg.Mailbox.TaskExt {
+		m, err := filepath.Glob(filepath.Join(cfg.Mailbox.Active, "*."+token+ext+task.WIPSuffix))
+		if err != nil {
+			return "", task.Header{}, err
+		}
+		matches = append(matches, m...)
 	}
 
 	switch len(matches) {
@@ -234,10 +244,13 @@ func recordHistory(path string, entry task.HistoryEntry) error {
 // run behind it. It is part of the name only while a run owns the file, and Stem
 // drops it again, so a move back out of the pipeline loses it.
 //
+// The file keeps the extension it arrived with: a .task file freezes and unfreezes
+// as a .task, so the name never claims an identity it does not have.
+//
 // .frozen never combines with .wip: the file is either being edited or being worked,
 // and the publish below is what switches one off and the other on.
-func freeze(from, dir, run string) (string, error) {
-	stem := task.Stem(from)
+func freeze(from, dir, run string, exts []string) (string, error) {
+	stem := task.Stem(from, exts)
 	if run != "" {
 		if !task.ValidRunID(run) {
 			return "", fmt.Errorf("%q is not a run id", run)
@@ -245,7 +258,7 @@ func freeze(from, dir, run string) (string, error) {
 		stem += "." + run
 	}
 
-	frozen := filepath.Join(dir, stem+task.MarkdownSuffix+task.FrozenSuffix)
+	frozen := filepath.Join(dir, stem+taskFileExt(from, exts)+task.FrozenSuffix)
 
 	if _, err := os.Stat(frozen); err == nil {
 		return "", fmt.Errorf("%s is already being edited", frozen)
@@ -292,21 +305,32 @@ func unfreeze(frozen, name string) (string, error) {
 	return to, nil
 }
 
+// taskFileExt is the extension a task file has from the mailbox's list, .md when
+// it has none. The none case only happens if a file outlived a config change that
+// stopped accepting its extension, and renaming it to the default keeps the name
+// well formed rather than stranding a <stem>.wip nobody would ever match.
+func taskFileExt(path string, exts []string) string {
+	if ext := task.ExtOf(path, exts); ext != "" {
+		return ext
+	}
+	return task.MarkdownSuffix
+}
+
 // plainName is what a task file is called with nothing on it: .wip, .frozen and the
 // run id are all gone, which is what it means for no agent to own the file.
-func plainName(path string) string {
-	return task.Stem(path) + task.MarkdownSuffix
+func plainName(path string, exts []string) string {
+	return task.Stem(path, exts) + taskFileExt(path, exts)
 }
 
 // moveTask moves a task file into dir under its plain name: frozen on the way in,
 // unfrozen on the way out. Two renames and no way to see it half done. Any claim
 // suffix and any run id on the source is gone from the name it arrives with.
-func moveTask(from, dir string) (string, error) {
-	frozen, err := freeze(from, dir, "")
+func moveTask(from, dir string, exts []string) (string, error) {
+	frozen, err := freeze(from, dir, "", exts)
 	if err != nil {
 		return "", err
 	}
-	return unfreeze(frozen, plainName(frozen))
+	return unfreeze(frozen, plainName(frozen, exts))
 }
 
 // copyFile copies src to dst for the cross-filesystem case in moveTask.

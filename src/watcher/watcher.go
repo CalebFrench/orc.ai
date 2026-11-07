@@ -10,25 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/CalebFrench/task"
 	"github.com/fsnotify/fsnotify"
 )
-
-// Skip reports whether path is ineligible for a run, which is decided purely by
-// suffix: .wip (an agent has it), .draft (a person still has it), .frozen
-// (mid-transfer into the watched directory) and .log (a run's own output) never
-// start anything. Directories are not part of the decision - the caller decides
-// which single directory to watch.
-func Skip(path string) bool {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case task.WIPSuffix, task.DraftSuffix, task.FrozenSuffix, task.LogSuffix:
-		return true
-	}
-	return false
-}
 
 // Options tunes arrival detection.
 type Options struct {
@@ -36,6 +22,14 @@ type Options struct {
 	// arrived, so a slow copy or a burst of events fires exactly once.
 	// Defaults to 500ms.
 	Debounce time.Duration
+
+	// Ext is the list of task file extensions, and the decision is task.Plain:
+	// only a name that ends in one of these, with no state suffix on it, is
+	// reported. A state-suffixed file is ours but not startable, and everything
+	// else - .txt, .swp, editor leftovers, another program's file - is somebody
+	// else's and is never mentioned. An empty list reports nothing, so the caller
+	// hands over the configured one.
+	Ext []string
 }
 
 // Watch reports files appearing under root until ctx is cancelled. Every
@@ -83,7 +77,7 @@ func Watch(ctx context.Context, root string, opts Options, fn func(path string))
 					log.Printf("watch: %v", err)
 				}
 			case ev.Op.Has(fsnotify.Create | fsnotify.Rename | fsnotify.Write):
-				if !Skip(ev.Name) {
+				if task.Plain(filepath.Base(ev.Name), opts.Ext) {
 					changed[ev.Name] = time.Now()
 				}
 			}
@@ -110,9 +104,9 @@ func Watch(ctx context.Context, root string, opts Options, fn func(path string))
 }
 
 // Backlog reports the files already sitting in root, oldest first, using the
-// same eligibility rules as Watch, including files in subdirectories. A missing
-// root is not an error.
-func Backlog(root string, fn func(path string)) error {
+// same eligibility rules as Watch - task.Plain over opts.Ext - including files
+// in subdirectories. A missing root is not an error.
+func Backlog(root string, opts Options, fn func(path string)) error {
 	type found struct {
 		path string
 		mod  time.Time
@@ -132,7 +126,7 @@ func Backlog(root string, fn func(path string)) error {
 		if d.IsDir() {
 			return nil
 		}
-		if Skip(path) {
+		if !task.Plain(d.Name(), opts.Ext) {
 			return nil
 		}
 		info, err := d.Info()

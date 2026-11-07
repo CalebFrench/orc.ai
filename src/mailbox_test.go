@@ -12,6 +12,9 @@ import (
 	"github.com/CalebFrench/task"
 )
 
+// mdExt is the default task file extensions, as loadConfig fills it in.
+var mdExt = []string{".md"}
+
 func TestFreezeAndUnfreeze(t *testing.T) {
 	dir := t.TempDir()
 	from := filepath.Join(dir, "t-1.md")
@@ -19,7 +22,7 @@ func TestFreezeAndUnfreeze(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
-	frozen, err := freeze(from, dir, "")
+	frozen, err := freeze(from, dir, "", mdExt)
 	if err != nil {
 		t.Fatalf("freeze: %v", err)
 	}
@@ -68,10 +71,10 @@ func TestFreezeRefusesAnAlreadyFrozenTask(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
-	if _, err := freeze(from, dir, ""); err != nil {
+	if _, err := freeze(from, dir, "", mdExt); err != nil {
 		t.Fatalf("freeze: %v", err)
 	}
-	if _, err := freeze(from, dir, ""); err == nil {
+	if _, err := freeze(from, dir, "", mdExt); err == nil {
 		t.Fatal("a second freeze should fail")
 	}
 }
@@ -88,7 +91,7 @@ func TestUnfreezeNeverOverwrites(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
-	frozen, err := freeze(from, dir, "")
+	frozen, err := freeze(from, dir, "", mdExt)
 	if err != nil {
 		t.Fatalf("freeze: %v", err)
 	}
@@ -119,7 +122,7 @@ func TestUnfreezePublishesOnlyInItsOwnDirectory(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
-	frozen, err := freeze(from, dir, "")
+	frozen, err := freeze(from, dir, "", mdExt)
 	if err != nil {
 		t.Fatalf("freeze: %v", err)
 	}
@@ -148,17 +151,17 @@ func TestFreezeCarriesTheRunID(t *testing.T) {
 		t.Fatalf("NewRunID: %v", err)
 	}
 
-	frozen, err := freeze(from, dir, run)
+	frozen, err := freeze(from, dir, run, mdExt)
 	if err != nil {
 		t.Fatalf("freeze: %v", err)
 	}
 	if want := "note-11223344." + run + ".md" + task.FrozenSuffix; filepath.Base(frozen) != want {
 		t.Fatalf("frozen = %q, want %q", filepath.Base(frozen), want)
 	}
-	if got := task.RunFromName(frozen); got != run {
+	if got := task.RunFromName(frozen, mdExt); got != run {
 		t.Errorf("RunFromName = %q, want %q", got, run)
 	}
-	if got := task.Stem(frozen); got != "note-11223344" {
+	if got := task.Stem(frozen, mdExt); got != "note-11223344" {
 		t.Errorf("Stem = %q, want the task id alone", got)
 	}
 
@@ -175,7 +178,7 @@ func TestFreezeCarriesTheRunID(t *testing.T) {
 
 	// Back out of the pipeline, and the run id is gone from the name: it names a run
 	// that is happening, not one that happened.
-	parked, err := moveTask(claimed, filepath.Join(dir, "done"))
+	parked, err := moveTask(claimed, filepath.Join(dir, "done"), mdExt)
 	if err != nil {
 		t.Fatalf("moveTask: %v", err)
 	}
@@ -184,9 +187,51 @@ func TestFreezeCarriesTheRunID(t *testing.T) {
 	}
 }
 
+// A .task file keeps its extension through the whole pipeline: frozen, running
+// and parked names all carry it, and only the configured list decides what an
+// extension is.
+func TestFreezeKeepsASecondExtension(t *testing.T) {
+	dir := t.TempDir()
+	exts := []string{".md", ".task"}
+	from := filepath.Join(dir, "build-1ae4cd69.task")
+	if err := os.WriteFile(from, []byte("body\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	run, err := task.NewRunID()
+	if err != nil {
+		t.Fatalf("NewRunID: %v", err)
+	}
+
+	frozen, err := freeze(from, dir, run, exts)
+	if err != nil {
+		t.Fatalf("freeze: %v", err)
+	}
+	if want := "build-1ae4cd69." + run + ".task" + task.FrozenSuffix; filepath.Base(frozen) != want {
+		t.Fatalf("frozen = %q, want %q", filepath.Base(frozen), want)
+	}
+	if got := task.Stem(frozen, exts); got != "build-1ae4cd69" {
+		t.Errorf("Stem = %q, want the task id", got)
+	}
+
+	claimed, err := unfreeze(frozen, task.Stem(frozen, exts)+"."+run+".task"+task.WIPSuffix)
+	if err != nil {
+		t.Fatalf("unfreeze: %v", err)
+	}
+
+	parked, err := moveTask(claimed, dir, exts)
+	if err != nil {
+		t.Fatalf("moveTask: %v", err)
+	}
+	if want := "build-1ae4cd69.task"; filepath.Base(parked) != want {
+		t.Errorf("parked as %q, want %q", filepath.Base(parked), want)
+	}
+}
+
 func TestTaskForRun(t *testing.T) {
 	cfg := &OrcAiConfig{}
 	cfg.Mailbox.Active = t.TempDir()
+	cfg.Mailbox.TaskExt = []string{".md", ".task"}
 
 	run, err := task.NewRunID()
 	if err != nil {
@@ -210,13 +255,27 @@ func TestTaskForRun(t *testing.T) {
 		t.Errorf("header = %+v, want the agent for the heading over the results", header)
 	}
 
-	// A well formed id nothing runs under, and anything that could not be one, both
-	// come back as nothing running rather than a filesystem error or a glob.
+	// A run in a second extension is found the same way, by the same run id.
 	other, err := task.NewRunID()
 	if err != nil {
 		t.Fatalf("NewRunID: %v", err)
 	}
-	for _, token := range []string{other, "", "*", "../note-11223344", "note-11223344:1", "NotHexNotHex00"} {
+	taskPath := filepath.Join(cfg.Mailbox.Active, "build-1ae4cd69."+other+".task"+task.WIPSuffix)
+	taskBody := "---\nid: build-1ae4cd69\nagent: planner\npriority: 5\n---\nbody\n"
+	if err := os.WriteFile(taskPath, []byte(taskBody), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if got, _, err := taskForRun(cfg, other); err != nil || got != taskPath {
+		t.Errorf("taskForRun(%q) = %q, %v; want the .task file", other, got, err)
+	}
+
+	// A well formed id nothing runs under, and anything that could not be one, both
+	// come back as nothing running rather than a filesystem error or a glob.
+	third, err := task.NewRunID()
+	if err != nil {
+		t.Fatalf("NewRunID: %v", err)
+	}
+	for _, token := range []string{third, "", "*", "../note-11223344", "note-11223344:1", "NotHexNotHex00"} {
 		_, _, err := taskForRun(cfg, token)
 		if err == nil || !strings.Contains(err.Error(), "nothing is running") {
 			t.Errorf("taskForRun(%q) = %v, want nothing is running", token, err)

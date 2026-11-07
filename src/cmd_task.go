@@ -28,8 +28,9 @@ const taskUsage = `Usage:
   orc.ai task send [-config file] <id> <agent>
   orc.ai task help
 
-new    create <id>.md.draft in the mailbox's blocked directory and print its
-       path, where <id> is the name plus 8 random hex chars
+new    create <id><ext>.draft in the mailbox's blocked directory and print its
+       path, where <id> is the name plus 8 random hex chars and <ext> the
+       mailbox's first task extension (default .md)
 send   set the task's agent, then move it into the mailbox's active directory,
        which hands it to that agent. <id> may be the task name, its full id, or
        its filename, as long as it is unique among the blocked tasks.
@@ -116,7 +117,8 @@ func taskSend(args []string) {
 		log.Fatal(err)
 	}
 
-	from, err := task.Resolve(cfg.Mailbox.Blocked, ref)
+	exts := cfg.Mailbox.TaskExt
+	from, err := task.Resolve(cfg.Mailbox.Blocked, ref, exts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "orc.ai task send: %v\n", err)
 		os.Exit(2)
@@ -124,27 +126,27 @@ func taskSend(args []string) {
 	switch {
 	case strings.HasSuffix(from, task.DraftSuffix):
 		fmt.Fprintf(os.Stderr, "orc.ai task send: %s is still a draft; rename it to %s to send it\n",
-			filepath.Base(from), task.Stem(from)+task.MarkdownSuffix)
+			filepath.Base(from), task.Stem(from, exts)+taskFileExt(from, exts))
 		os.Exit(2)
 	case strings.HasSuffix(from, task.WIPSuffix):
-		fmt.Fprintf(os.Stderr, "orc.ai task send: %s is running; stop it first\n", task.Stem(from))
+		fmt.Fprintf(os.Stderr, "orc.ai task send: %s is running; stop it first\n", task.Stem(from, exts))
 		os.Exit(2)
 	}
 
 	// Freeze first: the header changes on the way in, already inside the watched
 	// directory, and the unfreeze is the one event that starts the run. Nothing is
 	// ever rewritten while it sits where a person is working.
-	frozen, err := freeze(from, cfg.Mailbox.Active, "")
+	frozen, err := freeze(from, cfg.Mailbox.Active, "", exts)
 	if err != nil {
 		log.Fatalf("orc.ai task send: %v", err)
 	}
 
-	if err := setTaskAgent(frozen, agent); err != nil {
+	if err := setTaskAgent(frozen, agent, exts); err != nil {
 		log.Fatalf("orc.ai task send: %v\n%s is frozen; fix it by hand, or move it back to %s",
 			err, frozen, cfg.Mailbox.Blocked)
 	}
 
-	to, err := unfreeze(frozen, plainName(frozen))
+	to, err := unfreeze(frozen, plainName(frozen, exts))
 	if err != nil {
 		log.Fatalf("orc.ai task send: %v\n%s is frozen; rename it to start the run", err, frozen)
 	}
@@ -153,7 +155,19 @@ func taskSend(args []string) {
 
 // setTaskAgent rewrites a task file in place with a new agent. The body is
 // copied verbatim, as is the rest of the header.
-func setTaskAgent(path, agent string) error {
+//
+// It also settles the id. A task's id is minted once, by task new, and written to
+// the frontmatter and the file name in the same moment; nothing is allowed to change
+// it afterwards, so the two always say the same thing. This is where that is made
+// true rather than assumed, because send is the first write a ticket gets after a
+// person has had their hands on it:
+//
+//   - no id at all: a file written by hand, or one whose frontmatter was replaced.
+//     Take it from the name, which is what the first save would have written.
+//   - an id that is not the name: the file was renamed, or its frontmatter was, and
+//     there is no safe guess about which is the real task. Stop, with the file frozen
+//     and the reason said out loud, rather than run one task under another's name.
+func setTaskAgent(path, agent string, exts []string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -163,6 +177,15 @@ func setTaskAgent(path, agent string) error {
 	if err != nil {
 		return err
 	}
+
+	id := task.Stem(path, exts)
+	switch have := strings.TrimSpace(header.ID); {
+	case have == "":
+		header.ID = id
+	case have != id:
+		return fmt.Errorf("%s: its frontmatter says task %q and its name says %q", filepath.Base(path), have, id)
+	}
+
 	header.Agent = agent
 
 	out, err := task.Encode(header, body)
@@ -187,12 +210,13 @@ func newTaskID(name string) (string, error) {
 	return slug + "-" + hex.EncodeToString(b[:]), nil
 }
 
-// writeTaskDraft writes <id>.md.draft in the configured blocked directory. It
-// refuses to overwrite a file, which should only happen if the random suffix
-// collides.
+// writeTaskDraft writes <id><ext>.draft in the configured blocked directory, <ext>
+// the mailbox's first task extension - a draft has to be a task file the moment it
+// is sent. It refuses to overwrite a file, which should only happen if the random
+// suffix collides.
 func writeTaskDraft(cfg *OrcAiConfig, id, name, agent string, priority int) (string, error) {
 	dir := cfg.Mailbox.Blocked
-	path := filepath.Join(dir, id+task.MarkdownSuffix+task.DraftSuffix)
+	path := filepath.Join(dir, id+cfg.Mailbox.TaskExt[0]+task.DraftSuffix)
 
 	body, err := task.NewTicketBody(task.TicketData{
 		ID:       id,

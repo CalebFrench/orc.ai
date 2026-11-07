@@ -148,7 +148,7 @@ func TestMoveTask(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	to, err := moveTask(from, cfg.Mailbox.Active)
+	to, err := moveTask(from, cfg.Mailbox.Active, cfg.Mailbox.TaskExt)
 	if err != nil {
 		t.Fatalf("deliver: %v", err)
 	}
@@ -169,7 +169,7 @@ func TestMoveTask(t *testing.T) {
 		t.Errorf("no .frozen should survive: %v", leftovers)
 	}
 
-	if _, err := moveTask(from, cfg.Mailbox.Active); err == nil {
+	if _, err := moveTask(from, cfg.Mailbox.Active, cfg.Mailbox.TaskExt); err == nil {
 		t.Error("delivering a task that is not there should fail")
 	}
 }
@@ -203,7 +203,7 @@ func TestSetTaskAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := setTaskAgent(path, "planner"); err != nil {
+	if err := setTaskAgent(path, "planner", cfg.Mailbox.TaskExt); err != nil {
 		t.Fatalf("setTaskAgent: %v", err)
 	}
 
@@ -225,4 +225,57 @@ func TestSetTaskAgent(t *testing.T) {
 	if string(newBody) != string(oldBody) {
 		t.Errorf("body changed:\n%q\n->\n%q", oldBody, newBody)
 	}
+
+	// The id is minted once and then says the same thing in the frontmatter and the
+	// name, so a file that arrives without one gets it from the name, and a file whose
+	// two ids disagree is not something send can guess its way past.
+	t.Run("an id missing from the frontmatter comes from the name", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "carry-on-7777aaaa.md")
+		before := "---\nagent: human\n---\nPut the bag under the seat.\n"
+		if err := os.WriteFile(path, []byte(before), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := setTaskAgent(path, "planner", cfg.Mailbox.TaskExt); err != nil {
+			t.Fatalf("setTaskAgent: %v", err)
+		}
+
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		header, body, err := task.Parse(data)
+		if err != nil {
+			t.Fatalf("rewritten file does not parse: %v\n%s", err, data)
+		}
+		if header.ID != "carry-on-7777aaaa" {
+			t.Errorf("id = %q, want the name of the file", header.ID)
+		}
+		if header.Agent != "planner" || string(body) != "Put the bag under the seat.\n" {
+			t.Errorf("header or body wrong: %+v %q", header, body)
+		}
+	})
+
+	t.Run("an id that is not the name is refused", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "carry-on-7777bbbb.md")
+		before := "---\nid: carry-on-7777cccc\nagent: human\n---\nPut the bag under the seat.\n"
+		if err := os.WriteFile(path, []byte(before), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		err := setTaskAgent(path, "planner", cfg.Mailbox.TaskExt)
+		if err == nil || !strings.Contains(err.Error(), "carry-on-7777cccc") ||
+			!strings.Contains(err.Error(), "carry-on-7777bbbb") {
+			t.Fatalf("err = %v, want both ids named", err)
+		}
+
+		// Nothing written: the person fixing it needs to see what they left behind.
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != before {
+			t.Errorf("the refused file changed:\n%s", data)
+		}
+	})
 }

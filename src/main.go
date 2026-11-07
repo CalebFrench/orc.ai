@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 )
@@ -83,8 +84,8 @@ func serve(cfgPath string) {
 	if err := writeMCPConfig(cfg); err != nil {
 		log.Fatal(err)
 	}
-	if cfg.Docker.MCPConfig != "" {
-		log.Printf("Wrote the agent MCP config to %s", cfg.Docker.MCPConfig)
+	if cfg.Docker.AgentDir != "" {
+		log.Printf("Wrote the agent MCP config to %s", filepath.Join(cfg.Docker.AgentDir, "mcp.json"))
 	}
 
 	// ...and the model provider through the catalog, which is also why the router is
@@ -92,8 +93,17 @@ func serve(cfgPath string) {
 	if err := writeModelsConfig(cfg); err != nil {
 		log.Fatal(err)
 	}
-	if cfg.Docker.ModelBaseURL != "" && cfg.Docker.ModelsConfig != "" {
-		log.Printf("Wrote the agent model catalog to %s from %s", cfg.Docker.ModelsConfig, cfg.Docker.ModelBaseURL)
+	if cfg.Docker.ModelBaseURL != "" && cfg.Docker.AgentDir != "" {
+		log.Printf("Wrote the agent model catalog to %s from %s",
+			filepath.Join(cfg.Docker.AgentDir, "models.json"), cfg.Docker.ModelBaseURL)
+	}
+
+	// Every declared mount source has to exist before a task is claimed. The writes
+	// above just made the agentDir one, and a source that is missing is a
+	// misconfiguration to name now, not a container creation to fail later with
+	// Docker's reason.
+	if err := cfg.checkMountSources(); err != nil {
+		log.Fatal(err)
 	}
 
 	// Ctrl-C (or SIGTERM) is the only thing that stops the program.

@@ -12,6 +12,29 @@ docker:
   # The router, as a container reaches it. Asked at startup for the models it has
   # loaded, and the answer becomes the catalog pi reads as models.json.
   modelBaseURL: http://192.168.1.77:8192
+  # The host directory pi's agent directory is mounted from. The server writes its
+  # two generated files here at startup - mcp.json, the way back to this server,
+  # and models.json, the router's catalog - and the mount below makes it pi's
+  # default agent directory under the container's HOME=/tmp.
+  agentDir: ./orc-agent
+  # What a container gets of the host besides /work, which workMode provides on its
+  # own: a type, a source, a target, and a mode that is ro unless it says rw. A relative
+  # source means inside the tree the run was given, so it is resolved against that task's
+  # worktree when the container is made; ~ and absolute sources are resolved at load.
+  mounts:
+    # pi writes into its agent directory as it starts - a session directory, a trust lock -
+    # so it has to be writable. An in-memory directory is the only thing that gives it that
+    # without handing a container write access to the host: everything written there is gone
+    # with the run. The three files pi reads are mounted read-only on top of it.
+    #
+    # The two generated files are absolute on purpose. A relative source means "inside the
+    # task's tree", and these belong to the supervisor, not to a ticket's worktree: they are
+    # written where docker.agentDir points, which is resolved against the server's working
+    # directory. `agentDir: ./orc-agent` above is why the paths below are this project's.
+    - {type: tmpfs, target: /tmp/.pi/agent}
+    - {source: /home/cfrench/src/orc.ai/orc-agent/models.json, target: /tmp/.pi/agent/models.json}
+    - {source: /home/cfrench/src/orc.ai/orc-agent/mcp.json, target: /tmp/.pi/agent/mcp.json}
+    - {source: ~/.pi/agent/auth.json, target: /tmp/.pi/agent/auth.json}
 
 agents:
   coder:

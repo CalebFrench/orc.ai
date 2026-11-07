@@ -54,7 +54,13 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 
 	spec, err := containerSpec(cfg, agent, run, id, repo, workSource, prompt)
 	if err != nil {
+		// A mount that cannot be made is a run that does not start, like a worktree
+		// that cannot be cut: the reason goes to the log and the ticket goes back
+		// where a person will find it.
 		log.Printf("agent[%s]: %v", id, err)
+		if _, err := moveTask(taskPath, cfg.Mailbox.Blocked, exts); err != nil {
+			log.Printf("agent[%s]: %v", id, err)
+		}
 		return
 	}
 
@@ -204,8 +210,10 @@ func workSourceFor(cfg *OrcAiConfig, agent AgentSpec, id string) (repo, workSour
 	return repo, workSource, nil
 }
 
-// containerHome is HOME inside an agent container, and the parent of pi's agent directory:
-// one path, so the env entry and the mount targets cannot disagree about it.
+// containerHome is HOME inside an agent container, and the parent of pi's agent
+// directory as the container sees it: /tmp/.pi/agent, pi's own default under that
+// HOME, which is where the configured mounts put it and where pi finds it because
+// nothing sets PI_CODING_AGENT_DIR.
 const containerHome = "/tmp"
 
 // containerRepoGit is where the repository's git directory is mounted, on every run:
@@ -214,34 +222,88 @@ const containerHome = "/tmp"
 // <repository>/.git, which the caller answers as workSourceFor does.
 const containerRepoGit = "/repo.git"
 
-// containerAgentDir is where pi keeps its own state in a container: its agent directory,
-// which is ~/.pi/agent under containerHome. Nothing sets PI_CODING_AGENT_DIR, so this is
-// pi's own default; the three files it reads are mounted here, and the directory itself is
-// on the container's filesystem.
-const containerAgentDir = containerHome + "/.pi/agent"
+// mountsFor is everything the container gets, as one ordered list, or the reason it gets
+// nothing: the automatic /work entry, then docker.mounts, then the agent's, each replacing
+// what it meets at its target whole - source and mode, not field by field, the rule config
+// layering already uses. A relative source means inside the tree this run was given, so it
+// is resolved here against workSource - there is no tree until a task is claimed - and a
+// relative source that is not there stops the run before it starts.
+func mountsFor(cfg *OrcAiConfig, agent AgentSpec, workSource string) ([]mount.Mount, error) {
+	byTarget := map[string]mount.Mount{}
+	order := []string{}
+	add := func(entries ...mount.Mount) {
+		for _, m := range entries {
+			if _, seen := byTarget[m.Target]; !seen {
+				order = append(order, m.Target)
+			}
+			byTarget[m.Target] = m
+		}
+	}
 
-// containerSpec describes the agent container: the pi image, the resolved agent's
-// provider and model, and the prompt waiting on stdin. Everything it mounts is
-// read-only except /work when this agent's workMode says rw and /repo.git when
-// its gitDir says otherwise - a permission on each mount, and a guard on both.
-//
-// The three files pi reads are mounted into its agent directory, which is ~/.pi/agent
-// under the container's HOME and therefore /tmp/.pi/agent here: the image writes there,
-// the run ends with it, and nothing is shared with the machine or with another run.
-//
-//   - ~/.pi/agent/auth.json as /tmp/.pi/agent/auth.json   credentials for the provider
-//   - docker.modelsConfig as /tmp/.pi/agent/models.json   the router and its models
-//   - docker.mcpConfig as /tmp/.pi/agent/mcp.json         our endpoint, with ${ORC_RUN}
-//
-// They are always read-only, because they are the machine's or ours. Docker makes the
-// target directory inside the container, which is why nothing has to exist on the host
-// beyond the three files themselves.
+	// The automatic entry is what workMode says /work is for this agent: the
+	// caller's source, writable only when the agent is. A configured mount at
+	// /work replaces it, source and mode alike - and without a mode of its own it
+	// is read-only, so a config that mentions /work cannot make it writable by
+	// omission.
+	add(mount.Mount{Type: mount.TypeBind, Source: workSource, Target: "/work",
+		ReadOnly: !agent.Writable()})
+
+	common, err := toMounts(cfg.Docker.Mounts, workSource) // every agent
+	if err != nil {
+		return nil, err
+	}
+	add(common...)
+
+	own, err := toMounts(agent.Mounts, workSource) // this one
+	if err != nil {
+		return nil, err
+	}
+	add(own...)
+
+	mounts := make([]mount.Mount, 0, len(order))
+	for _, target := range order {
+		mounts = append(mounts, byTarget[target])
+	}
+	return mounts, nil
+}
+
+// toMounts is a declared entry made into what Docker takes: a bind, read-only
+// unless its mode says rw.
+func toMounts(entries []Mount, tree string) ([]mount.Mount, error) {
+	mounts := make([]mount.Mount, 0, len(entries))
+	for _, e := range entries {
+		if e.Type == mountTypeTmpfs {
+			mounts = append(mounts, mount.Mount{Type: mount.TypeTmpfs, Target: e.Target})
+			continue
+		}
+		source := e.Source
+		if !filepath.IsAbs(source) {
+			// Relative means inside the tree this run was given, which is the only tree
+			// a container can see. It is also the only source the load-time check could
+			// not look at, so it is looked at now.
+			source = filepath.Join(tree, source)
+			if _, err := os.Stat(source); err != nil {
+				return nil, fmt.Errorf("mount source %q is not in the task's tree: %v", e.Source, err)
+			}
+		}
+		mounts = append(mounts, mount.Mount{
+			Type: mount.TypeBind, Source: source, Target: e.Target,
+			ReadOnly: e.Mode != WorkModeReadWrite,
+		})
+	}
+	return mounts, nil
+}
+
+// containerSpec describes the agent container: the image, the resolved agent's
+// provider and model, and the prompt waiting on stdin. Its mounts are what mountsFor
+// says of the config - the automatic /work entry and whatever the config declares -
+// plus the repository's git directory, which is the supervisor's on every run. Nothing
+// else knows a path of its own: what pi reads arrives through the configured mounts.
 //
 // The source of /work is the caller's answer, not cfg.Docker.WorkDir: runAgent resolves
 // the task's worktree and passes it in, for every agent alike. The mount is still the
 // guard: an agent given a read-only worktree that decides to edit it finds it cannot,
 // which is the point, and its submission is where the change goes instead.
-//
 // The repository's git directory is mounted the same way, at /repo.git on every
 // run, so the repository path is the caller's, not written down twice: read-only
 // by default, read-write when this agent's gitDir says otherwise. Alongside it,
@@ -273,42 +335,19 @@ const containerAgentDir = containerHome + "/.pi/agent"
 // URL because pi interpolates env vars only in env and header values, never in the
 // URL, so a per-run URL would mean a per-run config file.
 func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, repo, workSource, prompt string) (docker.ContainerSpec, error) {
-	home, err := os.UserHomeDir()
+	mounts, err := mountsFor(cfg, agent, workSource)
 	if err != nil {
 		return docker.ContainerSpec{}, err
 	}
-	mounts := []mount.Mount{
-		{Type: mount.TypeBind, Source: filepath.Join(home, ".pi", "agent", "auth.json"),
-			Target: filepath.Join(containerAgentDir, "auth.json"), ReadOnly: true},
-		{
-			// The same tree for every agent; workMode decides only whether this mount is
-			// writable. An agent given it read-only that decides to edit finds it cannot.
-			Type: mount.TypeBind, Source: workSource, Target: "/work",
-			ReadOnly: !agent.Writable(),
-		},
-		{
-			// The repository's git directory, on every run. Read-only by default: git
-			// can read the branch and the refs and refuse to write them. Read-write
-			// when this agent's gitDir says otherwise, which is what a commit needs
-			// rather than a preference - the index and the branch live here - and it
-			// is this agent's decision only. The same mount carries hooks/ and every
-			// other worktree's metadata, which a read-write agent gets in full.
-			Type: mount.TypeBind, Source: filepath.Join(repo, ".git"),
-			Target: containerRepoGit, ReadOnly: !agent.GitDir,
-		},
-	}
-	if cfg.Docker.ModelsConfig != "" {
-		// pi has no llama.cpp provider until the catalog declares one, and the URL in
-		// it has to be one a container resolves, so the host's own pi config cannot
-		// stand in. Written at startup from the router; see writeModelsConfig.
-		mounts = append(mounts, mount.Mount{Type: mount.TypeBind, Source: cfg.Docker.ModelsConfig,
-			Target: filepath.Join(containerAgentDir, "models.json"), ReadOnly: true})
-	}
-	if cfg.Docker.MCPConfig != "" {
-		mounts = append(mounts, mount.Mount{Type: mount.TypeBind, Source: cfg.Docker.MCPConfig,
-			Target: filepath.Join(containerAgentDir, "mcp.json"), ReadOnly: true})
-	}
-
+	// The repository's git directory, on every run, and not a config entry: the mount and
+	// the GIT_DIR that names it are one decision, and a config that had one without the
+	// other would be a container whose git silently does nothing. Read-only by default -
+	// git can read the branch and the refs and refuses to write them - and read-write when
+	// this agent's gitDir says otherwise, which is what a commit needs rather than a
+	// preference: the index and the branch live here. The same mount carries hooks/ and
+	// every other worktree's metadata, which a read-write agent gets in full.
+	mounts = append(mounts, mount.Mount{Type: mount.TypeBind, Source: filepath.Join(repo, ".git"),
+		Target: containerRepoGit, ReadOnly: !agent.GitDir})
 	// Every container says who owns it and which run it is. That is what lets
 	// another process - a second server counting slots, or task stuck looking for
 	// abandoned work - tell our containers from anyone else's without parsing our

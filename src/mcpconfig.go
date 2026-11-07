@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // runHeader is the request header carrying the run id. pi fills it from the
@@ -25,18 +26,19 @@ type mcpConfig struct {
 	MCPServers map[string]mcpServerConfig `json:"mcpServers"`
 }
 
-// writeMCPConfig writes the file that points pi back at this server, mounted
-// read-only into every container as <PI_CODING_AGENT_DIR>/mcp.json.
+// writeMCPConfig writes the file that points pi back at this server, into
+// docker.agentDir, where the configured mount puts it in every container's pi agent
+// directory.
 //
 // It is written once at startup rather than per run because pi expands ${VAR} only
 // in env and header values, never in a URL: the URL is fixed, and the per-run id
 // rides in the header. Tested against pi: the query string and extra path segments
 // pass through untouched, but a ${...} in a URL goes out literally.
 func writeMCPConfig(cfg *OrcAiConfig) error {
-	path := cfg.Docker.MCPConfig
-	if path == "" {
+	if strings.TrimSpace(cfg.Docker.AgentDir) == "" {
 		return nil // nothing mounted: agents have no way to submit
 	}
+	path := filepath.Join(cfg.Docker.AgentDir, "mcp.json")
 
 	file := mcpConfig{MCPServers: map[string]mcpServerConfig{
 		"orc-ai": {

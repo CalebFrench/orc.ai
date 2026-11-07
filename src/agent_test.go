@@ -5,14 +5,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
 
 // TestWorkModeMount checks what containerSpec does with the /work source it is
 // handed: mounted read-only for a read-only agent, writable for a rw one, and from
-// wherever the caller said. Which source that is - worktree or configured directory
-// - is workSourceFor's decision, and TestWorkSourceFor tests it there rather than
+// wherever the caller said. Which source that is - the task's worktree, always - is
+// workSourceFor's decision, and TestWorkSourceFor tests it there rather than
 // recomputing it here, which would only prove the test agrees with itself.
 func TestWorkModeMount(t *testing.T) {
 	cfg, err := loadConfig("")
@@ -28,8 +29,9 @@ func TestWorkModeMount(t *testing.T) {
 		source       string // what the caller hands containerSpec
 		wantReadOnly bool
 	}{
-		{"", WorkModeReadOnly, cfg.Docker.WorkDir, true},
-		{WorkModeReadOnly, WorkModeReadOnly, cfg.Docker.WorkDir, true},
+		// The source is the same tree for every mode; the mode decides only the mount.
+		{"", WorkModeReadOnly, worktree, true},
+		{WorkModeReadOnly, WorkModeReadOnly, worktree, true},
 		{WorkModeReadWrite, WorkModeReadWrite, worktree, false},
 	} {
 		cfg.Agents = map[string]AgentSpec{
@@ -68,43 +70,37 @@ func TestWorkModeMount(t *testing.T) {
 	}
 }
 
-// TestWorkSourceFor is the decision a mount then reflects: a read-only agent gets
-// the configured directory and creates nothing anywhere, a writable one gets the
-// task's worktree, and a writable agent with no repository gets git's reason rather
-// than a tree - the failure that keeps its run from starting.
+// TestWorkSourceFor is the decision a mount then reflects: every agent gets the task's
+// worktree, read-only or not, so a review reads the tree the coder wrote in - and the run
+// needs a repository to cut it from, whatever the agent's mode.
 func TestWorkSourceFor(t *testing.T) {
 	const id = "fix-thing-1a4b3c4d"
 	agent := AgentSpec{Provider: "p", Model: "m", WorkMode: WorkModeReadOnly}
 
-	cfg := &OrcAiConfig{}
-	cfg.Docker.WorkDir = t.TempDir()
-	cfg.Git.WorktreeDir = filepath.Join(t.TempDir(), "worktrees")
+	repo := t.TempDir()
+	gitRepo(t, repo)
+	cfg := gitCfg(t, repo, filepath.Join(t.TempDir(), "worktrees"))
 
 	got, err := workSourceFor(cfg, agent, id)
 	if err != nil {
 		t.Fatalf("read-only workSourceFor: %v", err)
 	}
-	if got != cfg.Docker.WorkDir {
-		t.Errorf("read-only /work = %q, want %q", got, cfg.Docker.WorkDir)
+	if want := filepath.Join(cfg.Git.WorktreeDir, id); got != want {
+		t.Errorf("read-only /work = %q, want the task's worktree %q", got, want)
 	}
-	if isDir(cfg.Git.WorktreeDir) {
-		t.Errorf("a read-only run made %s", cfg.Git.WorktreeDir)
+	if !isDir(got) {
+		t.Errorf("a read-only run left no worktree at %s", got)
 	}
 
-	repo := t.TempDir()
-	gitRepo(t, repo)
-	cfg = gitCfg(t, repo, filepath.Join(t.TempDir(), "worktrees"))
+	// The second run of the ticket finds what the first one made, and the mode makes no
+	// difference to that.
 	agent.WorkMode = WorkModeReadWrite
-
-	got, err = workSourceFor(cfg, agent, id)
+	again, err := workSourceFor(cfg, agent, id)
 	if err != nil {
 		t.Fatalf("writable workSourceFor: %v", err)
 	}
-	if want := filepath.Join(cfg.Git.WorktreeDir, id); got != want {
-		t.Errorf("writable /work = %q, want %q", got, want)
-	}
-	if !isDir(got) {
-		t.Fatalf("the worktree at %s was not made", got)
+	if again != got {
+		t.Errorf("the same ticket got two trees: %q and %q", got, again)
 	}
 
 	// No repository: git's own answer, and no worktree directory left behind.
@@ -226,6 +222,13 @@ func TestContainerSpecIdentityAndPiState(t *testing.T) {
 	}
 	if envs["ORC_RUN"] != "a1b2c3d4e5f6" {
 		t.Errorf("ORC_RUN = %q, want the run id", envs["ORC_RUN"])
+	}
+	// A run neither keeps a session nor waits for a trust answer: without both flags pi
+	// writes into its agent directory at start-up and dies when that is read-only.
+	for _, flag := range []string{"--no-session", "--approve"} {
+		if !slices.Contains(spec.Cmd, flag) {
+			t.Errorf("Cmd = %q, want it to carry %s", spec.Cmd, flag)
+		}
 	}
 	if envs["PI_CODING_AGENT_DIR"] != "" {
 		t.Errorf("PI_CODING_AGENT_DIR = %q, want it unset: pi's default directory is what we mount into", envs["PI_CODING_AGENT_DIR"])

@@ -28,12 +28,11 @@ type AgentSpec struct {
 	Prompt   string `yaml:"prompt"`
 	Max      int    `yaml:"max"` // concurrent runs of this agent
 
-	// WorkMode is what this agent may do to whatever is mounted for it at /work:
-	// "ro", the default, or "rw". Unset means read-only, so an agent has to be told
-	// it may change the project rather than get that permission by omission - the
-	// mount is the guard, and no amount of prompting writes through a read-only one.
-	// A writable agent's /work is its own worktree; a read-only one gets the
-	// configured directory. See workSourceFor.
+	// WorkMode is what this agent may do to the worktree mounted for it at /work: "ro",
+	// the default, or "rw". Unset means read-only, so an agent has to be told it may change
+	// the project rather than get that permission by omission - the mount is the guard, and
+	// no amount of prompting writes through a read-only one. Every agent gets the task's
+	// worktree; this decides the mode, not the source. See workSourceFor.
 	WorkMode string `yaml:"workMode"`
 }
 
@@ -73,12 +72,12 @@ type OrcAiConfig struct {
 	// startup which config it is running on.
 	loadedFrom []string
 
-	// Git is where writable runs get a tree of their own: every agent whose
-	// workMode is rw runs in a worktree of the repository docker.workDir sits in,
-	// at <git.worktreeDir>/<task id> on a branch named <task id>. That is what makes a
-	// run separable - a run that goes wrong changes a branch nobody is standing in
-	// - and resumable - a second run of a ticket finds the directory and the branch
-	// the first one left.
+	// Git is where runs get a tree of their own: every agent runs in a worktree of the
+	// repository docker.workDir sits in, at <git.worktreeDir>/<task id> on a branch named
+	// <task id>, mounted read-only or read-write according to workMode. That is what makes
+	// a run separable - a run that goes wrong changes a branch nobody is standing in - and
+	// resumable - a second run of a ticket finds the directory and the branch the first one
+	// left - and what lets a review read the tree the coder wrote in.
 	Git struct {
 		// WorktreeDir is the directory the per-task worktrees are created under, one
 		// subdirectory per task. Unset means a sibling of the repository root named

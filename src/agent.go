@@ -22,11 +22,11 @@ import (
 // returns and the server keeps running.
 //
 // What the container gets of the project is settled first, because a run that cannot
-// be given its tree must not start: a writable agent gets the task's worktree -
-// <git.workDir>/<task id> on a branch named after it - at /work, and a read-only one
-// gets docker.workDir. When that fails, git's reason goes to the log and the ticket
-// goes back to the blocked directory, the same handback the mailbox uses for a task
-// that names no agent, so a person can read why nothing ran.
+// be given its tree must not start: every agent gets the task's worktree at /work -
+// <git.worktreeDir>/<task id> on a branch named after it - and workMode decides only
+// whether that mount is writable. When it cannot be made, git's reason goes to the log
+// and the ticket goes back to the blocked directory, the same handback the mailbox uses
+// for a task that names no agent, so a person can read why nothing ran.
 //
 // The run is the middle phase: the task arrived already frozen, stamped and
 // published as <id>.md.wip, and it leaves frozen again while the attempt is written
@@ -186,14 +186,14 @@ func runLogPath(cfg *OrcAiConfig, id, agent, run string) (string, error) {
 	return filepath.Join(dir, agent+"-"+run+task.LogSuffix), nil
 }
 
-// workSourceFor is where /work comes from for one run: the task's worktree when
-// the agent may write, the configured directory when it may not. A read-only agent
-// creates nothing on the way to that answer; a writable one can fail, and the
-// error is the reason its run does not start.
+// workSourceFor is where /work comes from for one run: the task's worktree, always,
+// whichever agent is running. The worktree is created or reused by the first run of the
+// ticket and found again by every run after it, so a review reads the same tree the coder
+// wrote in. workMode is not consulted here - it decides the mount's mode, not its source.
+//
+// The error is the reason a run does not start: a repository has to be there to cut the
+// tree from.
 func workSourceFor(cfg *OrcAiConfig, agent AgentSpec, id string) (string, error) {
-	if !agent.Writable() {
-		return cfg.Docker.WorkDir, nil
-	}
 	return worktreeFor(cfg, id)
 }
 
@@ -224,10 +224,9 @@ const containerAgentDir = containerHome + "/.pi/agent"
 // target directory inside the container, which is why nothing has to exist on the host
 // beyond the three files themselves.
 //
-// The source of /work is the caller's answer, not cfg.Docker.WorkDir: runAgent
-// resolves the task's worktree for a writable agent and passes it in, and the
-// configured directory for a read-only one. The mount is still the guard: an
-// agent that decides to edit a project it was given read-only finds it cannot,
+// The source of /work is the caller's answer, not cfg.Docker.WorkDir: runAgent resolves
+// the task's worktree and passes it in, for every agent alike. The mount is still the
+// guard: an agent given a read-only worktree that decides to edit it finds it cannot,
 // which is the point, and its submission is where the change goes instead.
 //
 // The container runs as the host's uid and gid: a file an agent creates belongs
@@ -251,9 +250,8 @@ func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, workSource, promp
 		{Type: mount.TypeBind, Source: filepath.Join(home, ".pi", "agent", "auth.json"),
 			Target: filepath.Join(containerAgentDir, "auth.json"), ReadOnly: true},
 		{
-			// Read-only unless this agent's workMode says rw, which is the caller's
-			// decision made into a mount: workSource is the worktree then, and the
-			// configured directory otherwise.
+			// The same tree for every agent; workMode decides only whether this mount is
+			// writable. An agent given it read-only that decides to edit finds it cannot.
 			Type: mount.TypeBind, Source: workSource, Target: "/work",
 			ReadOnly: !agent.Writable(),
 		},
@@ -282,9 +280,13 @@ func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, workSource, promp
 	}
 
 	return docker.ContainerSpec{
-		Image:   cfg.Docker.Image,
-		Labels:  labels,
-		Cmd:     []string{"--provider", agent.Provider, "--model", agent.Model, "--mode", "json", "-p"},
+		Image:  cfg.Docker.Image,
+		Labels: labels,
+		// A run is ephemeral and unattended: nothing to resume, and no one to answer pi's
+		// project-local trust question. Without both, pi tries to write a session directory
+		// and a trust lock in its agent directory, and exits with EACCES when that directory
+		// is read-only.
+		Cmd:     []string{"--provider", agent.Provider, "--model", agent.Model, "--mode", "json", "-p", "--no-session", "--approve"},
 		User:    fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
 		WorkDir: "/work",
 		Stdin:   strings.NewReader(prompt),

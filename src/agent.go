@@ -176,14 +176,12 @@ func runLogPath(cfg *OrcAiConfig, id, agent, run string) (string, error) {
 //   - ~/.pi/agent/auth.json              credentials for the provider, read-only
 //   - docker.modelsConfig as models.json  the router and its models, read-only
 //   - docker.mcpConfig as mcp.json        our endpoint, with ${ORC_RUN}, read-only
-//   - docker.workDir as /work             the project, writable
 //
-// The three pi files are read-only because they are the machine's, or ours: a
+// The three pi files are always read-only, because they are the machine's or ours: a
 // container that refreshed a token or rewrote a catalog would be editing something
-// outside its run. /work is the opposite case - changing it is the job - so it is the
-// one mount an agent can write, which also means files it creates belong to whoever
-// the container runs as. pi's own state, sessions and settings included, is left
-// unmounted, so it lives and dies inside the container.
+// outside its run. /work is the one mount whose mode is the agent's to decide, by its
+// workMode, and the only one an agent can ever write. pi's own state, sessions and
+// settings included, is left unmounted, so it lives and dies inside the container.
 //
 // host-gateway is how Docker spells "the host" from inside a bridge network: the
 // daemon fills in its own address rather than us guessing a bridge IP.
@@ -204,9 +202,12 @@ func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, prompt string) (d
 		{Type: mount.TypeBind, Source: filepath.Join(piDir, "auth.json"),
 			Target: "/root/.pi/agent/auth.json", ReadOnly: true},
 		{
-			// Writable: an agent is expected to change the project it was given. Its
-			// submission says what it did, and the run's exit code and log are the rest.
+			// Read-only unless this agent's workMode says rw. The mount is the guard:
+			// an agent that decides to edit a project it was given read-only finds it
+			// cannot, which is the point, and its submission is where the change goes
+			// instead.
 			Type: mount.TypeBind, Source: cfg.Docker.WorkDir, Target: "/work",
+			ReadOnly: !agent.Writable(),
 		},
 	}
 	if cfg.Docker.ModelsConfig != "" {

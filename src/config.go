@@ -27,7 +27,24 @@ type AgentSpec struct {
 	Model    string `yaml:"model"`
 	Prompt   string `yaml:"prompt"`
 	Max      int    `yaml:"max"` // concurrent runs of this agent
+
+	// WorkMode is what this agent may do to docker.workDir at /work: "ro", the
+	// default, or "rw". Unset means read-only, so an agent has to be told it may
+	// change the project rather than get that permission by omission - the mount is
+	// the guard, and no amount of prompting writes through a read-only one.
+	WorkMode string `yaml:"workMode"`
 }
+
+// The two work modes an agent can be given. A third, committing to a repository
+// whose tree stays read-only, is not implemented: it needs the git directory
+// mounted on its own, and an identity to commit as.
+const (
+	WorkModeReadOnly  = "ro"
+	WorkModeReadWrite = "rw"
+)
+
+// Writable reports whether this agent's container gets /work read-write.
+func (a AgentSpec) Writable() bool { return a.WorkMode == WorkModeReadWrite }
 
 // AgentSettings is the agent block: settings shared by every run.
 type AgentSettings struct {
@@ -63,8 +80,9 @@ type OrcAiConfig struct {
 
 	Docker struct {
 		Image string `yaml:"image"`
-		// WorkDir is the host directory mounted read-only at /work in the agent
-		// container. Defaults to the working directory of the server.
+		// WorkDir is the host directory mounted at /work in the agent container,
+		// read-only unless the agent's workMode says otherwise. Defaults to the working
+		// directory of the server.
 		WorkDir string `yaml:"workDir"`
 
 		// MCPConfig is where the server writes the pi MCP config at startup, and
@@ -293,10 +311,22 @@ func (c *OrcAiConfig) validateAgents() error {
 		if strings.TrimSpace(spec.Model) == "" {
 			return fmt.Errorf("config: agents.%s.model must be set", name)
 		}
+		switch spec.WorkMode {
+		case "":
+			spec.WorkMode = WorkModeReadOnly
+		case WorkModeReadOnly, WorkModeReadWrite:
+		default:
+			return fmt.Errorf("config: agents.%s.workMode is %q, want %q or %q",
+				name, spec.WorkMode, WorkModeReadOnly, WorkModeReadWrite)
+		}
+
 		if spec.Max < 1 {
 			spec.Max = 1
-			c.Agents[name] = spec
 		}
+
+		// Either of the two above may have just filled in a default, and every reader
+		// of the map should see one answer rather than a re-derivation of it.
+		c.Agents[name] = spec
 	}
 	return nil
 }

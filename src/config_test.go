@@ -309,3 +309,41 @@ func TestGlobalConfigPathFollowsXDG(t *testing.T) {
 		t.Errorf("globalConfigPath = %q, want %q", got, want)
 	}
 }
+
+// An agent's workMode is read-only unless it says rw, and only those two words mean
+// anything: a typo in a permission is not something to guess at.
+func TestAgentWorkMode(t *testing.T) {
+	writeLocal(t, `
+agents:
+  coder:
+    provider: p
+    model: m
+    workMode: rw
+  auditor:
+    provider: p
+    model: m
+`)
+
+	cfg, err := loadConfig("")
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if !cfg.Agents["coder"].Writable() {
+		t.Errorf("coder workMode = %q, want it writable", cfg.Agents["coder"].WorkMode)
+	}
+	if cfg.Agents["auditor"].Writable() || cfg.Agents["auditor"].WorkMode != WorkModeReadOnly {
+		t.Errorf("auditor = %q, want the read-only default", cfg.Agents["auditor"].WorkMode)
+	}
+
+	writeLocal(t, `
+agents:
+  coder:
+    provider: p
+    model: m
+    workMode: write
+`)
+	_, err = loadConfig("")
+	if err == nil || !strings.Contains(err.Error(), "agents.coder.workMode") {
+		t.Errorf("err = %v, want it to name the bad workMode", err)
+	}
+}

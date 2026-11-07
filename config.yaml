@@ -17,6 +17,8 @@ agents:
   coder:
     provider: llama.cpp
     model: Qwen3.8-27B-GGUF
+    # The one agent here that changes the tree. Anything else gets /work read-only.
+    workMode: rw
 
 mailbox:
   blocked: ./tickets/blocked

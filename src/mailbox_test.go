@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -225,6 +226,84 @@ func TestFreezeKeepsASecondExtension(t *testing.T) {
 	}
 	if want := "build-1ae4cd69.task"; filepath.Base(parked) != want {
 		t.Errorf("parked as %q, want %q", filepath.Base(parked), want)
+	}
+}
+
+// The per-agent slots are the only limit the mailbox enforces, so two different
+// agents hold a slot at the same time. This is what agent.max used to prevent:
+// a coder running kept a review with its own slot free from starting. It is a
+// property of acquire given separate channels, not of the mailbox, and nothing
+// here claims otherwise.
+func TestAcquireDifferentAgentsOverlap(t *testing.T) {
+	perAgent := map[string]chan struct{}{
+		"coder":  make(chan struct{}, 1),
+		"review": make(chan struct{}, 1),
+	}
+	// A bound on the context, so a broken take or release fails this test in five
+	// seconds rather than hanging it until the package timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	releaseCoder, ok := acquire(ctx, perAgent["coder"])
+	if !ok {
+		t.Fatal("the coder should take its own slot")
+	}
+
+	// The review does not wait on the slot the coder holds: different agents share
+	// no limit. This is acquire on separate channels, so it takes the second slot
+	// whatever the mailbox does upstream.
+	releaseReview, ok := acquire(ctx, perAgent["review"])
+	if !ok {
+		t.Fatal("the review should take its own slot while the coder is running")
+	}
+
+	// Both held at once; both come back cleanly.
+	releaseCoder()
+	releaseReview()
+	again, ok := acquire(ctx, perAgent["coder"])
+	if !ok {
+		t.Fatal("the slot should be free again after release")
+	}
+	again()
+}
+
+// One agent's own max is still enforced: two runs of the same agent, at max 1,
+// hold their one slot one at a time.
+func TestAcquireSameAgentDoesNotOverlap(t *testing.T) {
+	// The same bound as above: a release that no longer releases has to fail here,
+	// not hang the run.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	slots := make(chan struct{}, 1)
+
+	release, ok := acquire(ctx, slots)
+	if !ok {
+		t.Fatal("the first run should take its slot")
+	}
+
+	// The second run of the same agent waits, in its own goroutine: a max of 1
+	// means it holds nothing while the first run is up.
+	done := make(chan bool, 1)
+	go func() {
+		_, ok := acquire(ctx, slots)
+		done <- ok
+	}()
+
+	select {
+	case <-done:
+		t.Fatal("a second run of the same agent started while the first still holds its slot")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Freeing the slot is what starts the waiting run.
+	release()
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("the waiting run should acquire once the slot is free")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the waiting run never started")
 	}
 }
 

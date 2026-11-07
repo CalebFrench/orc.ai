@@ -71,7 +71,12 @@ type AgentSettings struct {
 
 	LogDir       string `yaml:"logDir"` // one subdirectory per task; unset saves nothing
 	ShowThinking bool   `yaml:"showThinking"`
-	Max          int    `yaml:"max"` // concurrent runs across all agents
+	// Max is the intended global limit on concurrent runs across all agents. It is
+	// still parsed and defaulted, but nothing enforces it yet: a limit counted by
+	// container label has to span servers, and that is the work that will build it
+	// (global-agent-limit). Until then it has no effect, and the only thing in force
+	// is each agent's own agents.<name>.max.
+	Max int `yaml:"max"`
 
 	// Instance is the agent running the task a prompt is being built for. It
 	// exists only during rendering and is not a config setting.

@@ -30,12 +30,14 @@ var errCrossDevice = syscall.EXDEV
 // logs and appends from looking like new work, and puts the run id where a
 // listing can see it.
 //
-// A claimed task runs on its own goroutine. How many may run at once is set twice
-// over: agent.max across the whole server and agents.<name>.max for the agent the
-// task named. Tasks naming an agent that isn't configured go back to the blocked
-// directory. serveMailbox never stops the server.
+// A claimed task runs on its own goroutine, and how many of the same agent may
+// run at once is the per-agent slot count, agents.<name>.max. Agents with their
+// own slot free run at the same time, whatever other agents are running. agent.max
+// is not enforced here: it is the global limit another piece of work will build,
+// and enforcing it half-way, within one server, would serialise agents that were
+// meant to run side by side. Tasks naming an agent that isn't configured go back
+// to the blocked directory. serveMailbox never stops the server.
 func serveMailbox(ctx context.Context, cfg *OrcAiConfig, root string, submissions *submissions) {
-	global := make(chan struct{}, max(cfg.Agent.Max, 1))
 	perAgent := make(map[string]chan struct{}, len(cfg.Agents))
 	for name, spec := range cfg.Agents {
 		perAgent[name] = make(chan struct{}, max(spec.Max, 1))
@@ -84,7 +86,7 @@ func serveMailbox(ctx context.Context, cfg *OrcAiConfig, root string, submission
 		}
 
 		go func() {
-			release, ok := acquire(ctx, perAgent[agent.Name], global)
+			release, ok := acquire(ctx, perAgent[agent.Name])
 			if !ok {
 				log.Printf("mailbox: %s never ran: shutting down", claimed)
 				return
@@ -107,8 +109,8 @@ func serveMailbox(ctx context.Context, cfg *OrcAiConfig, root string, submission
 
 // acquire takes one slot in each channel, in order, and returns the function that
 // gives them back. It reports false, having taken nothing, if ctx ends first.
-// Always asking in the same order - this agent's slots, then the server's - is
-// what keeps two runs from holding a slot each and waiting on the other forever.
+// Always asking in the same order is what keeps two runs from holding a slot
+// each and waiting on the other forever.
 func acquire(ctx context.Context, slots ...chan struct{}) (release func(), ok bool) {
 	for i, slot := range slots {
 		select {

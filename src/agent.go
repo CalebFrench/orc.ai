@@ -37,7 +37,7 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	id := task.Stem(taskPath, exts)
 	defer submissions.release(run)
 
-	workSource, err := workSourceFor(cfg, agent, id)
+	repo, workSource, err := workSourceFor(cfg, agent, id)
 	if err != nil {
 		log.Printf("agent[%s]: %v", id, err)
 		if _, err := moveTask(taskPath, cfg.Mailbox.Blocked, exts); err != nil {
@@ -52,7 +52,7 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 		return
 	}
 
-	spec, err := containerSpec(cfg, agent, run, id, workSource, prompt)
+	spec, err := containerSpec(cfg, agent, run, id, repo, workSource, prompt)
 	if err != nil {
 		log.Printf("agent[%s]: %v", id, err)
 		return
@@ -186,20 +186,36 @@ func runLogPath(cfg *OrcAiConfig, id, agent, run string) (string, error) {
 	return filepath.Join(dir, agent+"-"+run+task.LogSuffix), nil
 }
 
-// workSourceFor is where /work comes from for one run: the task's worktree when
-// the agent may write, the configured directory when it may not. A read-only agent
-// creates nothing on the way to that answer; a writable one can fail, and the
-// error is the reason its run does not start.
-func workSourceFor(cfg *OrcAiConfig, agent AgentSpec, id string) (string, error) {
-	if !agent.Writable() {
-		return cfg.Docker.WorkDir, nil
+// workSourceFor is where /work comes from for one run, and the repository it sits
+// in: the task's worktree when the agent may write, the configured directory when
+// it may not. The repository is answered for every run, read-only ones included,
+// because every run mounts its git directory and gets the GIT_DIR and
+// GIT_WORK_TREE that point into it. A read-only agent creates nothing on the way
+// to that answer; a writable one can fail, and the error - in either case git's
+// own, for a workDir that is not in a repository - is the reason the run does
+// not start.
+func workSourceFor(cfg *OrcAiConfig, agent AgentSpec, id string) (repo, workSource string, err error) {
+	if repo, err = repoRoot(cfg.Docker.WorkDir); err != nil {
+		return "", "", err
 	}
-	return worktreeFor(cfg, id)
+	if !agent.Writable() {
+		return repo, cfg.Docker.WorkDir, nil
+	}
+	if workSource, err = worktreeFor(cfg, id); err != nil {
+		return "", "", err
+	}
+	return repo, workSource, nil
 }
 
 // containerHome is HOME inside an agent container, and the parent of pi's agent directory:
 // one path, so the env entry and the mount targets cannot disagree about it.
 const containerHome = "/tmp"
+
+// containerRepoGit is where the repository's git directory is mounted, on every run:
+// the branch, the index and the refs a run reads and, with gitDir set, commits
+// against, and the directory GIT_DIR points at. The source of the mount is
+// <repository>/.git, which the caller answers as workSourceFor does.
+const containerRepoGit = "/repo.git"
 
 // containerAgentDir is where pi keeps its own state in a container: its agent directory,
 // which is ~/.pi/agent under containerHome. Nothing sets PI_CODING_AGENT_DIR, so this is
@@ -209,8 +225,8 @@ const containerAgentDir = containerHome + "/.pi/agent"
 
 // containerSpec describes the agent container: the pi image, the resolved agent's
 // provider and model, and the prompt waiting on stdin. Everything it mounts is
-// read-only except /work when this agent's workMode says rw, which is the only
-// directory a run needs to write.
+// read-only except /work when this agent's workMode says rw and /repo.git when
+// its gitDir says otherwise - a permission on each mount, and a guard on both.
 //
 // The three files pi reads are mounted into its agent directory, which is ~/.pi/agent
 // under the container's HOME and therefore /tmp/.pi/agent here: the image writes there,
@@ -230,6 +246,24 @@ const containerAgentDir = containerHome + "/.pi/agent"
 // agent that decides to edit a project it was given read-only finds it cannot,
 // which is the point, and its submission is where the change goes instead.
 //
+// The repository's git directory is mounted the same way, at /repo.git on every
+// run, so the repository path is the caller's, not written down twice: read-only
+// by default, read-write when this agent's gitDir says otherwise. Alongside it,
+// every run gets GIT_WORK_TREE=/work and GIT_DIR - /repo.git/worktrees/<task id>
+// for a run with a worktree, /repo.git for one without - which is what makes git
+// work in a tree whose own .git points at a host path that is not in the
+// container. The worktree's own metadata is what makes the branch, the index and
+// the refs the task's, not the main checkout's, so a change made in one task's
+// container is not a change in another task's worktree; GIT_WORK_TREE is what
+// makes the paths git reports the ones the agent sees at /work.
+//
+// When git.authorName and git.authorEmail are set, the run commits as them: the
+// four GIT_AUTHOR_* and GIT_COMMITTER_* variables, because the container's HOME
+// has no .gitconfig to ask. With neither set, git is left to its own devices.
+//
+// The host's git is not part of any of this: it still makes the worktrees with
+// -C, and the git the container runs is the container's business from the mount
+// and the two variables on.
 // The container runs as the host's uid and gid: a file an agent creates belongs
 // to whoever owns the repository, and git does not call the tree dubious
 // ownership on the way back.
@@ -242,7 +276,7 @@ const containerAgentDir = containerHome + "/.pi/agent"
 // a task without the model repeating itself. It goes in a header rather than the
 // URL because pi interpolates env vars only in env and header values, never in the
 // URL, so a per-run URL would mean a per-run config file.
-func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, workSource, prompt string) (docker.ContainerSpec, error) {
+func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, repo, workSource, prompt string) (docker.ContainerSpec, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return docker.ContainerSpec{}, err
@@ -256,6 +290,16 @@ func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, workSource, promp
 			// configured directory otherwise.
 			Type: mount.TypeBind, Source: workSource, Target: "/work",
 			ReadOnly: !agent.Writable(),
+		},
+		{
+			// The repository's git directory, on every run. Read-only by default: git
+			// can read the branch and the refs and refuse to write them. Read-write
+			// when this agent's gitDir says otherwise, which is what a commit needs
+			// rather than a preference - the index and the branch live here - and it
+			// is this agent's decision only. The same mount carries hooks/ and every
+			// other worktree's metadata, which a read-write agent gets in full.
+			Type: mount.TypeBind, Source: filepath.Join(repo, ".git"),
+			Target: containerRepoGit, ReadOnly: !agent.GitDir,
 		},
 	}
 	if cfg.Docker.ModelsConfig != "" {
@@ -281,20 +325,43 @@ func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, workSource, promp
 		"ai.orc.agent": agent.Name,
 	}
 
+	// HOME has to be said out loud because the user is numeric: the image has no
+	// passwd entry for it, so Docker's answer is "/", and /.cache is not writable.
+	// `go build` then dies before it compiles anything - "failed to initialize build
+	// cache at /.cache/go-build" - which is every agent that builds, not only the
+	// writable ones. /tmp is 1777 in the image, and the build cache, ~/.gitconfig and
+	// any npm cache land there and die with the run.
+	env := []string{"HOME=" + containerHome, "ORC_RUN=" + run,
+		// The pair the worktree's own .git file would have pointed at, with the
+		// container's paths rather than the host's: git works in a tree whose .git
+		// is a file pointing at a directory that is not in the container only when
+		// the directory is mounted and the variables point at it.
+		"GIT_WORK_TREE=/work"}
+	if agent.Writable() {
+		// A run with a worktree: its own metadata, so the branch, the index and
+		// the refs are the task's and not the main checkout's.
+		env = append(env, "GIT_DIR="+containerRepoGit+"/worktrees/"+id)
+	} else {
+		env = append(env, "GIT_DIR="+containerRepoGit)
+	}
+	// The identity a commit is made under, when the config gives one: the same
+	// name and email for author and committer, and only the four variables, so
+	// nothing in the container has to hold an identity.
+	if cfg.Git.AuthorName != "" {
+		env = append(env, "GIT_AUTHOR_NAME="+cfg.Git.AuthorName, "GIT_COMMITTER_NAME="+cfg.Git.AuthorName)
+	}
+	if cfg.Git.AuthorEmail != "" {
+		env = append(env, "GIT_AUTHOR_EMAIL="+cfg.Git.AuthorEmail, "GIT_COMMITTER_EMAIL="+cfg.Git.AuthorEmail)
+	}
+
 	return docker.ContainerSpec{
-		Image:   cfg.Docker.Image,
-		Labels:  labels,
-		Cmd:     []string{"--provider", agent.Provider, "--model", agent.Model, "--mode", "json", "-p"},
-		User:    fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
-		WorkDir: "/work",
-		Stdin:   strings.NewReader(prompt),
-		// HOME has to be said out loud because the user is numeric: the image has no
-		// passwd entry for it, so Docker's answer is "/", and /.cache is not writable.
-		// `go build` then dies before it compiles anything - "failed to initialize build
-		// cache at /.cache/go-build" - which is every agent that builds, not only the
-		// writable ones. /tmp is 1777 in the image, and the build cache, ~/.gitconfig and
-		// any npm cache land there and die with the run.
-		Env:        []string{"HOME=" + containerHome, "ORC_RUN=" + run},
+		Image:      cfg.Docker.Image,
+		Labels:     labels,
+		Cmd:        []string{"--provider", agent.Provider, "--model", agent.Model, "--mode", "json", "-p"},
+		User:       fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
+		WorkDir:    "/work",
+		Stdin:      strings.NewReader(prompt),
+		Env:        env,
 		ExtraHosts: []string{"host.docker.internal:host-gateway"},
 		Mounts:     mounts,
 	}, nil

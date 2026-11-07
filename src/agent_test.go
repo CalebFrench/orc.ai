@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -20,6 +21,7 @@ func TestWorkModeMount(t *testing.T) {
 		t.Fatalf("loadConfig: %v", err)
 	}
 	cfg.Docker.WorkDir = t.TempDir()
+	repo := t.TempDir()
 	worktree := t.TempDir()
 
 	for _, tc := range []struct {
@@ -44,7 +46,7 @@ func TestWorkModeMount(t *testing.T) {
 			t.Errorf("workMode %q settled to %q, want %q", tc.mode, agent.WorkMode, tc.wantMode)
 		}
 
-		spec, err := containerSpec(cfg, agent, "a1b2c3d4e5f6", "fix-thing-1a4b3c4d", tc.source, "prompt")
+		spec, err := containerSpec(cfg, agent, "a1b2c3d4e5f6", "fix-thing-1a4b3c4d", repo, tc.source, "prompt")
 		if err != nil {
 			t.Fatalf("containerSpec: %v", err)
 		}
@@ -69,20 +71,23 @@ func TestWorkModeMount(t *testing.T) {
 }
 
 // TestWorkSourceFor is the decision a mount then reflects: a read-only agent gets
-// the configured directory and creates nothing anywhere, a writable one gets the
-// task's worktree, and a writable agent with no repository gets git's reason rather
-// than a tree - the failure that keeps its run from starting.
+// the repository and the configured directory and creates nothing anywhere, a
+// writable one gets the task's worktree, and either one with no repository gets
+// git's reason rather than a tree - the failure that keeps its run from starting.
 func TestWorkSourceFor(t *testing.T) {
 	const id = "fix-thing-1a4b3c4d"
+	repo := t.TempDir()
+	gitRepo(t, repo)
+
 	agent := AgentSpec{Provider: "p", Model: "m", WorkMode: WorkModeReadOnly}
+	cfg := gitCfg(t, repo, filepath.Join(t.TempDir(), "worktrees"))
 
-	cfg := &OrcAiConfig{}
-	cfg.Docker.WorkDir = t.TempDir()
-	cfg.Git.WorktreeDir = filepath.Join(t.TempDir(), "worktrees")
-
-	got, err := workSourceFor(cfg, agent, id)
+	gotRepo, got, err := workSourceFor(cfg, agent, id)
 	if err != nil {
 		t.Fatalf("read-only workSourceFor: %v", err)
+	}
+	if gotRepo != repo {
+		t.Errorf("read-only repository = %q, want %q", gotRepo, repo)
 	}
 	if got != cfg.Docker.WorkDir {
 		t.Errorf("read-only /work = %q, want %q", got, cfg.Docker.WorkDir)
@@ -91,14 +96,13 @@ func TestWorkSourceFor(t *testing.T) {
 		t.Errorf("a read-only run made %s", cfg.Git.WorktreeDir)
 	}
 
-	repo := t.TempDir()
-	gitRepo(t, repo)
-	cfg = gitCfg(t, repo, filepath.Join(t.TempDir(), "worktrees"))
 	agent.WorkMode = WorkModeReadWrite
-
-	got, err = workSourceFor(cfg, agent, id)
+	gotRepo, got, err = workSourceFor(cfg, agent, id)
 	if err != nil {
 		t.Fatalf("writable workSourceFor: %v", err)
+	}
+	if gotRepo != repo {
+		t.Errorf("writable repository = %q, want %q", gotRepo, repo)
 	}
 	if want := filepath.Join(cfg.Git.WorktreeDir, id); got != want {
 		t.Errorf("writable /work = %q, want %q", got, want)
@@ -107,14 +111,17 @@ func TestWorkSourceFor(t *testing.T) {
 		t.Fatalf("the worktree at %s was not made", got)
 	}
 
-	// No repository: git's own answer, and no worktree directory left behind.
+	// No repository: git's own answer for a writable agent, and no worktree
+	// directory left behind. A read-only agent gets the same refusal, because
+	// every run needs the repository its git directory comes from.
 	cfg = gitCfg(t, t.TempDir(), filepath.Join(t.TempDir(), "worktrees"))
-	got, err = workSourceFor(cfg, agent, id)
-	if err == nil {
-		t.Fatalf("workSourceFor with no repository = %q, want an error", got)
-	}
-	if !strings.Contains(err.Error(), "no git repository") {
-		t.Errorf("error = %v, want it to say there is no git repository", err)
+	for _, mode := range []string{WorkModeReadOnly, WorkModeReadWrite} {
+		agent.WorkMode = mode
+		if _, _, err := workSourceFor(cfg, agent, id); err == nil {
+			t.Fatalf("workSourceFor(%s) with no repository = nil, want an error", mode)
+		} else if !strings.Contains(err.Error(), "no git repository") {
+			t.Errorf("workSourceFor(%s) error = %v, want it to say there is no git repository", mode, err)
+		}
 	}
 	if isDir(cfg.Git.WorktreeDir) {
 		t.Errorf("a run that did not start made %s", cfg.Git.WorktreeDir)
@@ -206,8 +213,9 @@ func TestContainerSpecIdentityAndPiState(t *testing.T) {
 	}
 	agent := cfg.Agents["coder"]
 
+	repo := t.TempDir()
 	workSource := t.TempDir()
-	spec, err := containerSpec(cfg, agent, "a1b2c3d4e5f6", "fix-thing-1a4b3c4d", workSource, "prompt")
+	spec, err := containerSpec(cfg, agent, "a1b2c3d4e5f6", "fix-thing-1a4b3c4d", repo, workSource, "prompt")
 	if err != nil {
 		t.Fatalf("containerSpec: %v", err)
 	}
@@ -235,9 +243,19 @@ func TestContainerSpecIdentityAndPiState(t *testing.T) {
 	if envs["HOME"] != "/tmp" {
 		t.Errorf("HOME = %q, want /tmp", envs["HOME"])
 	}
+	// The git pair: every run gets GIT_WORK_TREE=/work and a GIT_DIR that points
+	// at the mounted git directory - the worktree's own metadata when the agent
+	// is writable, the repository's own when it is not.
+	if envs["GIT_WORK_TREE"] != "/work" {
+		t.Errorf("GIT_WORK_TREE = %q, want /work", envs["GIT_WORK_TREE"])
+	}
+	if want := "/repo.git/worktrees/fix-thing-1a4b3c4d"; envs["GIT_DIR"] != want {
+		t.Errorf("GIT_DIR = %q, want %q for a writable agent", envs["GIT_DIR"], want)
+	}
 
 	want := map[string]mounted{
-		"/work": {source: workSource, readOnly: false},
+		"/work":     {source: workSource, readOnly: false},
+		"/repo.git": {source: filepath.Join(repo, ".git"), readOnly: true},
 		filepath.Join(containerAgentDir, "auth.json"):   {source: filepath.Join(home, ".pi", "agent", "auth.json"), readOnly: true},
 		filepath.Join(containerAgentDir, "mcp.json"):    {source: cfg.Docker.MCPConfig, readOnly: true},
 		filepath.Join(containerAgentDir, "models.json"): {source: cfg.Docker.ModelsConfig, readOnly: true},
@@ -265,5 +283,255 @@ func TestContainerSpecIdentityAndPiState(t *testing.T) {
 		if !seen[target] {
 			t.Errorf("no mount at %s, want it from %q read-only %v", target, w.source, w.readOnly)
 		}
+	}
+}
+
+// TestContainerSpecGitDir covers the flag that makes the git directory's mount
+// writable: read-only on every run by default, read-write for the one agent that
+// sets gitDir, and nobody else's - write access to the repository's git directory
+// is not a decision the other agents inherit.
+func TestContainerSpecGitDir(t *testing.T) {
+	cfg, err := loadConfig("")
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	repo := t.TempDir()
+	workSource := t.TempDir()
+
+	for _, tc := range []struct {
+		name         string
+		agent        AgentSpec
+		wantReadOnly bool
+	}{
+		{"no flag", AgentSpec{Provider: "p", Model: "m", WorkMode: WorkModeReadOnly}, true},
+		{"flag on a read-only agent", AgentSpec{Provider: "p", Model: "m", GitDir: true}, false},
+		{"flag on a writable agent", AgentSpec{Provider: "p", Model: "m", WorkMode: WorkModeReadWrite, GitDir: true}, false},
+	} {
+		spec, err := containerSpec(cfg, tc.agent, "a1b2c3d4e5f6", "fix-thing-1a4b3c4d", repo, workSource, "prompt")
+		if err != nil {
+			t.Fatalf("%s: containerSpec: %v", tc.name, err)
+		}
+		var found bool
+		for _, m := range spec.Mounts {
+			if m.Target != "/repo.git" {
+				continue
+			}
+			found = true
+			if m.Source != filepath.Join(repo, ".git") {
+				t.Errorf("%s: /repo.git comes from %q, want %q", tc.name, m.Source, filepath.Join(repo, ".git"))
+			}
+			if m.ReadOnly != tc.wantReadOnly {
+				t.Errorf("%s: /repo.git ReadOnly = %v, want %v", tc.name, m.ReadOnly, tc.wantReadOnly)
+			}
+		}
+		if !found {
+			t.Errorf("%s: no /repo.git in the mounts", tc.name)
+		}
+	}
+}
+
+// TestContainerSpecGitEnv checks the variables every run gets: GIT_WORK_TREE
+// always, GIT_DIR at the worktree's own metadata when the agent is writable and
+// at the repository's own otherwise, and the commit identity from git.authorName
+// and git.authorEmail when set - all four GIT_AUTHOR_* and GIT_COMMITTER_* - and
+// none of it when neither is set, where git is left to its own devices.
+func TestContainerSpecGitEnv(t *testing.T) {
+	cfg, err := loadConfig("")
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	repo := t.TempDir()
+	id := "fix-thing-1a4b3c4d"
+
+	for _, tc := range []struct {
+		name       string
+		agent      AgentSpec
+		wantGitDir string
+		author     string // git.authorName to set, empty for none
+		email      string // git.authorEmail to set, empty for none
+	}{
+		{"read-only agent", AgentSpec{Provider: "p", Model: "m"}, "/repo.git", "", ""},
+		{"writable agent", AgentSpec{Provider: "p", Model: "m", WorkMode: WorkModeReadWrite}, "/repo.git/worktrees/" + id, "", ""},
+		{"with an identity", AgentSpec{Provider: "p", Model: "m", WorkMode: WorkModeReadWrite}, "/repo.git/worktrees/" + id, "orc.ai agent", "agent@localhost"},
+	} {
+		cfg.Git.AuthorName, cfg.Git.AuthorEmail = tc.author, tc.email
+		spec, err := containerSpec(cfg, tc.agent, "a1b2c3d4e5f6", id, repo, t.TempDir(), "prompt")
+		if err != nil {
+			t.Fatalf("%s: containerSpec: %v", tc.name, err)
+		}
+		envs := map[string]string{}
+		for _, e := range spec.Env {
+			for i, c := range e {
+				if c == '=' {
+					envs[e[:i]] = e[i+1:]
+				}
+			}
+		}
+		if envs["GIT_WORK_TREE"] != "/work" {
+			t.Errorf("%s: GIT_WORK_TREE = %q, want /work", tc.name, envs["GIT_WORK_TREE"])
+		}
+		if envs["GIT_DIR"] != tc.wantGitDir {
+			t.Errorf("%s: GIT_DIR = %q, want %q", tc.name, envs["GIT_DIR"], tc.wantGitDir)
+		}
+		for k, want := range map[string]string{
+			"GIT_AUTHOR_NAME":     tc.author,
+			"GIT_AUTHOR_EMAIL":    tc.email,
+			"GIT_COMMITTER_NAME":  tc.author,
+			"GIT_COMMITTER_EMAIL": tc.email,
+		} {
+			if envs[k] != want {
+				t.Errorf("%s: %s = %q, want %q", tc.name, k, envs[k], want)
+			}
+		}
+	}
+}
+
+// TestGitEnvWorksInAWorktree runs the git the container would run, with the
+// environment containerSpec answers and the container's paths mapped onto the
+// host: /work is the worktree's path, /repo.git the repository's git directory.
+// It proves the pair is a working pair - status, diff, add and commit all
+// answer, with no not-a-repository - the commit is made under the identity the
+// config gave, and it lands on the worktree's own branch: the main checkout and
+// the other worktrees' trees, branches and indexes are left as they were.
+func TestGitEnvWorksInAWorktree(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	repo := t.TempDir()
+	gitRepo(t, repo)
+	cfg := gitCfg(t, repo, filepath.Join(t.TempDir(), "wt"))
+	cfg.Git.AuthorName = "orc.ai agent"
+	cfg.Git.AuthorEmail = "agent@localhost"
+	cfg.Agents = map[string]AgentSpec{
+		"coder": {Provider: "p", Model: "m", WorkMode: WorkModeReadWrite, GitDir: true},
+	}
+	if err := cfg.validateAgents(); err != nil {
+		t.Fatalf("validateAgents: %v", err)
+	}
+	agent := cfg.Agents["coder"]
+
+	const id, other, run = "fix-thing-1a4b3c4d", "another-ticket-99887766", "a1b2c3d4e5f6"
+	srcRepo, worktree, err := workSourceFor(cfg, agent, id)
+	if err != nil {
+		t.Fatalf("workSourceFor: %v", err)
+	}
+	otherTree, err := worktreeFor(cfg, other)
+	if err != nil {
+		t.Fatalf("worktreeFor the other ticket: %v", err)
+	}
+
+	spec, err := containerSpec(cfg, agent, run, id, srcRepo, worktree, "prompt")
+	if err != nil {
+		t.Fatalf("containerSpec: %v", err)
+	}
+
+	// The spec's environment, with the container's paths mapped onto the host, and
+	// the machine's own git settings excluded, so the identity can only come from
+	// the four variables: that is the condition HOME=/tmp and no .gitconfig put
+	// the container in.
+	env := map[string]string{
+		"GIT_WORK_TREE":       worktree,
+		"GIT_DIR":             filepath.Join(repo, ".git", "worktrees", id),
+		"GIT_CONFIG_GLOBAL":   "/dev/null",
+		"GIT_CONFIG_NOSYSTEM": "1",
+	}
+	for _, e := range spec.Env {
+		for i, c := range e {
+			if c == '=' {
+				k, v := e[:i], e[i+1:]
+				if k != "GIT_WORK_TREE" && k != "GIT_DIR" {
+					env[k] = v
+				}
+			}
+		}
+	}
+	envList := make([]string, 0, len(env))
+	for k, v := range env {
+		envList = append(envList, k+"="+v)
+	}
+
+	gitIn := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = envList
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	// Where main stands before the run touches anything.
+	mainBefore, err := git(repo, "rev-parse", "main")
+	if err != nil {
+		t.Fatalf("rev-parse main: %v", err)
+	}
+
+	// status answers in the tree the agent sees, and diff and add work against the
+	// worktree's own index.
+	gitIn(worktree, "status")
+	if err := os.WriteFile(filepath.Join(worktree, "work.txt"), []byte("the work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(worktree, "add", "work.txt")
+	if out := gitIn(worktree, "status", "--porcelain"); out != "A  work.txt" {
+		t.Errorf("status after add = %q, want the staged file and nothing else", out)
+	}
+	if out := gitIn(worktree, "diff", "--cached"); !strings.Contains(out, "work.txt") {
+		t.Errorf("diff --cached = %q, want the staged file", out)
+	}
+
+	// The commit is made under the identity the config gave, author and committer
+	// both, with no machine identity to fall back on.
+	gitIn(worktree, "commit", "-m", "the work")
+	want := "orc.ai agent agent@localhost orc.ai agent agent@localhost"
+	if out := gitIn(worktree, "log", "-1", "--format=%an %ae %cn %ce"); out != want {
+		t.Errorf("commit identity = %q, want %q", out, want)
+	}
+
+	// The branch is the worktree's own: it moved with the commit, and the main
+	// checkout's branch did not.
+	mainAfter, err := git(repo, "rev-parse", "main")
+	if err != nil {
+		t.Fatalf("rev-parse main: %v", err)
+	}
+	if mainBefore != mainAfter {
+		t.Errorf("main moved from %s to %s, want it left as it was", mainBefore, mainAfter)
+	}
+	if branch, err := git(repo, "rev-parse", "refs/heads/"+id); err != nil || branch != gitIn(worktree, "rev-parse", "HEAD") {
+		t.Errorf("branch %s = %q (%v), want the worktree's HEAD", id, branch, err)
+	}
+
+	// The other worktree felt nothing: its tree has no file, its index staged
+	// nothing, its branch did not move. Its own variables point at its own
+	// corner of the git directory, the way the second container's would.
+	otherEnv := make([]string, 0, len(envList)+2)
+	for _, e := range envList {
+		if k := e[:strings.IndexByte(e, '=')]; k == "GIT_WORK_TREE" || k == "GIT_DIR" {
+			continue // a second definition would not override the first
+		}
+		otherEnv = append(otherEnv, e)
+	}
+	otherEnv = append(otherEnv, "GIT_WORK_TREE="+otherTree, "GIT_DIR="+filepath.Join(repo, ".git", "worktrees", other))
+	otherGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = otherTree
+		cmd.Env = otherEnv
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if out := otherGit("status", "--porcelain"); out != "" {
+		t.Errorf("the other worktree's status = %q, want it clean", out)
+	}
+	if _, err := os.Stat(filepath.Join(otherTree, "work.txt")); !os.IsNotExist(err) {
+		t.Errorf("the other worktree holds work.txt, want nothing of this task's work there")
+	}
+	if b, err := git(repo, "rev-parse", "refs/heads/"+other); err != nil || b != otherGit("rev-parse", "HEAD") {
+		t.Errorf("branch %s = %q (%v), want the other worktree's HEAD, moved by nothing", other, b, err)
 	}
 }

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/moby/moby/api/types/mount"
 )
 
 // TestWorkModeMount checks what containerSpec does with the /work source it is
@@ -175,18 +177,237 @@ func TestRunAgentSendsAnUntreeableTaskBack(t *testing.T) {
 	}
 }
 
+// TestRelativeMountSourcesLiveInTheRunTree is the point of resolving late: `./docs` means the
+// docs in the tree this run was given, wherever that tree is, and a relative source that is not
+// there stops the run instead of mounting a path that does not exist.
+func TestRelativeMountSourcesLiveInTheRunTree(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	cfg := &OrcAiConfig{}
+	cfg.Docker.Mounts = []Mount{{Source: "./docs", Target: "/docs"}}
+
+	one := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(one, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agent := AgentSpec{Name: "review", WorkMode: WorkModeReadOnly}
+
+	got, err := mountsFor(cfg, agent, one)
+	if err != nil {
+		t.Fatalf("mountsFor: %v", err)
+	}
+	var found bool
+	for _, m := range got {
+		if m.Target != "/docs" {
+			continue
+		}
+		found = true
+		if want := filepath.Join(one, "docs"); m.Source != want {
+			t.Errorf("/docs comes from %q, want it in this run's tree: %q", m.Source, want)
+		}
+	}
+	if !found {
+		t.Fatalf("no /docs in %+v", got)
+	}
+
+	// Another run, another tree: the same config points somewhere else, which is the
+	// whole reason it is not resolved at load.
+	two := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(two, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err = mountsFor(cfg, agent, two)
+	if err != nil {
+		t.Fatalf("mountsFor in a second tree: %v", err)
+	}
+	for _, m := range got {
+		if m.Target == "/docs" && m.Source != filepath.Join(two, "docs") {
+			t.Errorf("/docs comes from %q, want %q", m.Source, filepath.Join(two, "docs"))
+		}
+	}
+
+	// Not in the tree: the run does not start, and the error says which source.
+	cfg.Docker.Mounts = []Mount{{Source: "./nowhere", Target: "/nowhere"}}
+	if _, err := mountsFor(cfg, agent, one); err == nil {
+		t.Fatal("mountsFor with a source missing from the tree = nil, want an error")
+	} else if !strings.Contains(err.Error(), "./nowhere") {
+		t.Errorf("error = %v, want it naming the source", err)
+	}
+}
+
 // mounted says where a target comes from and whether it is read-only, which is
 // the whole of what a mount decision is.
 type mounted struct {
+	typ      mount.Type // zero value means a bind, which is what most entries are
 	source   string
 	readOnly bool
 }
 
-// TestContainerSpecIdentityAndPiState checks the two changes that came together:
-// the container runs as the host's user, so a file it writes is the repository
-// owner's rather than root's, and pi's state therefore cannot live in /root/.pi,
-// which that user cannot write. PI_CODING_AGENT_DIR points pi at a directory the
-// user owns, and the three files pi reads sit under it, read-only.
+// TestMountsFor is the merge the container's mounts come out of: the automatic
+// /work entry first, then docker.mounts, which every agent gets, then the agent's
+// own, each replacing what it meets at its target whole - source and mode, not
+// field by field. The result is asserted as a set, seen and leftovers, as in
+// TestContainerSpecIdentityAndPiState, so a dropped or a duplicated mount fails
+// here rather than at container creation.
+func TestMountsFor(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		common []Mount
+		agent  AgentSpec
+		source string
+		want   map[string]mounted
+	}{
+		{
+			// A tmpfs has no source and is writable by construction: it is how a run is
+			// given somewhere to write without any host path becoming writable.
+			name:   "a tmpfs from docker.mounts is in every container",
+			common: []Mount{{Type: mountTypeTmpfs, Target: "/tmp/.pi/agent"}},
+			agent:  AgentSpec{Name: "review", WorkMode: WorkModeReadOnly},
+			source: "/workdir",
+			want: map[string]mounted{
+				"/work":          {source: "/workdir", readOnly: true},
+				"/tmp/.pi/agent": {typ: mount.TypeTmpfs},
+			},
+		},
+		{
+			// The agent's own entry replaces a common one at the same target, tmpfs or
+			// bind, because a target holds one mount and the later entry is the answer.
+			name:   "an agent's tmpfs replaces a common bind at that target",
+			common: []Mount{{Source: "/host-dir", Target: "/tmp/.pi/agent"}},
+			agent: AgentSpec{
+				Name:     "coder",
+				WorkMode: WorkModeReadWrite,
+				Mounts:   []Mount{{Type: mountTypeTmpfs, Target: "/tmp/.pi/agent"}},
+			},
+			source: "/worktree",
+			want: map[string]mounted{
+				"/work":          {source: "/worktree", readOnly: false},
+				"/tmp/.pi/agent": {typ: mount.TypeTmpfs},
+			},
+		},
+		{
+			name:   "no mounts anywhere",
+			agent:  AgentSpec{Name: "review", WorkMode: WorkModeReadOnly},
+			source: "/workdir",
+			want: map[string]mounted{
+				"/work": {source: "/workdir", readOnly: true},
+			},
+		},
+		{
+			name:   "a writable agent's /work is the caller's source, writable",
+			agent:  AgentSpec{Name: "coder", WorkMode: WorkModeReadWrite},
+			source: "/worktree",
+			want: map[string]mounted{
+				"/work": {source: "/worktree", readOnly: false},
+			},
+		},
+		{
+			// A mount at /work replaces the automatic entry, source and mode alike,
+			// and without a mode of its own it is read-only: a config that mentions
+			// /work cannot make it writable by omission.
+			name:   "a common mount at /work replaces the automatic entry",
+			common: []Mount{{Source: "/elsewhere", Target: "/work"}},
+			agent:  AgentSpec{Name: "coder", WorkMode: WorkModeReadWrite},
+			source: "/worktree",
+			want: map[string]mounted{
+				"/work": {source: "/elsewhere", readOnly: true},
+			},
+		},
+		{
+			name:   "the agent's own entry replaces a common one whole, rw included",
+			common: []Mount{{Source: "/shared", Target: "/shared", Mode: "rw"}},
+			agent: AgentSpec{
+				Name:     "coder",
+				WorkMode: WorkModeReadOnly,
+				Mounts:   []Mount{{Source: "/shared-mine", Target: "/shared"}},
+			},
+			source: "/workdir",
+			want: map[string]mounted{
+				"/work":   {source: "/workdir", readOnly: true},
+				"/shared": {source: "/shared-mine", readOnly: true},
+			},
+		},
+		{
+			name: "common mounts and the agent's own together",
+			common: []Mount{
+				{Source: "/common", Target: "/common"},
+				{Source: "/agent-dir", Target: "/tmp/.pi/agent"},
+				{Source: "/auth", Target: "/tmp/.pi/agent/auth.json", Mode: "rw"},
+			},
+			agent: AgentSpec{
+				Name:     "coder",
+				WorkMode: WorkModeReadWrite,
+				Mounts:   []Mount{{Source: "/docs", Target: "/docs"}},
+			},
+			source: "/worktree",
+			want: map[string]mounted{
+				"/work":                    {source: "/worktree", readOnly: false},
+				"/common":                  {source: "/common", readOnly: true},
+				"/tmp/.pi/agent":           {source: "/agent-dir", readOnly: true},
+				"/tmp/.pi/agent/auth.json": {source: "/auth", readOnly: false},
+				"/docs":                    {source: "/docs", readOnly: true},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &OrcAiConfig{}
+			cfg.Docker.Mounts = tc.common
+			got, err := mountsFor(cfg, tc.agent, tc.source)
+			if err != nil {
+				t.Fatalf("mountsFor: %v", err)
+			}
+
+			// The count as well as the set: a duplicate target would pass the set and
+			// still be a container Docker refuses to create.
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %d mounts, want %d: %+v", len(got), len(tc.want), got)
+			}
+			seen := map[string]bool{}
+			for _, m := range got {
+				if seen[m.Target] {
+					t.Fatalf("two mounts at %s", m.Target)
+				}
+				seen[m.Target] = true
+				w, ok := tc.want[m.Target]
+				if !ok {
+					t.Errorf("unexpected mount at %s from %s", m.Target, m.Source)
+					continue
+				}
+				if w.typ == mount.TypeTmpfs {
+					if m.Type != mount.TypeTmpfs || m.Source != "" {
+						t.Errorf("%s is %s from %q, want a tmpfs with no source", m.Target, m.Type, m.Source)
+					}
+					continue // nothing else to compare: no source, and writable by nature
+				}
+				if m.Type != mount.TypeBind {
+					t.Errorf("%s Type = %s, want bind", m.Target, m.Type)
+				}
+				if w.typ != "" && w.typ != m.Type {
+					t.Errorf("%s Type = %s, want %s", m.Target, m.Type, w.typ)
+				}
+				if m.Source != w.source {
+					t.Errorf("%s comes from %q, want %q", m.Target, m.Source, w.source)
+				}
+				if m.ReadOnly != w.readOnly {
+					t.Errorf("%s ReadOnly = %v, want %v", m.Target, m.ReadOnly, w.readOnly)
+				}
+			}
+			for target, w := range tc.want {
+				if !seen[target] {
+					t.Errorf("no mount at %s, want it from %q read-only %v", target, w.source, w.readOnly)
+				}
+			}
+		})
+	}
+}
+
+// TestContainerSpecIdentityAndPiState checks the container's identity and its
+// filesystem: it runs as the host's user, so a file it writes is the repository
+// owner's rather than root's, with HOME=/tmp, where that user can keep a go build
+// cache. The mounts are exactly the configured list - the automatic /work entry
+// and what the config declares - and nothing sets PI_CODING_AGENT_DIR: the
+// directory the config mounts at /tmp/.pi/agent is pi's own default under that
+// HOME, and pi finds it without help.
 func TestContainerSpecIdentityAndPiState(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	home := os.Getenv("HOME")
@@ -196,10 +417,19 @@ func TestContainerSpecIdentityAndPiState(t *testing.T) {
 		t.Fatalf("loadConfig: %v", err)
 	}
 	cfg.Docker.WorkDir = t.TempDir()
-	cfg.Docker.MCPConfig = filepath.Join(home, "mcp.json")
-	cfg.Docker.ModelsConfig = filepath.Join(home, "models.json")
+
+	agentDir := t.TempDir()
+	auth := filepath.Join(home, ".pi", "agent", "auth.json")
+	docs := t.TempDir()
+	// The whole filesystem a container gets, as the config says it, in the place
+	// pi looks under HOME=/tmp.
+	cfg.Docker.Mounts = []Mount{
+		{Source: agentDir, Target: "/tmp/.pi/agent"},
+		{Source: auth, Target: "/tmp/.pi/agent/auth.json"},
+	}
 	cfg.Agents = map[string]AgentSpec{
-		"coder": {Provider: "p", Model: "m", WorkMode: WorkModeReadWrite},
+		"coder": {Provider: "p", Model: "m", WorkMode: WorkModeReadWrite,
+			Mounts: []Mount{{Source: docs, Target: "/docs"}}},
 	}
 	if err := cfg.validateAgents(); err != nil {
 		t.Fatalf("validateAgents: %v", err)
@@ -237,10 +467,10 @@ func TestContainerSpecIdentityAndPiState(t *testing.T) {
 	}
 
 	want := map[string]mounted{
-		"/work": {source: workSource, readOnly: false},
-		filepath.Join(containerAgentDir, "auth.json"):   {source: filepath.Join(home, ".pi", "agent", "auth.json"), readOnly: true},
-		filepath.Join(containerAgentDir, "mcp.json"):    {source: cfg.Docker.MCPConfig, readOnly: true},
-		filepath.Join(containerAgentDir, "models.json"): {source: cfg.Docker.ModelsConfig, readOnly: true},
+		"/work":                    {source: workSource, readOnly: false},
+		"/tmp/.pi/agent":           {source: agentDir, readOnly: true},
+		"/tmp/.pi/agent/auth.json": {source: auth, readOnly: true},
+		"/docs":                    {source: docs, readOnly: true},
 	}
 	// The set is what is asserted, not just the members: a mount that is absent
 	// never appears in spec.Mounts to be checked, and a dropped /pi or a /work that

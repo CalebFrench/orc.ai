@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -19,7 +20,7 @@ func TestWriteMCPConfig(t *testing.T) {
 		t.Fatalf("writeMCPConfig: %v", err)
 	}
 
-	data, err := os.ReadFile(cfg.Docker.MCPConfig)
+	data, err := os.ReadFile(filepath.Join(cfg.Docker.AgentDir, "mcp.json"))
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
@@ -44,8 +45,8 @@ func TestWriteMCPConfig(t *testing.T) {
 	}
 }
 
-// With no path configured nothing is written and nothing fails: the agents simply
-// have no way to submit.
+// With no agent directory configured nothing is written and nothing fails: the
+// agents simply have no way to submit.
 func TestWriteMCPConfigUnset(t *testing.T) {
 	t.Chdir(t.TempDir())
 
@@ -53,7 +54,7 @@ func TestWriteMCPConfigUnset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	cfg.Docker.MCPConfig = ""
+	cfg.Docker.AgentDir = ""
 
 	if err := writeMCPConfig(cfg); err != nil {
 		t.Fatalf("writeMCPConfig: %v", err)

@@ -34,7 +34,8 @@ type servedModels struct {
 }
 
 // writeModelsConfig asks docker.modelBaseURL which models it has loaded and writes
-// the catalog every container mounts as <PI_CODING_AGENT_DIR>/models.json.
+// the catalog into docker.agentDir, where the configured mount puts it in every
+// container's pi agent directory.
 //
 // The router is asked rather than the config believed, for two reasons: which GGUFs
 // are loaded right now is only true of the router, and a model name that is not
@@ -50,9 +51,10 @@ type servedModels struct {
 // providers; that would want a catalog per provider rather than one URL for all.
 func writeModelsConfig(cfg *OrcAiConfig) error {
 	base := strings.TrimSuffix(strings.TrimSpace(cfg.Docker.ModelBaseURL), "/")
-	if base == "" || cfg.Docker.ModelsConfig == "" {
-		return nil // no router to declare
+	if base == "" || strings.TrimSpace(cfg.Docker.AgentDir) == "" {
+		return nil // no router to declare, or no directory to declare it in
 	}
+	path := filepath.Join(cfg.Docker.AgentDir, "models.json")
 
 	client := &http.Client{Timeout: 10 * time.Second}
 	url := base + "/v1/models"
@@ -111,12 +113,12 @@ func writeModelsConfig(cfg *OrcAiConfig) error {
 	}
 	data = append(data, '\n')
 
-	if dir := filepath.Dir(cfg.Docker.ModelsConfig); dir != "" {
+	if dir := filepath.Dir(path); dir != "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
 	}
-	return os.WriteFile(cfg.Docker.ModelsConfig, data, 0o644)
+	return os.WriteFile(path, data, 0o644)
 }
 
 func sortedKeys(set map[string]bool) []string {

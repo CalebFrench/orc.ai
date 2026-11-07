@@ -352,3 +352,277 @@ agents:
 		t.Errorf("err = %v, want it to name the bad workMode", err)
 	}
 }
+
+// Mount sources resolve against docker.workDir, not the working directory the
+// server was started from - deliberate, and different from mailbox.* and
+// agent.logDir - so the same config names the same container however the server
+// was started. The test runs from a temp directory that is not the project, so a
+// source that had resolved against the working directory would point somewhere
+// else.
+// TestMountSourcesResolveAtTheRightTime checks the split: ~ expands and an absolute path is
+// cleaned at load, while a relative one is left as written, because it means inside the tree the
+// run was given and no tree exists until a task is claimed.
+func TestMountSourcesResolveAtTheRightTime(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	workDir := t.TempDir()
+	writeLocal(t, fmt.Sprintf(`
+docker:
+  workDir: %q
+  mounts:
+    - {source: ./orc-agent, target: /tmp/.pi/agent}
+    - {source: ~/.pi/agent/auth.json, target: /tmp/.pi/agent/auth.json}
+    - {source: /absolute/source, target: docs}
+`, workDir))
+
+	cfg, err := loadConfig("")
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+
+	if cfg.Docker.Mounts[0].Source != "./orc-agent" {
+		t.Errorf("relative source = %q, want it left as written for the run to resolve",
+			cfg.Docker.Mounts[0].Source)
+	}
+	if want := filepath.Join(home, ".pi", "agent", "auth.json"); cfg.Docker.Mounts[1].Source != want {
+		t.Errorf("~ source = %q, want it under the home directory: %q",
+			cfg.Docker.Mounts[1].Source, want)
+	}
+	if cfg.Docker.Mounts[2].Source != "/absolute/source" {
+		t.Errorf("absolute source = %q, want it untouched", cfg.Docker.Mounts[2].Source)
+	}
+	// A target is a path in the container: absolute and cleaned, a bare name under
+	// the root.
+	if cfg.Docker.Mounts[2].Target != "/docs" {
+		t.Errorf("target = %q, want /docs", cfg.Docker.Mounts[2].Target)
+	}
+	// An entry without a mode settles to read-only, like an agent's workMode does.
+	if cfg.Docker.Mounts[0].Mode != WorkModeReadOnly {
+		t.Errorf("unset mode settled to %q, want %q", cfg.Docker.Mounts[0].Mode, WorkModeReadOnly)
+	}
+}
+
+// What a mount list may not hold, each refused at load with the entry named: a
+// mode that is not ro or rw, and two entries at the same target - the merge's
+// answer for the second would be a container Docker refuses to create, so it is
+// refused here rather than at container creation with Docker's reason.
+func TestMountEntriesAreRefused(t *testing.T) {
+	t.Run("a tmpfs with a source", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		writeLocal(t, `
+docker:
+  mounts:
+    - {type: tmpfs, source: /a, target: /tmp/.pi/agent}
+`)
+		_, err := loadConfig("")
+		if err == nil || !strings.Contains(err.Error(), "a tmpfs comes from nowhere") {
+			t.Errorf("err = %v, want it refusing a tmpfs with a source", err)
+		}
+	})
+
+	t.Run("a tmpfs with a mode", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		writeLocal(t, `
+docker:
+  mounts:
+    - {type: tmpfs, target: /tmp/.pi/agent, mode: ro}
+`)
+		_, err := loadConfig("")
+		if err == nil || !strings.Contains(err.Error(), "writable by definition") {
+			t.Errorf("err = %v, want it refusing a mode on a tmpfs", err)
+		}
+	})
+
+	t.Run("a type that is neither bind nor tmpfs", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		writeLocal(t, `
+docker:
+  mounts:
+    - {type: volume, source: /a, target: /a}
+`)
+		_, err := loadConfig("")
+		if err == nil || !strings.Contains(err.Error(), `type is "volume"`) {
+			t.Errorf("err = %v, want it naming the unsupported type", err)
+		}
+	})
+
+	t.Run("a mode that is not ro or rw", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		writeLocal(t, `
+docker:
+  mounts:
+    - {source: /a, target: /a, mode: write}
+`)
+		_, err := loadConfig("")
+		if err == nil || !strings.Contains(err.Error(), "docker.mounts[0].mode") {
+			t.Errorf("err = %v, want it naming the bad mode", err)
+		}
+	})
+
+	t.Run("the same in one agent's list", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		writeLocal(t, `
+agents:
+  coder:
+    provider: p
+    model: m
+    mounts:
+      - {source: /a, target: /a, mode: rw-}
+`)
+		_, err := loadConfig("")
+		if err == nil || !strings.Contains(err.Error(), "agents.coder.mounts[0].mode") {
+			t.Errorf("err = %v, want it naming the agent's bad mode", err)
+		}
+	})
+
+	t.Run("two entries at one target in docker.mounts", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		writeLocal(t, `
+docker:
+  mounts:
+    - {source: /a, target: /same}
+    - {source: /b, target: /same}
+`)
+		_, err := loadConfig("")
+		if err == nil || !strings.Contains(err.Error(), "/same") {
+			t.Errorf("err = %v, want it naming the repeated target", err)
+		}
+	})
+
+	t.Run("two entries at one target in one agent's list", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		writeLocal(t, `
+agents:
+  coder:
+    provider: p
+    model: m
+    mounts:
+      - {source: /a, target: /same}
+      - {source: /b, target: /same}
+`)
+		_, err := loadConfig("")
+		if err == nil || !strings.Contains(err.Error(), "/same") {
+			t.Errorf("err = %v, want it naming the repeated target", err)
+		}
+	})
+
+	t.Run("an empty source or target", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		writeLocal(t, `
+docker:
+  mounts:
+    - {source: "", target: /a}
+    - {source: /b}
+`)
+		_, err := loadConfig("")
+		if err == nil || !strings.Contains(err.Error(), "docker.mounts") {
+			t.Errorf("err = %v, want it naming the entry", err)
+		}
+	})
+
+	// The same target in docker.mounts and an agent's own list is not a conflict:
+	// the agent's entry replaces the common one whole, which is how one agent gets
+	// a different /work than the rest.
+	t.Run("the same target in both lists is a replacement, not a conflict", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		writeLocal(t, `
+docker:
+  mounts:
+    - {source: /common, target: /work}
+agents:
+  coder:
+    provider: p
+    model: m
+    workMode: rw
+    mounts:
+      - {source: /own, target: /work, mode: rw}
+`)
+		cfg, err := loadConfig("")
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		got, err := mountsFor(cfg, cfg.Agents["coder"], "/worktree")
+		if err != nil {
+			t.Fatalf("mountsFor: %v", err)
+		}
+		if len(got) != 1 || got[0].Target != "/work" || got[0].Source != "/own" || got[0].ReadOnly {
+			t.Errorf("mountsFor = %+v, want the agent's /work alone, from /own and writable", got)
+		}
+	})
+}
+
+// Mount lists layer the way agent entries do: a list the project writes is the
+// whole list, not a patch on the machine's, and an agent keeps what its layer gave
+// it - the machine's reviewer keeps its own mount the project never named.
+func TestMountListsReplaceWholeAcrossLayers(t *testing.T) {
+	writeGlobal(t, `
+docker:
+  mounts:
+    - {source: /global-one, target: /global-one}
+    - {source: /global-two, target: /global-two, mode: rw}
+agents:
+  planner:
+    provider: p
+    model: m
+  reviewer:
+    provider: p
+    model: m
+    mounts:
+      - {source: /reviewer, target: /reviewer}
+`)
+	writeLocal(t, `
+docker:
+  mounts:
+    - {source: /local-one, target: /local-one}
+agents:
+  planner:
+    provider: p
+    model: m
+    mounts:
+      - {source: /planner, target: /planner}
+`)
+
+	cfg, err := loadConfig("")
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+
+	// The project's list is the whole of docker.mounts: one entry, not three.
+	if len(cfg.Docker.Mounts) != 1 || cfg.Docker.Mounts[0].Source != "/local-one" {
+		t.Errorf("docker.mounts = %+v, want the project's list, not the machine's patched",
+			cfg.Docker.Mounts)
+	}
+	// planner was named in full, so it is the project's, own mount and all.
+	if got := cfg.Agents["planner"].Mounts; len(got) != 1 || got[0].Source != "/planner" {
+		t.Errorf("planner mounts = %+v, want the project's", got)
+	}
+	// The project said nothing about reviewer: the machine's agent stands, mount included.
+	if got := cfg.Agents["reviewer"].Mounts; len(got) != 1 || got[0].Source != "/reviewer" {
+		t.Errorf("reviewer mounts = %+v, want the machine's left in place", got)
+	}
+}
+
+// Every declared source has to exist before a task is claimed, and a missing one
+// is named. Nothing is created on a run's behalf to make the check pass.
+func TestCheckMountSources(t *testing.T) {
+	cfg := &OrcAiConfig{}
+	cfg.Agents = map[string]AgentSpec{"coder": {Provider: "p", Model: "m"}}
+	if err := cfg.checkMountSources(); err != nil {
+		t.Fatalf("no mounts declared: %v", err)
+	}
+
+	present := t.TempDir()
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	cfg.Docker.Mounts = []Mount{{Source: present, Target: "/present"}}
+	coder := cfg.Agents["coder"]
+	coder.Mounts = []Mount{
+		{Source: present, Target: "/again"}, // same source, another target: checked once
+		{Source: missing, Target: "/missing"},
+	}
+	cfg.Agents["coder"] = coder
+	err := cfg.checkMountSources()
+	if err == nil || !strings.Contains(err.Error(), missing) {
+		t.Errorf("err = %v, want it naming the missing source %s", err, missing)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -35,6 +36,12 @@ type AgentSpec struct {
 	// A writable agent's /work is its own worktree; a read-only one gets the
 	// configured directory. See workSourceFor.
 	WorkMode string `yaml:"workMode"`
+
+	// Mounts is what this agent's container gets that the common docker.mounts does
+	// not. An entry with a target a common entry already holds replaces it whole,
+	// source and mode alike, rather than field by field - the rule agent entries
+	// already use. See Mount.
+	Mounts []Mount `yaml:"mounts"`
 }
 
 // The two work modes an agent can be given. A third, committing to a repository
@@ -45,8 +52,40 @@ const (
 	WorkModeReadWrite = "rw"
 )
 
+// The two kinds of mount an entry can be. A bind comes from the host; a tmpfs is an empty
+// writable directory in memory, which is the only way a run gets somewhere to write that
+// outlives nothing and hands nothing on the host write access.
+const (
+	mountTypeBind  = "bind"
+	mountTypeTmpfs = "tmpfs"
+)
+
 // Writable reports whether this agent's container gets /work read-write.
 func (a AgentSpec) Writable() bool { return a.WorkMode == WorkModeReadWrite }
+
+// Mount is one entry of a mount list, docker.mounts or agents.<name>.mounts. A bind
+// entry, the default, has the container's path at Target coming from the host's Source.
+// A tmpfs entry has no source: it is an empty directory in memory, writable by
+// construction and gone with the container, which is how a run is given somewhere to
+// write without anything on the host becoming writable.
+//
+// Mode is "ro" unless it says "rw", so a bind entry has to be told it may be written
+// rather than getting that by omission - leaving it off cannot hand out write access by
+// accident. A tmpfs is writable and has no mode: say neither source nor mode with one.
+//
+// Source is resolved at load: ~ expands to the home directory, an absolute path
+// stands as it is, and a relative one resolves against docker.workDir rather than
+// the working directory the server was started from - deliberate, and different
+// from mailbox.* and agent.logDir, which still mean that. Target is the path inside
+// the container, made absolute and cleaned. A mount at /work replaces the
+// automatic entry workMode provides, source and mode alike.
+type Mount struct {
+	// Type is "bind", the default, or "tmpfs".
+	Type   string `yaml:"type"`
+	Source string `yaml:"source"`
+	Target string `yaml:"target"`
+	Mode   string `yaml:"mode"`
+}
 
 // AgentSettings is the agent block: settings shared by every run.
 type AgentSettings struct {
@@ -101,10 +140,13 @@ type OrcAiConfig struct {
 		// from. Defaults to the working directory of the server.
 		WorkDir string `yaml:"workDir"`
 
-		// MCPConfig is where the server writes the pi MCP config at startup, and
-		// what it mounts read-only into every agent container so pi can call us
-		// back. Unset leaves the agents with no way to submit results.
-		MCPConfig string `yaml:"mcpConfig"`
+		// AgentDir is the host directory that becomes pi's agent directory in a
+		// container: the server writes its two generated files into it at startup -
+		// mcp.json, the way back to this server, and models.json, the catalog of
+		// whatever modelBaseURL serves - and a configured mount puts it where pi
+		// looks, /tmp/.pi/agent under the container's HOME. Unset writes nothing,
+		// and leaves the agents with no way to submit results.
+		AgentDir string `yaml:"agentDir"`
 
 		// ModelBaseURL is the OpenAI-compatible endpoint the containers are told
 		// to talk to, without the /v1, e.g. http://192.168.1.77:8192. At startup the
@@ -117,9 +159,9 @@ type OrcAiConfig struct {
 		// nothing, and agents use whatever pi's image and auth.json already give them.
 		ModelBaseURL string `yaml:"modelBaseURL"`
 
-		// ModelsConfig is where that catalog is written, and what every container
-		// mounts read-only as models.json in its PI_CODING_AGENT_DIR.
-		ModelsConfig string `yaml:"modelsConfig"`
+		// Mounts is what every agent's container gets of the host besides the
+		// automatic /work entry that workMode provides. See Mount.
+		Mounts []Mount `yaml:"mounts"`
 	} `yaml:"docker"`
 
 	Agent AgentSettings `yaml:"agent"`
@@ -163,8 +205,7 @@ func loadConfig(path string) (*OrcAiConfig, error) {
 	cfg.Server.Port = 8765
 	cfg.Docker.Image = "orc-ai"
 	cfg.Docker.WorkDir = "."
-	cfg.Docker.MCPConfig = "./orc.mcp.json"
-	cfg.Docker.ModelsConfig = "./orc.models.json"
+	cfg.Docker.AgentDir = "./orc-agent"
 	cfg.Agent.ShowThinking = true
 	cfg.Agent.Max = 1
 	cfg.Agent.Preamble = defaultPreamble
@@ -206,6 +247,9 @@ func loadConfig(path string) (*OrcAiConfig, error) {
 	}
 
 	if err := cfg.resolvePaths(); err != nil {
+		return nil, err
+	}
+	if err := cfg.validateMounts(); err != nil {
 		return nil, err
 	}
 	if err := cfg.validateAgents(); err != nil {
@@ -263,11 +307,13 @@ func decodeConfig(path string, cfg *OrcAiConfig) error {
 
 // resolvePaths turns the configured directories into absolute paths, relative to
 // the working directory, so the server and the task commands agree no matter
-// where they were invoked from.
+// where they were invoked from. Mount sources are the exception: they resolve
+// against docker.workDir, so the same config names the same container from any
+// directory; see resolveMountSource.
 func (c *OrcAiConfig) resolvePaths() error {
 	for _, dir := range []*string{
 		&c.Mailbox.Blocked, &c.Mailbox.Active, &c.Mailbox.Complete,
-		&c.Agent.LogDir, &c.Docker.WorkDir, &c.Docker.MCPConfig, &c.Docker.ModelsConfig,
+		&c.Agent.LogDir, &c.Docker.WorkDir, &c.Docker.AgentDir,
 		&c.Git.WorktreeDir,
 	} {
 		if strings.TrimSpace(*dir) == "" {
@@ -283,6 +329,22 @@ func (c *OrcAiConfig) resolvePaths() error {
 	// git.worktreeDir is deliberately left empty when it is unset: its default is a sibling
 	// of the repository, which git has to be asked for, so it is worked out in worktreeRoot
 	// when a worktree is first needed rather than here.
+
+	// Mount entries come after docker.workDir, because a relative source resolves
+	// against it: <workDir>/source no matter where the server was started from, so
+	// the config names the same container from any directory.
+	for i := range c.Docker.Mounts {
+		if err := c.resolveMount(&c.Docker.Mounts[i]); err != nil {
+			return fmt.Errorf("config: docker.mounts[%d]: %w", i, err)
+		}
+	}
+	for name, agent := range c.Agents {
+		for i := range agent.Mounts {
+			if err := c.resolveMount(&agent.Mounts[i]); err != nil {
+				return fmt.Errorf("config: agents.%s.mounts[%d]: %w", name, i, err)
+			}
+		}
+	}
 
 	switch {
 	case c.Mailbox.Blocked == "":
@@ -313,6 +375,62 @@ func (c *OrcAiConfig) resolvePaths() error {
 		c.Mailbox.TaskExt[i] = ext
 	}
 	return nil
+}
+
+// resolveMount makes one entry absolute on both sides: the source on the host,
+// the target in the container. Both are cleaned, so the same path spelled two ways
+// is the same mount and the same target.
+func (c *OrcAiConfig) resolveMount(m *Mount) error {
+	target, err := mountTarget(m.Target)
+	if err != nil {
+		return err
+	}
+	m.Target = target
+	if m.Type == mountTypeTmpfs {
+		return nil // nothing on the host to resolve
+	}
+	source, err := resolveMountSource(m.Source)
+	if err != nil {
+		return err
+	}
+	m.Source = source
+	return nil
+}
+
+// resolveMountSource is what can be settled about a source without a run: ~ expands
+// to the home directory, and an absolute path is cleaned. A relative path is left exactly
+// as it was written, because it means "inside the tree this run was given" and there is
+// no tree until a task is claimed - see toMounts.
+func resolveMountSource(source string) (string, error) {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return "", errors.New("source must be set")
+	}
+	if source == "~" || strings.HasPrefix(source, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		source = filepath.Join(home, strings.TrimPrefix(source, "~"))
+	}
+	if !filepath.IsAbs(source) {
+		return source, nil // the run's tree resolves it
+	}
+	return filepath.Clean(source), nil
+}
+
+// mountTarget is the container side of a mount: an absolute, cleaned path, with a
+// bare name read as one under the container's root rather than left for Docker to
+// refuse.
+func mountTarget(target string) (string, error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return "", errors.New("target must be set")
+	}
+	if !strings.HasPrefix(target, "/") {
+		target = "/" + target
+	}
+	return filepath.Clean(target), nil
 }
 
 // agentNamePattern bounds agent names to something safe to use in a file name.
@@ -349,6 +467,115 @@ func (c *OrcAiConfig) validateAgents() error {
 		// Either of the two above may have just filled in a default, and every reader
 		// of the map should see one answer rather than a re-derivation of it.
 		c.Agents[name] = spec
+	}
+	return nil
+}
+
+// validateMounts refuses a mount list that could not be mounted: a mode that is
+// not ro or rw, and two entries of one list at the same target. The second is the
+// ambiguity Docker would refuse: two mounts at one target is a container it will
+// not create, so it is refused at load with the target named rather than at
+// container creation with Docker's reason. The same target in docker.mounts and an
+// agent's own list is not a conflict - the agent's entry replaces the common one
+// whole, which mountsFor says.
+func (c *OrcAiConfig) validateMounts() error {
+	validate := func(what string, mounts []Mount) error {
+		at := map[string]bool{}
+		for i, m := range mounts {
+			typ := m.Type
+			if typ == "" {
+				typ = mountTypeBind // a bind, as it always was
+				mounts[i].Type = typ
+			}
+			switch typ {
+			case mountTypeBind:
+			case mountTypeTmpfs:
+				// An in-memory directory: writable by construction, so it has no
+				// source to come from and no mode to settle. Saying either is a
+				// misunderstanding worth refusing.
+				if m.Source != "" {
+					return fmt.Errorf("config: %s.mounts[%d] is a tmpfs with a source; a tmpfs comes from nowhere", what, i)
+				}
+				if m.Mode != "" {
+					return fmt.Errorf("config: %s.mounts[%d] is a tmpfs with a mode; a tmpfs is writable by definition", what, i)
+				}
+			default:
+				return fmt.Errorf("config: %s.mounts[%d].type is %q, want %q or %q",
+					what, i, m.Type, mountTypeBind, mountTypeTmpfs)
+			}
+			if typ == mountTypeBind {
+				switch m.Mode {
+				case "":
+					mounts[i].Mode = WorkModeReadOnly // an entry has to be told it may be written
+				case WorkModeReadOnly, WorkModeReadWrite:
+				default:
+					return fmt.Errorf("config: %s.mounts[%d].mode is %q, want %q or %q",
+						what, i, m.Mode, WorkModeReadOnly, WorkModeReadWrite)
+				}
+			}
+			if at[m.Target] {
+				return fmt.Errorf("config: %s has two mounts at %s", what, m.Target)
+			}
+			at[m.Target] = true
+		}
+		return nil
+	}
+
+	if err := validate("docker", c.Docker.Mounts); err != nil {
+		return err
+	}
+	names := make([]string, 0, len(c.Agents))
+	for name := range c.Agents {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if err := validate("agents."+name, c.Agents[name].Mounts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkMountSources says, before a task is claimed, whether every declared mount
+// can be made at all: each source has to exist on the host, and the answer names
+// the one that does not. Nothing is created on a run's behalf - a missing
+// directory is a misconfiguration to name at startup, not a path to make and a
+// run to start over.
+func (c *OrcAiConfig) checkMountSources() error {
+	seen := map[string]bool{}
+	check := func(m Mount) error {
+		if m.Type == mountTypeTmpfs {
+			return nil // a tmpfs has no source to look for
+		}
+		if !filepath.IsAbs(m.Source) {
+			return nil // relative to the run's tree: nothing exists to stat until then
+		}
+		if seen[m.Source] {
+			return nil
+		}
+		seen[m.Source] = true
+		if _, err := os.Stat(m.Source); err != nil {
+			return fmt.Errorf("config: mount source does not exist: %s", m.Source)
+		}
+		return nil
+	}
+	for _, m := range c.Docker.Mounts {
+		if err := check(m); err != nil {
+			return err
+		}
+	}
+	names := make([]string, 0, len(c.Agents))
+	for name := range c.Agents {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		for _, m := range c.Agents[name].Mounts {
+			if err := check(m); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

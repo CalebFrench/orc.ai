@@ -1,0 +1,11 @@
+{{.Agent.Instance.Prompt}}
+{{- with .Agent.Preamble}}
+
+{{.}}
+{{- end}}
+
+<task id="{{.Task.ID}}">
+{{.Task.Content}}
+</task>
+
+{{.Agent.SubmitInstructions}}

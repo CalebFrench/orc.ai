@@ -1,0 +1,109 @@
+package task
+
+import (
+	"strconv"
+	"time"
+
+	"go.yaml.in/yaml/v4"
+)
+
+// Header is the frontmatter of a task file: the routing and history that travel
+// with a work item as one agent hands it to the next.
+//
+// Status is deliberately not a field; it is where the file lives. The three
+// directories are config (mailbox.blocked, .active, .complete): blocked is parked
+// for a person, active is the watched directory holding queued work, the .wip
+// suffix on a file there means an agent is running it, and complete is finished.
+type Header struct {
+	// ID is the work item's identity, unchanged across every hop, and survives
+	// the .wip rename. It is what SubmitResults reports as taskId. Seeded from
+	// the filename stem when a file arrives without one.
+	ID string `yaml:"id"`
+
+	// Agent names who runs this file next. Whoever re-drops the file into the
+	// mailbox sets it, and it keys into the per-agent config (provider, model,
+	// max).
+	Agent string `yaml:"agent"`
+
+	// Priority orders the queue: lower runs first, ties broken oldest-first.
+	// Authors set it, and it can be edited while a file is still queued.
+	Priority int `yaml:"priority"`
+
+	// History holds one entry per attempt, oldest first, and is written by the
+	// server rather than by an agent. It is also the only retry counter: an
+	// agent's attempt count is how often it appears here, and its last entry
+	// decides whether a retry is due.
+	History []HistoryEntry `yaml:"history,omitempty"`
+}
+
+// HistoryEntry records one agent's attempt at a work item.
+//
+// The run id is what joins an attempt to everything else it left behind: the
+// results under their heading in the body, the log at
+// agent.logDir/<task id>/<agent>-<run id>.log, and the container's ai.orc.run
+// label. Nothing else records which attempt produced what.
+type HistoryEntry struct {
+	// Run is the attempt's unique id, the same string the task file was named
+	// with while it ran and the container was labeled with. A run id written by an
+	// older version, or by hand, is not required to be there.
+	Run string `yaml:"run,omitempty"`
+
+	// Agent is who ran it; Attempts() and retry rules count on this.
+	Agent string `yaml:"agent"`
+
+	// Start is when the container was started, not when the file was claimed, so
+	// time spent queued behind an agent's max shows up as a gap between entries.
+	Start time.Time `yaml:"start"`
+
+	// End is when the container exited. It is always written, including when the
+	// run was killed, so an entry is never half-recorded. Elapsed time is
+	// End.Sub(Start).
+	End time.Time `yaml:"end"`
+
+	// Exit is the container's exit code; 0 is success. A run killed at shutdown
+	// lands here as a failed attempt.
+	Exit int `yaml:"exit"`
+}
+
+// MarshalYAML writes an attempt in flow style, so history is one entry per
+// attempt instead of a five line block each:
+//
+//	history:
+//	  - {run: 9f2c1a7b3d4e, agent: planner, start: "2026-11-06T00:14:03Z", end: "2026-11-06T00:16:52Z", exit: 0}
+//
+// Times are UTC, so the offset is always the single letter Z rather than the
+// local zone the run happened to be in. Dropping even the Z would save one more
+// column, but yaml.v4 reads a time.Time with strict RFC3339 and refuses a bare
+// timestamp, so it has to stay.
+//
+// Two timestamps still push a real entry past the encoder's 80 column limit, so it
+// usually folds "exit" onto a second line. That is presentation only: the break is
+// inside a flow mapping, the entry still parses back whole, and grepping for
+// {agent: finds it either way.
+//
+// An entry with no run id leaves the key out rather than writing run: ”, so a
+// hand written entry stays as compact as a real one.
+//
+// Only the style is custom; decoding uses the struct tags, so these entries
+// read back the same however they were written.
+func (e HistoryEntry) MarshalYAML() (any, error) {
+	node := func(value, tag string) *yaml.Node {
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: value}
+	}
+
+	content := []*yaml.Node{
+		node("agent", ""), node(e.Agent, ""),
+		node("start", "!!str"), node(e.Start.UTC().Format(time.RFC3339Nano), "!!str"),
+		node("end", "!!str"), node(e.End.UTC().Format(time.RFC3339Nano), "!!str"),
+		node("exit", ""), node(strconv.Itoa(e.Exit), "!!int"),
+	}
+	if e.Run != "" {
+		content = append([]*yaml.Node{node("run", ""), node(e.Run, "")}, content...)
+	}
+
+	return yaml.Node{
+		Kind:    yaml.MappingNode,
+		Style:   yaml.FlowStyle,
+		Content: content,
+	}, nil
+}

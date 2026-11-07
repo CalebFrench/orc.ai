@@ -1,0 +1,18 @@
+# orc.ai drives agents for this repo out of tickets/. No secrets belong here: the
+# model's credentials stay in ~/.pi/agent/auth.json, which the container mounts.
+#
+# Every setting is optional. Anything left out comes from
+# ~/.config/orc.ai/config.yaml and then the defaults built into cmd_orc.ai.
+
+agent:
+  logDir: ./logs
+
+agents:
+  coder:
+    provider: llama.cpp
+    model: Qwen3.8-27B-GGUF
+
+mailbox:
+  blocked: ./tickets/blocked
+  active: ./tickets/active
+  complete: ./tickets/complete

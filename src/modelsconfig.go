@@ -1,0 +1,129 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// providerModels and modelsFile mirror pi's models.json, the catalog pi reads for
+// providers it does not have built in. The shape is what preflight's container
+// scripts write and what a container's pi accepts; models-store.json, the file the
+// host's pi keeps, is a different thing and mounting it gets "No models available".
+type providerModels struct {
+	BaseURL string           `json:"baseUrl"`
+	API     string           `json:"api"`
+	APIKey  string           `json:"apiKey"`
+	Models  []map[string]any `json:"models"`
+}
+
+type modelsFile struct {
+	Providers map[string]providerModels `json:"providers"`
+}
+
+// servedModels is the part of an OpenAI /v1/models reply anyone cares about.
+type servedModels struct {
+	Data []struct {
+		ID string `json:"id"`
+	} `json:"data"`
+}
+
+// writeModelsConfig asks docker.modelBaseURL which models it has loaded and writes
+// the catalog every container mounts as /root/.pi/agent/models.json.
+//
+// The router is asked rather than the config believed, for two reasons: which GGUFs
+// are loaded right now is only true of the router, and a model name that is not
+// there stops the server at startup with the router's answer in hand, instead of
+// starting a container that says the model is unknown three seconds later.
+//
+// apiKey is a placeholder. The credential comes from auth.json, which is mounted;
+// the catalog only says where the provider lives. Nothing secret is written here, so
+// the file can sit next to orc.mcp.json and be read by anything on the machine.
+//
+// Every provider named in agents: is declared at this one base URL, which is what a
+// single local router wants and the wrong answer for a mix of local and hosted
+// providers; that would want a catalog per provider rather than one URL for all.
+func writeModelsConfig(cfg *OrcAiConfig) error {
+	base := strings.TrimSuffix(strings.TrimSpace(cfg.Docker.ModelBaseURL), "/")
+	if base == "" || cfg.Docker.ModelsConfig == "" {
+		return nil // no router to declare
+	}
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	url := base + "/v1/models"
+
+	resp, err := client.Get(url)
+	if err != nil {
+		return fmt.Errorf("%s: %w", url, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: %s", url, resp.Status)
+	}
+
+	var served servedModels
+	if err := json.NewDecoder(resp.Body).Decode(&served); err != nil {
+		return fmt.Errorf("%s: %w", url, err)
+	}
+	if len(served.Data) == 0 {
+		return fmt.Errorf("%s: served no models", url)
+	}
+
+	available := make(map[string]bool, len(served.Data))
+	models := make([]map[string]any, 0, len(served.Data))
+	for _, m := range served.Data {
+		if m.ID == "" || available[m.ID] {
+			continue
+		}
+		available[m.ID] = true
+		models = append(models, map[string]any{"id": m.ID})
+	}
+
+	file := modelsFile{Providers: map[string]providerModels{}}
+	// The map key is the agent's name; the value does not carry it, because that is
+	// filled in by resolveAgent at claim time.
+	for name, agent := range cfg.Agents {
+		if agent.Provider == "" {
+			continue
+		}
+		if !available[agent.Model] {
+			return fmt.Errorf("agent %q wants model %q, which %s does not serve: %s",
+				name, agent.Model, url, strings.Join(sortedKeys(available), ", "))
+		}
+
+		file.Providers[agent.Provider] = providerModels{
+			BaseURL: base + "/v1",
+			API:     "openai-completions",
+			APIKey:  "none",
+			Models:  models,
+		}
+	}
+
+	data, err := json.MarshalIndent(file, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+
+	if dir := filepath.Dir(cfg.Docker.ModelsConfig); dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(cfg.Docker.ModelsConfig, data, 0o644)
+}
+
+func sortedKeys(set map[string]bool) []string {
+	keys := make([]string, 0, len(set))
+	for k := range set {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}

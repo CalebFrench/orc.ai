@@ -1,0 +1,129 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+)
+
+const usage = `orc.ai - an MCP server driving a pi agent in a container
+
+Usage:
+  orc.ai [flags]              serve the MCP server (default)
+  orc.ai task new <name>      create a task draft
+  orc.ai task send <id> <who> hand a task to an agent
+  orc.ai help                 print this message
+
+Flags:
+  -config path           config file (default: ./config.yaml)
+
+See "orc.ai task help" for the task commands.
+`
+
+// Only two commands exist: serving (the default, no subcommand) and help.
+func main() {
+	args := os.Args[1:]
+
+	// A leading non-flag word is the subcommand; flags may come before or after
+	// it, so strip the subcommand first and let flag.Parse handle the rest.
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		cmd, rest := args[0], args[1:]
+		switch cmd {
+		case "help":
+			fmt.Print(usage)
+			return
+		case "serve":
+			args = rest
+		case "task":
+			runTask(rest)
+			return
+		default:
+			fmt.Fprintf(os.Stderr, "orc.ai: unknown command %q\n\n", cmd)
+			fmt.Fprint(os.Stderr, usage)
+			os.Exit(2)
+		}
+	}
+
+	fs := flag.NewFlagSet("orc.ai", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "config file")
+	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	fs.Parse(args)
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "orc.ai: unexpected argument %q\n\n", fs.Arg(0))
+		fs.Usage()
+		os.Exit(2)
+	}
+
+	serve(*cfgPath)
+}
+
+// serve runs the MCP server as the main loop, with the mailbox feeding agent
+// containers in the background. Containers never stop the server; only a
+// signal does.
+func serve(cfgPath string) {
+	cfg, err := loadConfig(cfgPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if files := cfg.loadedFrom; len(files) > 0 {
+		log.Printf("Loaded config from %s", strings.Join(files, " then "))
+	} else {
+		log.Print("Loaded config: built-in defaults only")
+	}
+
+	// pi finds us through this file; agents have no other way to submit.
+	if err := writeMCPConfig(cfg); err != nil {
+		log.Fatal(err)
+	}
+	if cfg.Docker.MCPConfig != "" {
+		log.Printf("Wrote the agent MCP config to %s", cfg.Docker.MCPConfig)
+	}
+
+	// ...and the model provider through the catalog, which is also why the router is
+	// asked before any task can be claimed.
+	if err := writeModelsConfig(cfg); err != nil {
+		log.Fatal(err)
+	}
+	if cfg.Docker.ModelBaseURL != "" && cfg.Docker.ModelsConfig != "" {
+		log.Printf("Wrote the agent model catalog to %s from %s", cfg.Docker.ModelsConfig, cfg.Docker.ModelBaseURL)
+	}
+
+	// Ctrl-C (or SIGTERM) is the only thing that stops the program.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	submissions := newSubmissions()
+	srv := newMCPServer(cfg, submissions)
+
+	// Bind before the mailbox starts. A task lifted out of the backlog becomes a
+	// container, and the first thing that container wants is this endpoint, so a port
+	// already in use should fail here, with nothing claimed and nothing running,
+	// rather than a moment later with a claimed file and a doomed agent.
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("MCP server listening @%s/mcp", ln.Addr())
+
+	go shutdownOnSignal(ctx, srv)
+
+	// The active directory holds every queued and in-flight task: a bare <task id>.md
+	// there is eligible for an agent, <task id>.<run id>.md.wip means one is running
+	// it now.
+	go serveMailbox(ctx, cfg, cfg.Mailbox.Active, submissions)
+
+	log.Printf("Watching %s (max %d run(s) at once, %d agent(s) configured)",
+		cfg.Mailbox.Active, max(cfg.Agent.Max, 1), len(cfg.Agents))
+
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+}

@@ -1,0 +1,123 @@
+package docker
+
+import (
+	"context"
+	"io"
+
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/client"
+)
+
+// ContainerSpec describes a one-shot container run.
+type ContainerSpec struct {
+	Image   string
+	Cmd     []string
+	WorkDir string
+	Env     []string
+	Mounts  []mount.Mount
+
+	// ExtraHosts adds lines to the container's /etc/hosts, as "name:address".
+	// The address "host-gateway" means the host's own gateway address.
+	ExtraHosts []string
+
+	// Stdin, when set, is copied to the container's standard input, then the
+	// stream is closed so the program reads EOF.
+	Stdin io.Reader
+
+	// Labels are Docker metadata: who owns this container and which run it is. Any
+	// other process can list them, which is how a second server counts slots and a
+	// cleanup command finds abandoned work without our state.
+	Labels map[string]string
+}
+
+// RunContainer creates and starts the container, sends spec.Stdin if given,
+// streams its stdout/stderr to the given writers as it runs, removes it
+// afterward, and returns the exit code.
+func RunContainer(ctx context.Context, spec ContainerSpec, stdout, stderr io.Writer) (int64, error) {
+	cli, err := client.New(client.FromEnv) // honors DOCKER_HOST etc.
+	if err != nil {
+		return -1, err
+	}
+	defer cli.Close()
+
+	specConfig := &container.Config{
+		Cmd:        spec.Cmd,
+		WorkingDir: spec.WorkDir,
+		Env:        spec.Env,
+		Labels:     spec.Labels,
+	}
+	if spec.Stdin != nil {
+		// OpenStdin keeps the stream open for the copy below, StdinOnce has the
+		// daemon close it the moment we are done writing.
+		specConfig.OpenStdin = true
+		specConfig.StdinOnce = true
+		specConfig.AttachStdin = true
+	}
+
+	resp, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Image:  spec.Image,
+		Config: specConfig,
+		HostConfig: &container.HostConfig{
+			Mounts:     spec.Mounts,
+			ExtraHosts: spec.ExtraHosts,
+		},
+	})
+	if err != nil {
+		return -1, err
+	}
+	// Remove even if ctx was cancelled.
+	defer cli.ContainerRemove(context.WithoutCancel(ctx), resp.ID,
+		client.ContainerRemoveOptions{Force: true})
+
+	if _, err := cli.ContainerStart(ctx, resp.ID, client.ContainerStartOptions{}); err != nil {
+		return -1, err
+	}
+
+	if spec.Stdin != nil {
+		if err := writeStdin(ctx, cli, resp.ID, spec.Stdin); err != nil {
+			return -1, err
+		}
+	}
+
+	// Follow logs while it runs; this returns when the container exits.
+	logs, err := cli.ContainerLogs(ctx, resp.ID, client.ContainerLogsOptions{
+		ShowStdout: true, ShowStderr: true, Follow: true,
+	})
+	if err != nil {
+		return -1, err
+	}
+	defer logs.Close()
+
+	if _, err := stdcopy.StdCopy(stdout, stderr, logs); err != nil {
+		return -1, err
+	}
+
+	wait := cli.ContainerWait(ctx, resp.ID, client.ContainerWaitOptions{})
+	select {
+	case err := <-wait.Error:
+		return -1, err
+	case res := <-wait.Result:
+		return res.StatusCode, nil
+	}
+}
+
+// writeStdin feeds a started container's standard input and then closes the
+// stream, which is how the program inside learns nothing more is coming. Only
+// stdin is attached here; output still arrives through ContainerLogs.
+func writeStdin(ctx context.Context, cli *client.Client, id string, in io.Reader) error {
+	attached, err := cli.ContainerAttach(ctx, id, client.ContainerAttachOptions{
+		Stdin:  true,
+		Stream: true,
+	})
+	if err != nil {
+		return err
+	}
+	defer attached.Close()
+
+	if _, err := io.Copy(attached.Conn, in); err != nil {
+		return err
+	}
+	return attached.CloseWrite()
+}

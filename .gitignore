@@ -1,0 +1,18 @@
+# Devenv
+.devenv*
+devenv.local.nix
+devenv.local.yaml
+
+# direnv
+.direnv
+
+# pre-commit
+.pre-commit-config.yaml
+
+# orc.ai state. The mailbox is work in progress, including whatever an agent leaves in
+# it; logs/ is one file per run; the two generated json files are written at startup
+# for the containers to mount. None of them belong in history.
+/tickets/
+/logs/
+orc.mcp.json
+orc.models.json

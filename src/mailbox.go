@@ -14,7 +14,6 @@ import (
 	"syscall"
 
 	"github.com/CalebFrench/task"
-	"github.com/CalebFrench/watcher"
 )
 
 // errCrossDevice is what a rename reports when the two directories live on
@@ -96,12 +95,12 @@ func serveMailbox(ctx context.Context, cfg *OrcAiConfig, root string, submission
 		}()
 	}
 
-	opts := watcher.Options{Debounce: cfg.Mailbox.Debounce, Ext: cfg.Mailbox.TaskExt}
-	if err := watcher.Backlog(root, opts, claim); err != nil {
+	opts := Options{Debounce: cfg.Mailbox.Debounce, Ext: cfg.Mailbox.TaskExt}
+	if err := Backlog(root, opts, claim); err != nil {
 		log.Printf("mailbox: backlog: %v", err)
 	}
 
-	if err := watcher.Watch(ctx, root, opts, claim); err != nil && !errors.Is(err, context.Canceled) {
+	if err := Watch(ctx, root, opts, claim); err != nil && !errors.Is(err, context.Canceled) {
 		log.Printf("mailbox: watcher stopped: %v", err)
 	}
 }

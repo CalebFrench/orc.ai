@@ -1,5 +1,5 @@
-// Package pievents parses a pi `--mode json` event stream into typed events.
-package pievents
+// This file parses a pi `--mode json` event stream into typed events.
+package main
 
 import (
 	"bufio"

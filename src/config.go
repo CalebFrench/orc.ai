@@ -28,10 +28,12 @@ type AgentSpec struct {
 	Prompt   string `yaml:"prompt"`
 	Max      int    `yaml:"max"` // concurrent runs of this agent
 
-	// WorkMode is what this agent may do to docker.workDir at /work: "ro", the
-	// default, or "rw". Unset means read-only, so an agent has to be told it may
-	// change the project rather than get that permission by omission - the mount is
-	// the guard, and no amount of prompting writes through a read-only one.
+	// WorkMode is what this agent may do to whatever is mounted for it at /work:
+	// "ro", the default, or "rw". Unset means read-only, so an agent has to be told
+	// it may change the project rather than get that permission by omission - the
+	// mount is the guard, and no amount of prompting writes through a read-only one.
+	// A writable agent's /work is its own worktree; a read-only one gets the
+	// configured directory. See workSourceFor.
 	WorkMode string `yaml:"workMode"`
 }
 
@@ -48,10 +50,10 @@ func (a AgentSpec) Writable() bool { return a.WorkMode == WorkModeReadWrite }
 
 // AgentSettings is the agent block: settings shared by every run.
 type AgentSettings struct {
-	// Preamble is appended to each agent's own prompt, SubmitInstructions
-	// explains the tool it finishes with, and PromptTemplate places them around
-	// the task. All three have hardcoded defaults except Preamble, which is
-	// empty unless you write it.
+	// Preamble is shared text set after each agent's own prompt, and
+	// SubmitInstructions explains the tool it finishes with, while PromptTemplate
+	// places them around the task. All three have a hardcoded default that config
+	// replaces.
 	Preamble           string `yaml:"preamble"`
 	PromptTemplate     string `yaml:"promptTemplate"`
 	SubmitInstructions string `yaml:"submitInstructions"`
@@ -71,6 +73,20 @@ type OrcAiConfig struct {
 	// startup which config it is running on.
 	loadedFrom []string
 
+	// Git is where writable runs get a tree of their own: every agent whose
+	// workMode is rw runs in a worktree of the repository docker.workDir sits in,
+	// at <git.worktreeDir>/<task id> on a branch named <task id>. That is what makes a
+	// run separable - a run that goes wrong changes a branch nobody is standing in
+	// - and resumable - a second run of a ticket finds the directory and the branch
+	// the first one left.
+	Git struct {
+		// WorktreeDir is the directory the per-task worktrees are created under, one
+		// subdirectory per task. Unset means a sibling of the repository root named
+		// <repo folder name>-wt, worked out from git when a worktree is first needed -
+		// not from docker.workDir, which may point inside the repository.
+		WorktreeDir string `yaml:"worktreeDir"`
+	} `yaml:"git"`
+
 	Server struct {
 		// Port is where the MCP server listens, and the port agent containers
 		// connect back to through host.docker.internal. Defaults to 8765, which is
@@ -80,9 +96,9 @@ type OrcAiConfig struct {
 
 	Docker struct {
 		Image string `yaml:"image"`
-		// WorkDir is the host directory mounted at /work in the agent container,
-		// read-only unless the agent's workMode says otherwise. Defaults to the working
-		// directory of the server.
+		// WorkDir is the host directory a read-only agent mounts at /work, and the
+		// directory that sits in the repository a writable agent's worktree is cut
+		// from. Defaults to the working directory of the server.
 		WorkDir string `yaml:"workDir"`
 
 		// MCPConfig is where the server writes the pi MCP config at startup, and
@@ -102,7 +118,7 @@ type OrcAiConfig struct {
 		ModelBaseURL string `yaml:"modelBaseURL"`
 
 		// ModelsConfig is where that catalog is written, and what every container
-		// mounts read-only at /root/.pi/agent/models.json.
+		// mounts read-only as models.json in its PI_CODING_AGENT_DIR.
 		ModelsConfig string `yaml:"modelsConfig"`
 	} `yaml:"docker"`
 
@@ -151,6 +167,7 @@ func loadConfig(path string) (*OrcAiConfig, error) {
 	cfg.Docker.ModelsConfig = "./orc.models.json"
 	cfg.Agent.ShowThinking = true
 	cfg.Agent.Max = 1
+	cfg.Agent.Preamble = defaultPreamble
 	cfg.Agent.PromptTemplate = defaultPromptTemplate
 	cfg.Agent.SubmitInstructions = defaultSubmitInstructions
 	cfg.Mailbox.Blocked = "./tickets/blocked"
@@ -251,6 +268,7 @@ func (c *OrcAiConfig) resolvePaths() error {
 	for _, dir := range []*string{
 		&c.Mailbox.Blocked, &c.Mailbox.Active, &c.Mailbox.Complete,
 		&c.Agent.LogDir, &c.Docker.WorkDir, &c.Docker.MCPConfig, &c.Docker.ModelsConfig,
+		&c.Git.WorktreeDir,
 	} {
 		if strings.TrimSpace(*dir) == "" {
 			continue // agent.logDir may legitimately be unset
@@ -261,6 +279,10 @@ func (c *OrcAiConfig) resolvePaths() error {
 		}
 		*dir = abs
 	}
+
+	// git.worktreeDir is deliberately left empty when it is unset: its default is a sibling
+	// of the repository, which git has to be asked for, so it is worked out in worktreeRoot
+	// when a worktree is first needed rather than here.
 
 	switch {
 	case c.Mailbox.Blocked == "":

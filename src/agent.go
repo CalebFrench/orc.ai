@@ -16,10 +16,17 @@ import (
 )
 
 // runAgent runs one container for the claimed task file taskPath, using the agent
-// named in its header. The rendered prompt goes in over stdin; run output goes to
-// <agent.logDir>/<task id>/<agent>-<attempt>.log, or nowhere when agent.logDir is
-// unset. Progress and failures go to stderr. When the container finishes runAgent
+// named in its header. The prompt goes in over stdin, the run's output goes to
+// <agent.logDir>/<task id>/<agent>-<run>.log or nowhere when agent.logDir is unset,
+// and progress and failures go to stderr. When the container finishes runAgent
 // returns and the server keeps running.
+//
+// What the container gets of the project is settled first, because a run that cannot
+// be given its tree must not start: a writable agent gets the task's worktree -
+// <git.workDir>/<task id> on a branch named after it - at /work, and a read-only one
+// gets docker.workDir. When that fails, git's reason goes to the log and the ticket
+// goes back to the blocked directory, the same handback the mailbox uses for a task
+// that names no agent, so a person can read why nothing ran.
 //
 // The run is the middle phase: the task arrived already frozen, stamped and
 // published as <id>.md.wip, and it leaves frozen again while the attempt is written
@@ -30,13 +37,22 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	id := task.Stem(taskPath, exts)
 	defer submissions.release(run)
 
+	workSource, err := workSourceFor(cfg, agent, id)
+	if err != nil {
+		log.Printf("agent[%s]: %v", id, err)
+		if _, err := moveTask(taskPath, cfg.Mailbox.Blocked, exts); err != nil {
+			log.Printf("agent[%s]: %v", id, err)
+		}
+		return
+	}
+
 	prompt, err := renderPrompt(cfg, agent, taskPath)
 	if err != nil {
 		log.Printf("agent[%s]: %v", id, err)
 		return
 	}
 
-	spec, err := containerSpec(cfg, agent, run, id, prompt)
+	spec, err := containerSpec(cfg, agent, run, id, workSource, prompt)
 	if err != nil {
 		log.Printf("agent[%s]: %v", id, err)
 		return
@@ -77,6 +93,7 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 		}
 	}()
 
+	log.Printf("agent[%s]: /work from %s", id, workSource)
 	log.Printf("agent[%s]: running %s on a %d byte prompt (%s)", id, agent.Name, len(prompt), dest)
 	start := time.Now()
 	code, err := docker.RunContainer(ctx, spec, pw, os.Stderr)
@@ -169,19 +186,53 @@ func runLogPath(cfg *OrcAiConfig, id, agent, run string) (string, error) {
 	return filepath.Join(dir, agent+"-"+run+task.LogSuffix), nil
 }
 
+// workSourceFor is where /work comes from for one run: the task's worktree when
+// the agent may write, the configured directory when it may not. A read-only agent
+// creates nothing on the way to that answer; a writable one can fail, and the
+// error is the reason its run does not start.
+func workSourceFor(cfg *OrcAiConfig, agent AgentSpec, id string) (string, error) {
+	if !agent.Writable() {
+		return cfg.Docker.WorkDir, nil
+	}
+	return worktreeFor(cfg, id)
+}
+
+// containerHome is HOME inside an agent container, and the parent of pi's agent directory:
+// one path, so the env entry and the mount targets cannot disagree about it.
+const containerHome = "/tmp"
+
+// containerAgentDir is where pi keeps its own state in a container: its agent directory,
+// which is ~/.pi/agent under containerHome. Nothing sets PI_CODING_AGENT_DIR, so this is
+// pi's own default; the three files it reads are mounted here, and the directory itself is
+// on the container's filesystem.
+const containerAgentDir = containerHome + "/.pi/agent"
+
 // containerSpec describes the agent container: the pi image, the resolved agent's
 // provider and model, and the prompt waiting on stdin. Everything it mounts is
-// read-only, because the agent's one way to change the world is SubmitResults:
+// read-only except /work when this agent's workMode says rw, which is the only
+// directory a run needs to write.
 //
-//   - ~/.pi/agent/auth.json              credentials for the provider, read-only
-//   - docker.modelsConfig as models.json  the router and its models, read-only
-//   - docker.mcpConfig as mcp.json        our endpoint, with ${ORC_RUN}, read-only
+// The three files pi reads are mounted into its agent directory, which is ~/.pi/agent
+// under the container's HOME and therefore /tmp/.pi/agent here: the image writes there,
+// the run ends with it, and nothing is shared with the machine or with another run.
 //
-// The three pi files are always read-only, because they are the machine's or ours: a
-// container that refreshed a token or rewrote a catalog would be editing something
-// outside its run. /work is the one mount whose mode is the agent's to decide, by its
-// workMode, and the only one an agent can ever write. pi's own state, sessions and
-// settings included, is left unmounted, so it lives and dies inside the container.
+//   - ~/.pi/agent/auth.json as /tmp/.pi/agent/auth.json   credentials for the provider
+//   - docker.modelsConfig as /tmp/.pi/agent/models.json   the router and its models
+//   - docker.mcpConfig as /tmp/.pi/agent/mcp.json         our endpoint, with ${ORC_RUN}
+//
+// They are always read-only, because they are the machine's or ours. Docker makes the
+// target directory inside the container, which is why nothing has to exist on the host
+// beyond the three files themselves.
+//
+// The source of /work is the caller's answer, not cfg.Docker.WorkDir: runAgent
+// resolves the task's worktree for a writable agent and passes it in, and the
+// configured directory for a read-only one. The mount is still the guard: an
+// agent that decides to edit a project it was given read-only finds it cannot,
+// which is the point, and its submission is where the change goes instead.
+//
+// The container runs as the host's uid and gid: a file an agent creates belongs
+// to whoever owns the repository, and git does not call the tree dubious
+// ownership on the way back.
 //
 // host-gateway is how Docker spells "the host" from inside a bridge network: the
 // daemon fills in its own address rather than us guessing a bridge IP.
@@ -191,22 +242,19 @@ func runLogPath(cfg *OrcAiConfig, id, agent, run string) (string, error) {
 // a task without the model repeating itself. It goes in a header rather than the
 // URL because pi interpolates env vars only in env and header values, never in the
 // URL, so a per-run URL would mean a per-run config file.
-func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, prompt string) (docker.ContainerSpec, error) {
+func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, workSource, prompt string) (docker.ContainerSpec, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return docker.ContainerSpec{}, err
 	}
-	piDir := filepath.Join(home, ".pi", "agent")
-
 	mounts := []mount.Mount{
-		{Type: mount.TypeBind, Source: filepath.Join(piDir, "auth.json"),
-			Target: "/root/.pi/agent/auth.json", ReadOnly: true},
+		{Type: mount.TypeBind, Source: filepath.Join(home, ".pi", "agent", "auth.json"),
+			Target: filepath.Join(containerAgentDir, "auth.json"), ReadOnly: true},
 		{
-			// Read-only unless this agent's workMode says rw. The mount is the guard:
-			// an agent that decides to edit a project it was given read-only finds it
-			// cannot, which is the point, and its submission is where the change goes
-			// instead.
-			Type: mount.TypeBind, Source: cfg.Docker.WorkDir, Target: "/work",
+			// Read-only unless this agent's workMode says rw, which is the caller's
+			// decision made into a mount: workSource is the worktree then, and the
+			// configured directory otherwise.
+			Type: mount.TypeBind, Source: workSource, Target: "/work",
 			ReadOnly: !agent.Writable(),
 		},
 	}
@@ -215,11 +263,11 @@ func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, prompt string) (d
 		// it has to be one a container resolves, so the host's own pi config cannot
 		// stand in. Written at startup from the router; see writeModelsConfig.
 		mounts = append(mounts, mount.Mount{Type: mount.TypeBind, Source: cfg.Docker.ModelsConfig,
-			Target: "/root/.pi/agent/models.json", ReadOnly: true})
+			Target: filepath.Join(containerAgentDir, "models.json"), ReadOnly: true})
 	}
 	if cfg.Docker.MCPConfig != "" {
 		mounts = append(mounts, mount.Mount{Type: mount.TypeBind, Source: cfg.Docker.MCPConfig,
-			Target: "/root/.pi/agent/mcp.json", ReadOnly: true})
+			Target: filepath.Join(containerAgentDir, "mcp.json"), ReadOnly: true})
 	}
 
 	// Every container says who owns it and which run it is. That is what lets
@@ -234,12 +282,19 @@ func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, prompt string) (d
 	}
 
 	return docker.ContainerSpec{
-		Image:      cfg.Docker.Image,
-		Labels:     labels,
-		Cmd:        []string{"--provider", agent.Provider, "--model", agent.Model, "--mode", "json", "-p"},
-		WorkDir:    "/work",
-		Stdin:      strings.NewReader(prompt),
-		Env:        []string{"ORC_RUN=" + run},
+		Image:   cfg.Docker.Image,
+		Labels:  labels,
+		Cmd:     []string{"--provider", agent.Provider, "--model", agent.Model, "--mode", "json", "-p"},
+		User:    fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
+		WorkDir: "/work",
+		Stdin:   strings.NewReader(prompt),
+		// HOME has to be said out loud because the user is numeric: the image has no
+		// passwd entry for it, so Docker's answer is "/", and /.cache is not writable.
+		// `go build` then dies before it compiles anything - "failed to initialize build
+		// cache at /.cache/go-build" - which is every agent that builds, not only the
+		// writable ones. /tmp is 1777 in the image, and the build cache, ~/.gitconfig and
+		// any npm cache land there and die with the run.
+		Env:        []string{"HOME=" + containerHome, "ORC_RUN=" + run},
 		ExtraHosts: []string{"host.docker.internal:host-gateway"},
 		Mounts:     mounts,
 	}, nil

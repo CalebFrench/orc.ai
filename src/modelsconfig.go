@@ -34,7 +34,7 @@ type servedModels struct {
 }
 
 // writeModelsConfig asks docker.modelBaseURL which models it has loaded and writes
-// the catalog every container mounts as /root/.pi/agent/models.json.
+// the catalog every container mounts as <PI_CODING_AGENT_DIR>/models.json.
 //
 // The router is asked rather than the config believed, for two reasons: which GGUFs
 // are loaded right now is only true of the router, and a model name that is not

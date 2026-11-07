@@ -198,6 +198,11 @@ func TestBothFilesAreOptional(t *testing.T) {
 	if cfg.Server.Port != 8765 || cfg.Docker.Image != "orc-ai" || cfg.Agent.Max != 1 {
 		t.Errorf("cfg = %+v, want the built-in defaults", cfg)
 	}
+	// The preamble is a default like the rest: agents get told where they are and
+	// what survives the run even on a machine with no config at all.
+	if cfg.Agent.Preamble != defaultPreamble {
+		t.Errorf("agent.preamble = %q, want the default preamble", cfg.Agent.Preamble)
+	}
 
 	// A global file holding nothing but a comment is a layer that sets nothing, not a
 	// broken document.

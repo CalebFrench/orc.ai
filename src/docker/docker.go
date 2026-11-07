@@ -12,7 +12,15 @@ import (
 
 // ContainerSpec describes a one-shot container run.
 type ContainerSpec struct {
-	Image   string
+	Image string
+
+	// User is the identity the container's process runs as, "user:group". Empty
+	// runs as whatever the image says. orc.ai sets it to the host's uid and gid,
+	// so a file an agent creates in its worktree belongs to whoever owns the
+	// repository rather than to root, and git does not call the tree dubious
+	// ownership when it is read back.
+	User string
+
 	Cmd     []string
 	WorkDir string
 	Env     []string
@@ -43,6 +51,7 @@ func RunContainer(ctx context.Context, spec ContainerSpec, stdout, stderr io.Wri
 	defer cli.Close()
 
 	specConfig := &container.Config{
+		User:       spec.User,
 		Cmd:        spec.Cmd,
 		WorkingDir: spec.WorkDir,
 		Env:        spec.Env,

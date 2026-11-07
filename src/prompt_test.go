@@ -78,9 +78,11 @@ func TestRenderPromptDefault(t *testing.T) {
 	}
 }
 
-// An empty preamble should not leave a gap in the middle of the prompt.
+// An empty preamble should not leave a gap in the middle of the prompt. loadConfig
+// fills one in now, so this is the template's behaviour when something clears it.
 func TestRenderPromptWithoutPreamble(t *testing.T) {
 	cfg, agent, path := promptFixture(t)
+	cfg.Agent.Preamble = ""
 
 	out, err := renderPrompt(cfg, agent, path)
 	if err != nil {
@@ -88,6 +90,23 @@ func TestRenderPromptWithoutPreamble(t *testing.T) {
 	}
 	if want := "Plan the work.\n\n<task id="; !strings.Contains(out, want) {
 		t.Errorf("want %q in:\n%s", want, out)
+	}
+}
+
+// A config that says nothing about the preamble still sends one: every agent
+// should learn where it is and what survives the run.
+func TestRenderPromptDefaultPreamble(t *testing.T) {
+	cfg, agent, path := promptFixture(t)
+
+	out, err := renderPrompt(cfg, agent, path)
+	if err != nil {
+		t.Fatalf("renderPrompt: %v", err)
+	}
+	if !strings.Contains(out, defaultPreamble) {
+		t.Errorf("want the default preamble in:\n%s", out)
+	}
+	if strings.Index(out, defaultPreamble) < strings.Index(out, "Plan the work.") {
+		t.Error("the agent's own prompt should still lead, with the preamble after it")
 	}
 }
 

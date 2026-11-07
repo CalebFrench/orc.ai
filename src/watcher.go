@@ -1,6 +1,6 @@
-// Package watcher reports files as they arrive in a directory tree, once each,
-// after they have stopped changing.
-package watcher
+// This file reports files as they arrive in a directory tree, once each, after they
+// have stopped changing.
+package main
 
 import (
 	"context"
@@ -148,11 +148,6 @@ func Backlog(root string, opts Options, fn func(path string)) error {
 		fn(f.path)
 	}
 	return nil
-}
-
-func isDir(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.IsDir()
 }
 
 // addTree watches root and every subdirectory below it.

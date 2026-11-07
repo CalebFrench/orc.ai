@@ -1,4 +1,4 @@
-package watcher
+package main
 
 import (
 	"context"
@@ -11,10 +11,10 @@ import (
 	"time"
 )
 
-var mdExt = []string{".md"}
-var mdAndTask = []string{".md", ".task"}
+var watchMD = []string{".md"}
+var watchMDAndTask = []string{".md", ".task"}
 
-func write(t *testing.T, dir, name string) string {
+func writeWatched(t *testing.T, dir, name string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
 	if err := os.WriteFile(path, []byte("x\n"), 0o644); err != nil {
@@ -39,15 +39,15 @@ func TestBacklogOnlyReportsTaskFiles(t *testing.T) {
 		"#deploy.md#",
 		"deploy.md.swp",
 	} {
-		write(t, dir, name)
+		writeWatched(t, dir, name)
 	}
 	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(dir, "sub"), "sub-1ae4cd69.md")
+	writeWatched(t, filepath.Join(dir, "sub"), "sub-1ae4cd69.md")
 
 	var got []string
-	if err := Backlog(dir, Options{Ext: mdExt}, func(path string) { got = append(got, filepath.Base(path)) }); err != nil {
+	if err := Backlog(dir, Options{Ext: watchMD}, func(path string) { got = append(got, filepath.Base(path)) }); err != nil {
 		t.Fatalf("Backlog: %v", err)
 	}
 	want := []string{"deploy-1ae4cd69.md", "sub-1ae4cd69.md"}
@@ -69,7 +69,7 @@ func TestBacklogOnlyReportsTaskFiles(t *testing.T) {
 // list alone is not enough to claim it.
 func TestBacklogReportsASecondExtension(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, "build-1ae4cd69.task")
+	writeWatched(t, dir, "build-1ae4cd69.task")
 
 	seen := func(exts []string) []string {
 		var got []string
@@ -79,10 +79,10 @@ func TestBacklogReportsASecondExtension(t *testing.T) {
 		return got
 	}
 
-	if got := seen(mdAndTask); len(got) != 1 || got[0] != "build-1ae4cd69.task" {
+	if got := seen(watchMDAndTask); len(got) != 1 || got[0] != "build-1ae4cd69.task" {
 		t.Errorf("Backlog with [.md, .task] reported %v, want the .task file", got)
 	}
-	if got := seen(mdExt); len(got) != 0 {
+	if got := seen(watchMD); len(got) != 0 {
 		t.Errorf("Backlog with the default list reported %v, want nothing", got)
 	}
 }
@@ -90,7 +90,7 @@ func TestBacklogReportsASecondExtension(t *testing.T) {
 // A missing root is not an error: a mailbox that has never been written to has
 // an empty backlog, nothing more.
 func TestBacklogToleratesAMissingRoot(t *testing.T) {
-	if err := Backlog(filepath.Join(t.TempDir(), "nope"), Options{Ext: mdExt}, func(string) {
+	if err := Backlog(filepath.Join(t.TempDir(), "nope"), Options{Ext: watchMD}, func(string) {
 		t.Error("a missing root should report nothing")
 	}); err != nil {
 		t.Errorf("Backlog: %v", err)
@@ -111,7 +111,7 @@ func TestWatchIgnoresForeignFiles(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		close(ready)
-		done <- Watch(ctx, dir, Options{Debounce: 25 * time.Millisecond, Ext: mdExt}, func(path string) {
+		done <- Watch(ctx, dir, Options{Debounce: 25 * time.Millisecond, Ext: watchMD}, func(path string) {
 			mu.Lock()
 			seen = append(seen, filepath.Base(path))
 			mu.Unlock()
@@ -119,9 +119,9 @@ func TestWatchIgnoresForeignFiles(t *testing.T) {
 	}()
 	<-ready
 
-	write(t, dir, "notes.txt")
-	write(t, dir, "deploy.md.swp")
-	write(t, dir, "job-1ae4cd69.md")
+	writeWatched(t, dir, "notes.txt")
+	writeWatched(t, dir, "deploy.md.swp")
+	writeWatched(t, dir, "job-1ae4cd69.md")
 
 	deadline := time.Now().Add(3 * time.Second)
 	for {

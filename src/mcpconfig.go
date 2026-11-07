@@ -26,7 +26,7 @@ type mcpConfig struct {
 }
 
 // writeMCPConfig writes the file that points pi back at this server, mounted
-// read-only into every container as /root/.pi/agent/mcp.json.
+// read-only into every container as <PI_CODING_AGENT_DIR>/mcp.json.
 //
 // It is written once at startup rather than per run because pi expands ${VAR} only
 // in env and header values, never in a URL: the URL is fixed, and the per-run id

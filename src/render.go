@@ -8,17 +8,15 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
-
-	"github.com/CalebFrench/pievents"
 )
 
 // render turns a pi `--mode json` event stream into readable log lines: text
 // and thinking verbatim, tool calls and results as one-line summaries. Decode
 // errors are reported on stderr and skipped.
 func render(r io.Reader, w io.Writer, showThinking bool) error {
-	for ev, err := range pievents.Events(r) {
+	for ev, err := range Events(r) {
 		if err != nil {
-			var de *pievents.DecodeError
+			var de *DecodeError
 			if errors.As(err, &de) {
 				fmt.Fprintln(os.Stderr, de)
 				continue
@@ -27,15 +25,15 @@ func render(r io.Reader, w io.Writer, showThinking bool) error {
 		}
 
 		switch e := ev.(type) {
-		case pievents.Text:
+		case Text:
 			fmt.Fprintln(w, e.Text)
-		case pievents.Thinking:
+		case Thinking:
 			if showThinking {
 				fmt.Fprintf(w, "<thinking>\n%s\n</thinking>\n", e.Text)
 			}
-		case pievents.ToolCall:
+		case ToolCall:
 			fmt.Fprintf(w, "[%s: %s]\n", e.Name, e.Args)
-		case pievents.ToolResult:
+		case ToolResult:
 			mark := "✓"
 			if e.IsError {
 				mark = "✗"

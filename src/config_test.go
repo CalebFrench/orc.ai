@@ -315,6 +315,39 @@ func TestGlobalConfigPathFollowsXDG(t *testing.T) {
 	}
 }
 
+// The git block carries the identity a run commits under, and gitDir is an
+// agent's own flag: set on one agent, and the other's copy of the git directory
+// is still read-only for all that.
+func TestGitAuthorAndAgentGitDir(t *testing.T) {
+	writeLocal(t, `
+git:
+  authorName: orc.ai agent
+  authorEmail: agent@localhost
+agents:
+  coder:
+    provider: p
+    model: m
+    gitDir: true
+  review:
+    provider: p
+    model: m
+`)
+
+	cfg, err := loadConfig("")
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Git.AuthorName != "orc.ai agent" || cfg.Git.AuthorEmail != "agent@localhost" {
+		t.Errorf("git.author = %q <%q>, want the configured identity", cfg.Git.AuthorName, cfg.Git.AuthorEmail)
+	}
+	if !cfg.Agents["coder"].GitDir {
+		t.Errorf("coder gitDir = false, want the flag as written")
+	}
+	if cfg.Agents["review"].GitDir {
+		t.Errorf("review gitDir = true, want the default: nobody inherits the flag")
+	}
+}
+
 // An agent's workMode is read-only unless it says rw, and only those two words mean
 // anything: a typo in a permission is not something to guess at.
 func TestAgentWorkMode(t *testing.T) {

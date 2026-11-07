@@ -12,7 +12,9 @@ import (
 // The git commands here run on the host, against the main checkout, and they
 // never chdir: -C points each one at its repository, so the server's working
 // directory is what it was when it started. The host's git, not the container's,
-// does all of this; the container gets files, not a repository.
+// makes the worktrees the containers work in: a container gets the repository's
+// git directory mounted at /repo.git and the GIT_DIR and GIT_WORK_TREE that
+// point into it, and the git it runs from there on is the container's business.
 
 // worktreeRoot is the directory worktrees are created under: git.worktreeDir when it is
 // set, and otherwise a sibling of the repository named <repo folder name>-wt. A sibling of

@@ -34,11 +34,23 @@ type AgentSpec struct {
 	// no amount of prompting writes through a read-only one. Every agent gets the task's
 	// worktree; this decides the mode, not the source. See workSourceFor.
 	WorkMode string `yaml:"workMode"`
+
+	// GitDir is whether this agent's mount of the repository's git directory at
+	// /repo.git is read-write. Every run gets the mount, read-only by default: git
+	// can read the branch, the index and the refs, and it refuses to change them.
+	// A commit needs the index and the branch written, and the worktree's own of
+	// those live under /repo.git/worktrees/<task id>, so committing in a container
+	// needs this set. It is this agent's decision only - write access to the
+	// repository's git directory is not something the others inherit - and the
+	// same mount carries hooks/ and every other worktree's metadata, which is what
+	// a read-write agent gets in full rather than a corner of.
+	GitDir bool `yaml:"gitDir"`
 }
 
-// The two work modes an agent can be given. A third, committing to a repository
-// whose tree stays read-only, is not implemented: it needs the git directory
-// mounted on its own, and an identity to commit as.
+// The two work modes an agent can be given. Committing is a decision on its own,
+// agents.<name>.gitDir: the git directory is mounted read-only on every run, and
+// the flag is what makes that one agent's copy read-write, which is what a
+// commit to the worktree's own branch needs.
 const (
 	WorkModeReadOnly  = "ro"
 	WorkModeReadWrite = "rw"
@@ -84,6 +96,14 @@ type OrcAiConfig struct {
 		// <repo folder name>-wt, worked out from git when a worktree is first needed -
 		// not from docker.workDir, which may point inside the repository.
 		WorktreeDir string `yaml:"worktreeDir"`
+
+		// AuthorName and AuthorEmail are the identity a run commits under, exported
+		// to every container as the four GIT_AUTHOR_* and GIT_COMMITTER_* variables.
+		// Both are optional: the container's HOME is /tmp, which has no .gitconfig,
+		// so without them git is left to its own devices - which for a commit means
+		// it fails to find an identity and says so.
+		AuthorName  string `yaml:"authorName"`
+		AuthorEmail string `yaml:"authorEmail"`
 	} `yaml:"git"`
 
 	Server struct {

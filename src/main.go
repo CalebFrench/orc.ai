@@ -22,6 +22,7 @@ Usage:
   orc.ai [flags]              serve the MCP server (default)
   orc.ai task new <name>      create a task draft
   orc.ai task send <id> <who> hand a task to an agent
+  orc.ai watch <ref>          follow one task until it is no longer in flight
   orc.ai help                 print this message
 
 Flags:
@@ -30,7 +31,8 @@ Flags:
 See "orc.ai task help" for the task commands.
 `
 
-// Only two commands exist: serving (the default, no subcommand) and help.
+// The leading word is the subcommand: serving (the default, no subcommand),
+// the file-level task commands and the watch.
 func main() {
 	args := os.Args[1:]
 
@@ -46,6 +48,9 @@ func main() {
 			args = rest
 		case "task":
 			runTask(rest)
+			return
+		case "watch":
+			watchCommand(rest)
 			return
 		default:
 			fmt.Fprintf(os.Stderr, "orc.ai: unknown command %q\n\n", cmd)

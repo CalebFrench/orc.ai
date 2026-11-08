@@ -42,10 +42,14 @@ agents:
     model: Qwen3.8-27B-GGUF
     # The one agent here that changes the tree. Anything else gets /work read-only.
     workMode: rw
+    # Two at once, so a coder and a reviewer can overlap; the router is doing the work
+    # and two runs in flight is what it is sized for.
+    max: 2
 
   review:
     provider: llama.cpp
-    model: Qwen3.8-Flash-Next
+    model: Qwen3.6-35B-A3B
+    max: 2
     # workMode left at its default: a reviewer that cannot edit the code it is judging
     # is a mount, not an instruction.
     prompt: |

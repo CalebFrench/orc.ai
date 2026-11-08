@@ -84,3 +84,7 @@ mailbox:
   blocked: ./tickets/blocked
   active: ./tickets/active
   complete: ./tickets/complete
+  # The scan interval for active. A task whose agent has a slot free is claimed
+  # on a scan - frozen and published as .wip at that moment, and only then; a
+  # task whose agent is at its max stays a bare file until a slot frees up.
+  # poll: 500ms

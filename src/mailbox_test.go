@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -478,5 +481,476 @@ func TestRecordHistoryAddsFrontmatter(t *testing.T) {
 	}
 	if len(header.History) != 1 || header.History[0].Exit != -1 {
 		t.Errorf("history = %+v, want one failed attempt", header.History)
+	}
+}
+
+// deadDocker points DOCKER_HOST at a socket that accepts connections and never
+// answers. A run that reaches the container call sits in its first request
+// until its context ends: the test gets a run that is started, .wip and holding
+// its slot, with no daemon to ask and nothing to ask of it.
+func deadDocker(t *testing.T) {
+	t.Helper()
+
+	sock := filepath.Join(t.TempDir(), "docker.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { l.Close() })
+
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			// Hold the connection and say nothing: the request sits unanswered
+			// until the client's context gives up on it.
+			_ = conn
+		}
+	}()
+
+	t.Setenv("DOCKER_HOST", "unix://"+sock)
+}
+
+// delayedDocker points DOCKER_HOST at a socket that accepts a connection, holds
+// it for hold and hangs up. A run that reaches the container call sits in its
+// first request until the hang-up, when the request fails and the run ends on
+// its own - no daemon to ask, no context to cancel - handing its file to
+// blocked and giving its slot back. That is what a started run that finishes
+// in the middle of a test needs, as opposed to deadDocker's, which runs until
+// the context ends.
+func delayedDocker(t *testing.T, hold time.Duration) {
+	t.Helper()
+
+	sock := filepath.Join(t.TempDir(), "docker.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { l.Close() })
+
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				time.Sleep(hold)
+				c.Close()
+			}(conn)
+		}
+	}()
+
+	t.Setenv("DOCKER_HOST", "unix://"+sock)
+}
+
+// queuedCfg is a config that can carry a task all the way to the container
+// call: a real repository to cut the worktree from, and the mailbox pointed at
+// fresh directories that poll fast enough that a tick is measured in
+// milliseconds, not the default half-second.
+func queuedCfg(t *testing.T, agents map[string]AgentSpec) (cfg *OrcAiConfig, active, blocked string) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	repo := t.TempDir()
+	gitRepo(t, repo)
+
+	cfg = gitCfg(t, repo, filepath.Join(t.TempDir(), "worktrees"))
+	cfg.Docker.Image = "orc.ai"
+	active = filepath.Join(t.TempDir(), "active")
+	blocked = filepath.Join(t.TempDir(), "blocked")
+	for _, dir := range []string{active, blocked} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	cfg.Mailbox.Active = active
+	cfg.Mailbox.Blocked = blocked
+	cfg.Mailbox.TaskExt = []string{".md"}
+	cfg.Mailbox.Poll = 10 * time.Millisecond
+	cfg.Agents = agents
+	return cfg, active, blocked
+}
+
+// queuedTask writes one task file into active and answers its path.
+func queuedTask(t *testing.T, active, id, agent string) string {
+	t.Helper()
+	path := filepath.Join(active, id+".md")
+	body := "---\nid: " + id + "\nagent: " + agent + "\npriority: 5\n---\n\n## " + id + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	return path
+}
+
+// wipOf is the files in dir that carry a run name for id: <id>.<run id>.md.wip.
+// An <id>.md.wip with no run id in it - the name this design never makes - is
+// reported by none of these, which is why the "nothing but the bare name"
+// assertions use taskNames instead.
+func wipOf(dir, id string) []string {
+	m, err := filepath.Glob(filepath.Join(dir, id+".*"+task.WIPSuffix))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, p := range m {
+		trimmed := strings.TrimSuffix(filepath.Base(p), task.WIPSuffix)
+		if strings.HasSuffix(trimmed, ".md") && len(trimmed) > len(id)+len(".md") {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// taskNames is everything in dir that carries id's name: the bare file and
+// every stamped and suffixed form of it. A queued task is exactly one entry, its
+// bare name - the same as it was before the mailbox noticed it - and a task
+// in flight is exactly one stamped name, with nothing else for that id. An
+// <id>.md.wip with no run id in the name, which wipOf cannot see, is one of the
+// "everything" this helper reports.
+func taskNames(dir, id string) []string {
+	m, err := filepath.Glob(filepath.Join(dir, id+".*"))
+	if err != nil {
+		return nil
+	}
+	sort.Strings(m)
+	return m
+}
+
+// rewriteTask replaces path's contents the way a save that lands atomically
+// does - a write to the side and one rename over - so a poll sees the old file
+// or the new one, never the save half-landed. The rename is also what gives the
+// file its fresh mtime, so the two intervals it takes to be seen again start
+// here.
+func rewriteTask(t *testing.T, path, body string) {
+	t.Helper()
+
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".rewrite-*")
+	if err != nil {
+		t.Fatalf("rewrite temp: %v", err)
+	}
+	name := tmp.Name()
+	tmp.Close()
+	if err := os.WriteFile(name, []byte(body), 0o644); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	if err := os.Rename(name, path); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+}
+
+// historyOf is the history entries a task file carries.
+func historyOf(t *testing.T, path string) []task.HistoryEntry {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	header, _, err := task.Parse(data)
+	if err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	return header.History
+}
+
+// eventually fails the test if pred is not true within timeout.
+func eventually(t *testing.T, timeout time.Duration, what string, pred func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if pred() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// TestQueuedTaskStaysBareUntilItsSlot drives the mailbox with an agent at max
+// 1 and two tasks for it. The first takes the one slot and is claimed with
+// its run stamp at the moment it takes it. The second, which arrives while the
+// slot is held, is then watched continuously: in every moment the first still
+// runs it is a bare <id>.md - no run stamp, no suffix, the same file it was
+// before the mailbox noticed it - and it becomes .wip only after the first has
+// finished, in this same server, when the slot comes back. Rewrites while it
+// waits queue nothing: it comes back with exactly one history entry.
+func TestQueuedTaskStaysBareUntilItsSlot(t *testing.T) {
+	delayedDocker(t, 500*time.Millisecond)
+	cfg, active, blocked := queuedCfg(t, map[string]AgentSpec{
+		"coder": {Provider: "p", Model: "m", Max: 1},
+	})
+	const first, second = "first-run-11112222", "second-run-33334444"
+	queuedTask(t, active, first, "coder")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go serveMailbox(ctx, cfg, active, newSubmissions())
+
+	// The first takes the slot and is claimed at that moment: the run id and
+	// the .wip name appear together, when the run is about to start.
+	eventually(t, 10*time.Second, "the first task to be claimed", func() bool {
+		return len(wipOf(active, first)) == 1
+	})
+	if names := taskNames(active, first); len(names) != 1 || len(wipOf(active, first)) != 1 {
+		t.Fatalf("the first task's names in active = %v, want its stamped .wip and nothing else", names)
+	}
+
+	// The second arrives while the first holds the slot, and is rewritten
+	// twice while it waits: a rewrite is not a second queue, it is the same
+	// task with a fresh mtime.
+	secondPath := queuedTask(t, active, second, "coder")
+	for _, note := range []string{"rewritten once while queued", "rewritten twice while queued"} {
+		rewriteTask(t, secondPath, "---\nid: "+second+"\nagent: coder\npriority: 5\n---\n\n## "+second+"\n"+note+"\n")
+	}
+
+	// The watch: while the first still runs, the second must be nothing but
+	// its bare name. The first is checked first in every sample, because a run
+	// hands its file to blocked before it gives its slot back, so a sample that
+	// sees the first in blocked may already see the second claimed.
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(blocked, first+".md")); err == nil {
+			break
+		}
+		if names := taskNames(active, second); len(names) != 1 || names[0] != secondPath {
+			t.Fatalf("the queued task wore something but its bare name while the first ran: %v", names)
+		}
+		if _, err := os.Stat(secondPath); err != nil {
+			t.Fatalf("the queued task is not a bare file while the first runs: %v", err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the first task never came back to blocked")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// The slot is free again, and the second is claimed only now - in this
+	// server, without a restart, when its turn comes: the run stamp and the
+	// .wip suffix appear at that moment and nowhere else.
+	eventually(t, 10*time.Second, "the second task to be claimed", func() bool {
+		return len(wipOf(active, second)) == 1
+	})
+	eventually(t, 10*time.Second, "the second task to come back to blocked", func() bool {
+		_, err := os.Stat(filepath.Join(blocked, second+".md"))
+		return err == nil
+	})
+
+	// One entry a piece, not two: the rewrites while queued queued nothing.
+	if h := historyOf(t, filepath.Join(blocked, first+".md")); len(h) != 1 {
+		t.Errorf("the first task's history = %d entries, want one", len(h))
+	}
+	if h := historyOf(t, filepath.Join(blocked, second+".md")); len(h) != 1 {
+		t.Errorf("the second task's history = %d entries, want one", len(h))
+	}
+	for _, id := range []string{first, second} {
+		if names := taskNames(active, id); len(names) != 0 {
+			t.Errorf("nothing of %s may be left in active: %v", id, names)
+		}
+	}
+}
+
+// TestShutdownLeavesAQueuedTaskBare is the shutdown half of the ticket: with
+// every slot taken, nothing happens to a queued task - no run id minted, no
+// rename, no history entry - and a shutdown that finds it still waiting leaves
+// the bare file behind, the same file it was before the mailbox noticed it.
+func TestShutdownLeavesAQueuedTaskBare(t *testing.T) {
+	deadDocker(t)
+	cfg, active, blocked := queuedCfg(t, map[string]AgentSpec{
+		"coder": {Provider: "p", Model: "m", Max: 1},
+	})
+	const first, second = "held-run-55556666", "queued-run-77778888"
+	queuedTask(t, active, first, "coder")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go serveMailbox(ctx, cfg, active, newSubmissions())
+
+	eventually(t, 10*time.Second, "the first task to be claimed", func() bool {
+		return len(wipOf(active, first)) == 1
+	})
+
+	// The second arrives while the one slot is held, and stays there.
+	secondPath := queuedTask(t, active, second, "coder")
+	time.Sleep(200 * time.Millisecond) // several ticks, with the slot held
+
+	// While every slot is taken, nothing of the second is touched: it is the
+	// bare file, with no run stamp and no other form of it anywhere.
+	if names := taskNames(active, second); len(names) != 1 || names[0] != secondPath {
+		t.Fatalf("with every slot taken, the queued task is not its bare name: %v", names)
+	}
+
+	// Shutdown with the second still waiting.
+	cancel()
+	eventually(t, 10*time.Second, "the first task to come back to blocked", func() bool {
+		_, err := os.Stat(filepath.Join(blocked, first+".md"))
+		return err == nil
+	})
+	if h := historyOf(t, filepath.Join(blocked, first+".md")); len(h) != 1 {
+		t.Errorf("the first task's history = %d entries, want one", len(h))
+	}
+
+	// The second never got a slot: bare, with no run id minted and no history
+	// entry, because nothing ran.
+	if names := taskNames(active, second); len(names) != 1 || names[0] != secondPath {
+		t.Errorf("the queued task that never got a slot is not its bare name: %v", names)
+	}
+	if h := historyOf(t, secondPath); len(h) != 0 {
+		t.Errorf("nothing ran for the second task, so its history = %d entries, want none", len(h))
+	}
+	if _, err := os.Stat(filepath.Join(blocked, second+".md")); !os.IsNotExist(err) {
+		t.Errorf("nothing ran for the second task, so nothing may be in blocked: %v", err)
+	}
+}
+
+// TestQueuedTaskRunsAsTheAgentItNamesWhenTheSlotFrees is the ordering the
+// ticket is about, from the other side: the agent a run is built from is the
+// one the file names at the moment the slot is taken, not the one it named
+// when it was first listed. A task queued under one agent, retargeted to
+// another while it waits, runs as the second - with the second's slot, side by
+// side with the first agent's in-flight run - and the history entry and the
+// file name the same agent.
+func TestQueuedTaskRunsAsTheAgentItNamesWhenTheSlotFrees(t *testing.T) {
+	delayedDocker(t, 500*time.Millisecond)
+	cfg, active, blocked := queuedCfg(t, map[string]AgentSpec{
+		"coder":  {Provider: "p", Model: "m", Max: 1},
+		"review": {Provider: "p", Model: "m", Max: 1},
+	})
+	const first, second = "stay-run-12121212", "move-run-34343434"
+	queuedTask(t, active, first, "coder")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go serveMailbox(ctx, cfg, active, newSubmissions())
+
+	eventually(t, 10*time.Second, "the first task to be claimed", func() bool {
+		return len(wipOf(active, first)) == 1
+	})
+
+	// The second is written for the coder, whose one slot the first holds: it
+	// queues, bare.
+	secondPath := queuedTask(t, active, second, "coder")
+	time.Sleep(200 * time.Millisecond) // several ticks, with the coder at its max
+
+	// Retarget it while it waits.
+	rewriteTask(t, secondPath, "---\nid: "+second+"\nagent: review\npriority: 5\n---\n\n## "+second+"\nretargeted while queued\n")
+
+	// Its slot - the review's, which was free all along - is taken, and the
+	// run is built from the file as it reads it now: review. It may start
+	// while the first still runs; that is the side by side the poll did not
+	// change.
+	eventually(t, 10*time.Second, "the retargeted task to be claimed", func() bool {
+		return len(wipOf(active, second)) == 1
+	})
+	for _, id := range []string{first, second} {
+		eventually(t, 10*time.Second, id+" to come back to blocked", func() bool {
+			_, err := os.Stat(filepath.Join(blocked, id+".md"))
+			return err == nil
+		})
+	}
+
+	// The run was review's: the history entry says so, and so does the file it
+	// was published under. Under the old order - the agent read when the task
+	// was noticed, before the wait - this run would be the coder's, and the
+	// entry would name an agent the file no longer carries.
+	if h := historyOf(t, filepath.Join(blocked, second+".md")); len(h) != 1 || h[0].Agent != "review" {
+		t.Errorf("the retargeted task's history = %+v, want one entry naming review", h)
+	}
+	data, err := os.ReadFile(filepath.Join(blocked, second+".md"))
+	if err != nil {
+		t.Fatalf("read the retargeted task: %v", err)
+	}
+	header, _, err := task.Parse(data)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if header.Agent != "review" {
+		t.Errorf("the file names agent %q, want review", header.Agent)
+	}
+	if h := historyOf(t, filepath.Join(blocked, first+".md")); len(h) != 1 || h[0].Agent != "coder" {
+		t.Errorf("the first task's history = %+v, want one entry naming coder", h)
+	}
+}
+
+// TestDifferentAgentsRunSideBySide is the queueing behaviour the poll did not
+// change: two agents with a slot free run at the same time, whatever the other
+// is doing, and a third task whose agent is at its max waits - bare, with no
+// run id minted and nothing written for it, like it did before.
+func TestDifferentAgentsRunSideBySide(t *testing.T) {
+	deadDocker(t)
+	cfg, active, blocked := queuedCfg(t, map[string]AgentSpec{
+		"coder":  {Provider: "p", Model: "m", Max: 1},
+		"review": {Provider: "p", Model: "m", Max: 1},
+	})
+	const coderA, coderB, reviewT = "coder-one-aaaaaaaa", "coder-two-bbbbbbbb", "review-one-cccccccc"
+	queuedTask(t, active, coderA, "coder")
+	queuedTask(t, active, reviewT, "review")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go serveMailbox(ctx, cfg, active, newSubmissions())
+
+	// Both run at once: different agents share no limit, so two run names sit
+	// in the active directory together.
+	eventually(t, 10*time.Second, "both agents to be running side by side", func() bool {
+		return len(wipOf(active, coderA)) == 1 && len(wipOf(active, reviewT)) == 1
+	})
+
+	// A second task for the coder, whose slot is taken: it waits, bare.
+	coderBPath := queuedTask(t, active, coderB, "coder")
+	time.Sleep(200 * time.Millisecond) // several ticks, with the coder at its max
+
+	if names := taskNames(active, coderB); len(names) != 1 || names[0] != coderBPath {
+		t.Fatalf("a task at its agent's max is not its bare name: %v", names)
+	}
+
+	// Shutdown: the two in-flight runs land in blocked with an entry each, and
+	// the waiting one stays bare, with no run id minted and no history entry.
+	cancel()
+	for _, id := range []string{coderA, reviewT} {
+		eventually(t, 10*time.Second, id+" to come back to blocked", func() bool {
+			_, err := os.Stat(filepath.Join(blocked, id+".md"))
+			return err == nil
+		})
+		if h := historyOf(t, filepath.Join(blocked, id+".md")); len(h) != 1 {
+			t.Errorf("%s's history = %d entries, want one", id, len(h))
+		}
+	}
+	if names := taskNames(active, coderB); len(names) != 1 || names[0] != coderBPath {
+		t.Errorf("a shutdown with a queued task should leave the bare file: %v", names)
+	}
+	if h := historyOf(t, coderBPath); len(h) != 0 {
+		t.Errorf("nothing ran for the waiting task, so its history = %d entries, want none", len(h))
+	}
+	if _, err := os.Stat(filepath.Join(blocked, coderB+".md")); !os.IsNotExist(err) {
+		t.Errorf("nothing ran for the waiting task, so nothing may be in blocked: %v", err)
+	}
+}
+
+// TestRefusedTaskGoesToBlockedUnderItsBareName: a task that names an agent the
+// config does not have is refused - it goes back to blocked under the name it
+// arrived with, nothing ran so nothing is stamped, and it is read from where
+// it came.
+func TestRefusedTaskGoesToBlockedUnderItsBareName(t *testing.T) {
+	cfg, active, blocked := queuedCfg(t, map[string]AgentSpec{
+		"coder": {Provider: "p", Model: "m", Max: 1},
+	})
+	const id = "orphan-task-deadbeef"
+	path := queuedTask(t, active, id, "ghost") // an agent the config does not have
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go serveMailbox(ctx, cfg, active, newSubmissions())
+
+	back := filepath.Join(blocked, id+".md")
+	eventually(t, 5*time.Second, "the refused task to come back to blocked", func() bool {
+		_, err := os.Stat(back)
+		return err == nil
+	})
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("the refused task should be out of the active mailbox: %v", err)
+	}
+	if h := historyOf(t, back); len(h) != 0 {
+		t.Errorf("a refused task's history = %d entries, want none", len(h))
 	}
 }

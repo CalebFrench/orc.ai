@@ -201,7 +201,7 @@ type OrcAiConfig struct {
 		Blocked  string        `yaml:"blocked"`
 		Active   string        `yaml:"active"`
 		Complete string        `yaml:"complete"`
-		Debounce time.Duration `yaml:"debounce"`
+		Poll     time.Duration `yaml:"poll"`
 
 		// TaskExt is the list of extensions a task file may carry, as in
 		// mailbox.taskExt: a file is a task only if its name, once the state
@@ -238,7 +238,7 @@ func loadConfig(path string) (*OrcAiConfig, error) {
 	cfg.Mailbox.Blocked = "./tickets/blocked"
 	cfg.Mailbox.Active = "./tickets/active"
 	cfg.Mailbox.Complete = "./tickets/complete"
-	cfg.Mailbox.Debounce = 500 * time.Millisecond
+	cfg.Mailbox.Poll = 500 * time.Millisecond
 
 	path = strings.TrimSpace(path)
 	defaulted := path == ""

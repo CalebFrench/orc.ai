@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -953,4 +955,210 @@ func TestRefusedTaskGoesToBlockedUnderItsBareName(t *testing.T) {
 	if h := historyOf(t, back); len(h) != 0 {
 		t.Errorf("a refused task's history = %d entries, want none", len(h))
 	}
+}
+
+// queuedTaskPrio is queuedTask with a priority and an explicit mtime, so a test
+// can say which of several queued tasks is the oldest rather than trusting the
+// order the writes happen to land.
+func queuedTaskPrio(t *testing.T, active, id, agent string, priority int, mod time.Time) string {
+	t.Helper()
+	path := filepath.Join(active, id+".md")
+	body := "---\nid: " + id + "\nagent: " + agent + "\npriority: " + strconv.Itoa(priority) + "\n---\n\n## " + id + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	if err := os.Chtimes(path, mod, mod); err != nil {
+		t.Fatalf("chtimes %s: %v", path, err)
+	}
+	return path
+}
+
+// TestQueuedTasksStartInPriorityOrder is the ordering the ticket is about:
+// with more tasks waiting than slots, the next free slot goes to the waiting
+// task with the lowest priority, 1 beating 5, and a task that arrives later
+// with a better priority starts before one that has been waiting longer -
+// waiting is not a claim on the next slot.
+func TestQueuedTasksStartInPriorityOrder(t *testing.T) {
+	delayedDocker(t, 400*time.Millisecond)
+	cfg, active, blocked := queuedCfg(t, map[string]AgentSpec{
+		"coder": {Provider: "p", Model: "m", Max: 1},
+	})
+	const holder, t5, t1, t3 = "hold-slot-00000000", "prio-five-11111111", "prio-one-22222222", "prio-three-33333333"
+	queuedTaskPrio(t, active, holder, "coder", 5, time.Now().Add(-10*time.Second))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go serveMailbox(ctx, cfg, active, newSubmissions())
+
+	eventually(t, 10*time.Second, "the holder to be claimed", func() bool {
+		return len(wipOf(active, holder)) == 1
+	})
+
+	// Three more tasks for the same agent, at its one slot, written oldest-
+	// first: the p5, then the p1, then the p3. With the old order the queue
+	// would run p5, p1, p3; the new order must run p1, p3, p5.
+	now := time.Now()
+	queuedTaskPrio(t, active, t5, "coder", 5, now.Add(-6*time.Second))
+	queuedTaskPrio(t, active, t1, "coder", 1, now.Add(-3*time.Second))
+	queuedTaskPrio(t, active, t3, "coder", 3, now.Add(-2*time.Second))
+
+	// The slot frees, and the p1 is the one that starts - not the p5, which
+	// has been waiting the longest. While the p1 runs, the p3 and the p5 are
+	// still their bare names: nothing below it has been touched.
+	eventually(t, 10*time.Second, "the p1 to be claimed", func() bool {
+		return len(wipOf(active, t1)) == 1
+	})
+	for _, id := range []string{t3, t5} {
+		if names := taskNames(active, id); len(names) != 1 || names[0] != filepath.Join(active, id+".md") {
+			t.Fatalf("%s was touched before the p1 started: %v", id, names)
+		}
+		if _, err := os.Stat(filepath.Join(blocked, id+".md")); !os.IsNotExist(err) {
+			t.Fatalf("%s ran before the p1: %v", id, err)
+		}
+	}
+
+	// Then the p3, with the p5 still bare while it runs.
+	eventually(t, 10*time.Second, "the p3 to be claimed", func() bool {
+		return len(wipOf(active, t3)) == 1
+	})
+	if names := taskNames(active, t5); len(names) != 1 || names[0] != filepath.Join(active, t5+".md") {
+		t.Fatalf("%s was touched before the p3 started: %v", t5, names)
+	}
+
+	// Then the p5, the oldest of the three and last to run.
+	eventually(t, 10*time.Second, "the p5 to be claimed", func() bool {
+		return len(wipOf(active, t5)) == 1
+	})
+
+	// The runs land in blocked in the order they started - a run hands its
+	// file to blocked before it gives its slot back, and a claim is a full run
+	// behind the last one - so the order they arrive is the order they started.
+	wantOrder := []string{t1, t3, t5}
+	var order []string
+	deadline := time.Now().Add(30 * time.Second)
+	for len(order) < len(wantOrder) {
+		for _, id := range wantOrder {
+			if slices.Contains(order, id) {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(blocked, id+".md")); err == nil {
+				order = append(order, id)
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("tasks in blocked = %v, want all of %v", order, wantOrder)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for i, id := range wantOrder {
+		if order[i] != id {
+			t.Fatalf("start order = %v, want %v", order, wantOrder)
+		}
+	}
+
+	// One run a piece, each under its own name: nothing ran twice and nothing
+	// was left in active.
+	for _, id := range wantOrder {
+		if h := historyOf(t, filepath.Join(blocked, id+".md")); len(h) != 1 {
+			t.Errorf("%s's history = %d entries, want one", id, len(h))
+		}
+		if names := taskNames(active, id); len(names) != 0 {
+			t.Errorf("nothing of %s may be left in active: %v", id, names)
+		}
+	}
+}
+
+// TestEligibleTasksOrdersByPriorityThenArrival is the ordering rule straight
+// off the scan: priority first, 1 highest; a tie, oldest mtime; that tied too,
+// name. A missing, zero or negative priority settles to 5 where the file is
+// read, and a frontmatter that will not parse is out of the ordering rather
+// than sorted in at a default.
+func TestEligibleTasksOrdersByPriorityThenArrival(t *testing.T) {
+	poll := 10 * time.Millisecond
+
+	// write drops one task file into root with the given priority line - "" for
+	// none - and mtime, and the order it came back in is compared with want.
+	write := func(t *testing.T, root string, name, priority string, mod time.Time) {
+		t.Helper()
+		path := filepath.Join(root, name)
+		body := "---\nid: " + strings.TrimSuffix(name, ".md") + "\nagent: coder\n" + priority + "---\nbody\n"
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		if err := os.Chtimes(path, mod, mod); err != nil {
+			t.Fatalf("chtimes %s: %v", name, err)
+		}
+	}
+
+	t.Run("priority beats arrival", func(t *testing.T) {
+		root := t.TempDir()
+		mod := time.Now().Add(-10 * time.Second)
+		write(t, root, "oldest-p5.md", "priority: 5\n", mod.Add(-3*time.Second))
+		write(t, root, "middle-p1.md", "priority: 1\n", mod.Add(-2*time.Second))
+		write(t, root, "newest-p3.md", "priority: 3\n", mod.Add(-1*time.Second))
+
+		got := eligibleTasks(root, mdExt, poll)
+		want := []string{"middle-p1.md", "newest-p3.md", "oldest-p5.md"}
+		for i := range want {
+			if got[i] != filepath.Join(root, want[i]) {
+				t.Fatalf("eligibleTasks = %v, want %v", got, want)
+			}
+		}
+	})
+
+	t.Run("a tie is oldest mtime then name", func(t *testing.T) {
+		root := t.TempDir()
+		mod := time.Now().Add(-10 * time.Second)
+		write(t, root, "b-tie.md", "priority: 5\n", mod.Add(-2*time.Second))
+		write(t, root, "a-tie.md", "priority: 5\n", mod.Add(-2*time.Second)) // same mtime: name decides
+		write(t, root, "c-tie.md", "priority: 5\n", mod.Add(-1*time.Second))
+
+		got := eligibleTasks(root, mdExt, poll)
+		want := []string{"a-tie.md", "b-tie.md", "c-tie.md"}
+		for i := range want {
+			if got[i] != filepath.Join(root, want[i]) {
+				t.Fatalf("eligibleTasks = %v, want %v", got, want)
+			}
+		}
+	})
+
+	t.Run("a missing zero or negative priority settles to 5", func(t *testing.T) {
+		root := t.TempDir()
+		mod := time.Now().Add(-10 * time.Second)
+		write(t, root, "oldest-p1.md", "priority: 1\n", mod.Add(-3*time.Second))
+		write(t, root, "no-prio.md", "", mod.Add(-2*time.Second))
+		write(t, root, "zero-prio.md", "priority: 0\n", mod.Add(-1*time.Second))
+		write(t, root, "negative-prio.md", "priority: -2\n", mod) // all three at 5: oldest mtime first
+
+		got := eligibleTasks(root, mdExt, poll)
+		want := []string{"oldest-p1.md", "no-prio.md", "zero-prio.md", "negative-prio.md"}
+		for i := range want {
+			if got[i] != filepath.Join(root, want[i]) {
+				t.Fatalf("eligibleTasks = %v, want %v", got, want)
+			}
+		}
+	})
+
+	t.Run("a frontmatter that will not parse is out of the ordering", func(t *testing.T) {
+		root := t.TempDir()
+		mod := time.Now().Add(-10 * time.Second)
+		// Opens its frontmatter and never closes it: the one form task.Parse
+		// reports as an error.
+		if err := os.WriteFile(filepath.Join(root, "bad-one.md"),
+			[]byte("---\nid: bad-one\nagent: coder\npriority: 1\nnever closed\n"), 0o644); err != nil {
+			t.Fatalf("write bad-one: %v", err)
+		}
+		if err := os.Chtimes(filepath.Join(root, "bad-one.md"), mod.Add(-2*time.Second), mod.Add(-2*time.Second)); err != nil {
+			t.Fatalf("chtimes bad-one: %v", err)
+		}
+		write(t, root, "fine-p5.md", "priority: 5\n", mod.Add(-1*time.Second))
+
+		got := eligibleTasks(root, mdExt, poll)
+		if len(got) != 1 || got[0] != filepath.Join(root, "fine-p5.md") {
+			t.Fatalf("eligibleTasks = %v, want just fine-p5.md", got)
+		}
+		if _, err := os.Stat(filepath.Join(root, "bad-one.md")); err != nil {
+			t.Fatalf("the untrusted file should be left untouched: %v", err)
+		}
+	})
 }

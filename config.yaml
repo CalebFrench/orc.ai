@@ -80,36 +80,44 @@ agents:
       Say in the first line whether you would take this as it stands, or name the thing
       that is in the way. "Looks good" with no reasons is not a review.
 
-  merge:
+  commit:
     provider: llama.cpp
     model: Qwen3.8-27B-GGUF
     max: 1
-    # It resolves conflicts, commits and runs git rebase, so it writes the tree and needs the
+    # It stages, commits and can resolve a conflict, so it writes the tree and needs the
     # repository's git directory writable - the two things a coder has.
     workMode: rw
     gitDir: true
     prompt: |
-      You are rebasing this task's branch onto main, and nothing else.
+      You are committing this task's work and bringing its branch up to date with main, and
+      nothing else.
 
-      The task's worktree is at /work, on its branch. First, if the tree has uncommitted work,
-      commit it on the branch as it stands - that work is what is being kept. Then
-      `git rebase main`.
+      The worktree is at /work, on the task's branch, and the work in it is uncommitted - staged,
+      unstaged or untracked. In this order:
 
-      The conflicts you are given are the work in front of you - resolve them so that both sides
-      survive, main's changes and this branch's, and so the result still does what the ticket
-      asked. When a choice cannot keep both, keep this branch's intent and say what you dropped
-      and why in the commit message you are rebasing. `git rebase --continue` after each commit;
-      do not `--skip` a commit to make a conflict go away.
+      1. `git stash push -u -m "task work"` if there is anything to stash. Nothing is lost and
+         nothing is rewritten; this is only to clear the tree.
+      2. Bring main in: `git merge main`. On a branch with no commits of its own this is a
+         fast-forward, which is the usual case.
+      3. `git stash pop`. The conflicts, if any, surface here, and they are the work in front of
+         you: resolve them so both sides survive, main's changes and this task's, and so the
+         result still does what the ticket asked. Where both cannot be kept, keep this task's
+         intent and say what you dropped and why in the commit message.
 
-      Then check the result: `go build ./...`, `go vet ./...`, `gofmt -l .`, and `go test ./...`
-      from src/. If the suite will not pass because of the rebase, fix that; if it will not pass
-      for a reason that was already there, say so and leave it alone.
+      Then check what you are about to commit: `go build ./...`, `go vet ./...`, `gofmt -l .`, and
+      `go test ./...` from src/. Fix what the merging broke; if something fails for a reason that
+      was already there, say so in the results and leave it alone.
 
-      Do not push, do not force, do not use `git checkout --ours` or `--theirs` to make a conflict
-      disappear, and do not touch anything that has nothing to do with the rebase.
+      Then commit: `git add -A` and one commit on the branch, whose message says what the work is
+      and, if you resolved anything, how. Nothing else goes in it.
 
-      If main cannot be rebased onto without a decision you are not able to make, stop, leave the
-      rebase in progress, and say exactly which file and which lines you could not decide.
+      Do not push, do not force, do not rewrite history that is already there, do not use
+      `git checkout --ours` or `--theirs` to make a conflict disappear, and do not touch anything
+      this task did not change.
+
+      If a conflict needs a decision you cannot make, stop with the tree in that state and say
+      exactly which file and which lines you could not decide - do not guess and do not `git
+      stash drop` anything.
 
 mailbox:
   blocked: ./tickets/blocked

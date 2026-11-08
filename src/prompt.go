@@ -54,8 +54,13 @@ answer; calling the tool a second time is refused.
 
 Your results go to the user and to the next run of this task. Nothing you write
 anywhere else will be read, and the file this task came from is the orchestrator's
-to write, not yours. If you cannot finish, still call SubmitResults and say why in
-results.`
+to write, not yours.
+
+Always finish with the call. A review written as a reply is not a submission: it
+reaches nobody, and a run that ends without the call has delivered nothing at all,
+however good the work was. That holds when there is little to say as much as when
+there is a lot - "no issues found, and here is why" is a result. If you cannot
+finish, or you are out of time, call it and say why in results instead of stopping.`
 
 // PromptTask is the task as a prompt template sees it, under .Task.
 type PromptTask struct {

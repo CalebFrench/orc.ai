@@ -72,6 +72,10 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 
 	out := io.Writer(io.Discard) // agent.logDir unset: run output is not saved
 	if logPath != "" {
+		if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+			log.Printf("agent[%s]: %v", id, err)
+			return
+		}
 		f, err := os.Create(logPath)
 		if err != nil {
 			log.Printf("agent[%s]: %v", id, err)
@@ -176,6 +180,9 @@ func taskAgent(cfg *OrcAiConfig, taskPath string) (AgentSpec, bool) {
 // attempt that wrote it and no two runs can land on the same file. The history
 // entry for the run holds the same id, which is how a log found on disk leads back
 // to the task. An empty agent.logDir means run output is not saved, reported as "".
+// It answers where a log is or will be without touching the filesystem: making
+// the directory is the caller's step, because runAgent writes one but watch must
+// not create a log directory for a run it only reports.
 func runLogPath(cfg *OrcAiConfig, id, agent, run string) (string, error) {
 	dir := strings.TrimSpace(cfg.Agent.LogDir)
 	if dir == "" {
@@ -184,12 +191,7 @@ func runLogPath(cfg *OrcAiConfig, id, agent, run string) (string, error) {
 	if !task.ValidRunID(run) {
 		return "", fmt.Errorf("%q is not a run id", run)
 	}
-
-	dir = filepath.Join(dir, id) // one subdirectory per task
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, agent+"-"+run+task.LogSuffix), nil
+	return filepath.Join(dir, id, agent+"-"+run+task.LogSuffix), nil // one subdirectory per task
 }
 
 // workSourceFor is where /work comes from for one run, and the repository it sits in: the
@@ -353,10 +355,10 @@ func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, repo, workSource,
 	// abandoned work - tell our containers from anyone else's without parsing our
 	// state.
 	labels := map[string]string{
-		"managed-by":   "orc-ai",
-		"ai.orc.run":   run,
-		"ai.orc.task":  id,
-		"ai.orc.agent": agent.Name,
+		docker.LabelManagedBy: "orc-ai",
+		docker.LabelRun:       run,
+		docker.LabelTask:      id,
+		docker.LabelAgent:     agent.Name,
 	}
 
 	// HOME has to be said out loud because the user is numeric: the image has no

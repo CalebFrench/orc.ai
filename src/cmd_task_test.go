@@ -105,8 +105,17 @@ func TestRunLogPath(t *testing.T) {
 		t.Errorf("log path = %q, want %q", first, want)
 	}
 
+	// Answering where a log lives must not create anything: watch reports paths it
+	// never opens, and only a run that actually writes makes its directory.
+	if _, err := os.Stat(filepath.Dir(first)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("runLogPath created its directory: %v", err)
+	}
+
 	// The next attempt of the same task has its own run id, so its log cannot land
 	// on this one and nothing has to be counted on disk to find a free name.
+	if err := os.MkdirAll(filepath.Dir(first), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Create(first); err != nil {
 		t.Fatal(err)
 	}

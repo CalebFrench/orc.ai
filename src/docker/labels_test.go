@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/moby/moby/api/types/container"
-	"github.com/moby/moby/client"
 )
 
 // The labels are how anything other than the process that started a container
@@ -88,18 +87,5 @@ func TestRunContainerLabels(t *testing.T) {
 // runContainers is the query a process with no state of its own makes: the
 // containers of one run, finished ones included, found by label alone.
 func runContainers(ctx context.Context, run string) ([]container.Summary, error) {
-	cli, err := client.New(client.FromEnv)
-	if err != nil {
-		return nil, err
-	}
-	defer cli.Close()
-
-	resp, err := cli.ContainerList(ctx, client.ContainerListOptions{
-		All:     true,
-		Filters: make(client.Filters).Add("label", "ai.orc.run="+run),
-	})
-	if err != nil {
-		return nil, err
-	}
-	return resp.Items, nil
+	return listByRun(ctx, run)
 }

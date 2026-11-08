@@ -10,6 +10,16 @@ import (
 	"github.com/moby/moby/client"
 )
 
+// The labels a run's container carries, and how any other process finds it by
+// them: RunContainer stamps them on, and RunState reads them back, so the two
+// spellings live here rather than in two files that could drift.
+const (
+	LabelManagedBy = "managed-by"
+	LabelRun       = "ai.orc.run"
+	LabelTask      = "ai.orc.task"
+	LabelAgent     = "ai.orc.agent"
+)
+
 // ContainerSpec describes a one-shot container run.
 type ContainerSpec struct {
 	Image string
@@ -110,6 +120,65 @@ func RunContainer(ctx context.Context, spec ContainerSpec, stdout, stderr io.Wri
 	case res := <-wait.Result:
 		return res.StatusCode, nil
 	}
+}
+
+// RunInfo is the daemon's answer to "what is run id run doing right now": the
+// container its label names, with Docker's state and its full label set, so a
+// caller can read ai.orc.agent from the same answer it used to find the
+// container.
+type RunInfo struct {
+	ID      string
+	State   string // docker's state word: created, running, exited, ...
+	Status  string // docker's human line, "Exited (1)" once it has stopped
+	Created int64  // unix seconds
+	Labels  map[string]string
+}
+
+// RunState looks up a run's container by its ai.orc.run label - the same query
+// a second server counting slots or a cleanup command finding abandoned work
+// makes - and answers whether the run is live right now, nothing more.
+// RunContainer removes its container when it exits (Force: true), so a
+// finished run has no container to find: (nil, nil) is not an error, it says
+// "no container for that run", and a finished run's outcome - its exit code,
+// agent and how long it ran - has to come from the task file's history, the
+// only record that survives the removal.
+func RunState(ctx context.Context, run string) (*RunInfo, error) {
+	items, err := listByRun(ctx, run)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+	s := items[0]
+	return &RunInfo{
+		ID:      s.ID,
+		State:   string(s.State),
+		Status:  s.Status,
+		Created: s.Created,
+		Labels:  s.Labels,
+	}, nil
+}
+
+// listByRun is the label query RunState answers with: every container of one
+// run, finished ones included. Run ids are random twelve hex characters, so
+// more than one match is a collision, not a normal shape, and callers take the
+// first.
+func listByRun(ctx context.Context, run string) ([]container.Summary, error) {
+	cli, err := client.New(client.FromEnv) // honors DOCKER_HOST etc.
+	if err != nil {
+		return nil, err
+	}
+	defer cli.Close()
+
+	resp, err := cli.ContainerList(ctx, client.ContainerListOptions{
+		All:     true,
+		Filters: make(client.Filters).Add("label", LabelRun+"="+run),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.Items, nil
 }
 
 // writeStdin feeds a started container's standard input and then closes the

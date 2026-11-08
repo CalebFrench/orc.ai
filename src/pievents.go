@@ -1,4 +1,15 @@
-// This file parses a pi `--mode json` event stream into typed events.
+// This file parses a pi `--mode rpc` event stream into typed events.
+//
+// The stream is strict JSONL: one JSON object per record, terminated by
+// LF. Records are split on LF only - byte-wise, never on the Unicode line
+// or paragraph separators that are legal inside a JSON string - and a
+// partial line is held until its terminator arrives.
+//
+// The session events are the same shapes `--mode json` streams (rpc has no
+// session header), so they parse unchanged. The records that differ - the
+// response to the prompt command, and the agent_settled that ends the run
+// - are translated here, and only here, into the event set below; nothing
+// downstream of this file knows rpc exists.
 package main
 
 import (
@@ -11,7 +22,8 @@ import (
 	"strings"
 )
 
-// Event is one of: Text, Thinking, ToolCall, ToolResult, Done.
+// Event is one of: Text, Thinking, ToolCall, ToolResult, Done, Settled,
+// PromptRejected.
 type Event interface{ isEvent() }
 
 // Text is a completed block of assistant text.
@@ -38,11 +50,29 @@ type ToolResult struct {
 // Done marks the end of the agent run.
 type Done struct{}
 
-func (Text) isEvent()       {}
-func (Thinking) isEvent()   {}
-func (ToolCall) isEvent()   {}
-func (ToolResult) isEvent() {}
-func (Done) isEvent()       {}
+// Settled says pi has no remaining automatic work: the run is over, and
+// nothing more will come out of it. It is the rpc answer to "may I stop
+// waiting" - json mode ended the same fact with a process exit.
+type Settled struct{}
+
+// PromptRejected is pi's response that the prompt command was refused: no
+// run started for it. Error is pi's reason, when it gave one.
+type PromptRejected struct{ Error string }
+
+func (e PromptRejected) String() string {
+	if e.Error == "" {
+		return "prompt rejected, no reason given"
+	}
+	return "prompt rejected: " + e.Error
+}
+
+func (Text) isEvent()           {}
+func (Thinking) isEvent()       {}
+func (ToolCall) isEvent()       {}
+func (ToolResult) isEvent()     {}
+func (Done) isEvent()           {}
+func (Settled) isEvent()        {}
+func (PromptRejected) isEvent() {}
 
 // DecodeError is yielded for a line that couldn't be parsed. It's
 // non-fatal: iteration continues unless the caller breaks.
@@ -97,7 +127,12 @@ type wirePart struct {
 }
 
 type wireEvent struct {
-	Type    string `json:"type"`
+	Type string `json:"type"`
+	// The response record's fields: pi's answer to a command on stdin.
+	ID      string `json:"id"`
+	Command string `json:"command"`
+	Success bool   `json:"success"`
+	Error   string `json:"error"`
 	Message struct {
 		Role    string          `json:"role"`
 		Content json.RawMessage `json:"content"`
@@ -152,6 +187,23 @@ func parse(line []byte) ([]Event, error) {
 
 	case "agent_end":
 		return []Event{Done{}}, nil
+
+	case "agent_settled":
+		// The end of the run, rpc's way: pi will not continue automatically.
+		// json mode said the same thing by exiting.
+		return []Event{Settled{}}, nil
+
+	case "response":
+		// The one record rpc adds and --mode json never has: pi's answer to
+		// the command the supervisor sent. A success says nothing about the
+		// run - it has only just started - and renders nothing, the way the
+		// json mode's session header did. A failure means the prompt was
+		// refused and no run will ever start, and that is the one case the
+		// run log must show.
+		if w.Success {
+			return nil, nil
+		}
+		return []Event{PromptRejected{Error: w.Error}}, nil
 	}
 	return nil, nil
 }

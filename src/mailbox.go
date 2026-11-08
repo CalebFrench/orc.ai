@@ -36,10 +36,15 @@ var errCrossDevice = syscall.EXDEV
 // task that is hoping for a slot is not worked on, so a queued task may not
 // wear that name.
 //
-// A tick scans the directory, sorts it, and takes the first queued task whose
-// agent has a slot free. A file is eligible only while its name is bare and
-// its mtime is older than two intervals, so a save that is still landing is
-// seen whole, not half. For the task it picks the whole job happens in one
+// A tick scans the directory, orders it, and takes the first queued task whose
+// agent has a slot free. The order is the order work starts: lowest priority
+// first - 1 is highest, 5 what a missing, zero or negative priority settles to
+// - then oldest mtime, then name, so a task that arrives late with a better
+// priority jumps the line instead of waiting it out. A file is eligible only
+// while its name is bare, its mtime is older than two intervals, and its
+// frontmatter parses: a save that is still landing is seen whole, not half,
+// and a file that will not parse is skipped rather than sorted in at a default
+// it does not have. For the task it picks the whole job happens in one
 // pass, in order: read, resolve the agent from that read, take the slot, mint
 // the run id, freeze, publish as <task id>.<run id>.<ext>.wip, and start. The
 // run id and the .wip name appear at the moment the slot is taken and the run
@@ -107,16 +112,26 @@ func slotFree(perAgent map[string]chan struct{}) bool {
 	return false
 }
 
-// eligibleTasks is what the poll may claim this tick: the files in root whose
-// names are bare and whose mtime is older than two intervals, oldest first, so
-// a queue is a line in the order the tasks arrived. A bare name is the only
-// name a queued task has; a file that is still being written has a fresh mtime
-// and waits out the two intervals before it is seen, so a save that is landing
-// is read whole rather than half.
+// eligibleTasks is what the poll may claim this tick, in the order the next
+// slot goes: lowest priority first, then oldest mtime, then name. A file is
+// in the list only while its name is bare, its mtime is older than two
+// intervals, and its frontmatter parses. A bare name is the only name a queued
+// task has; a file that is still being written has a fresh mtime and waits out
+// the two intervals before it is seen, so a save that is landing is read whole
+// rather than half; a file whose frontmatter will not parse is left out of the
+// ordering entirely, exactly as one still being written is, rather than being
+// sorted in at some default.
+//
+// The ordering is what makes this a read rather than the stat it used to be:
+// the priority is in the frontmatter, so every candidate that has waited out
+// its intervals is read and parsed on every tick while a slot is free. A task
+// already running wears a .wip name and is not a candidate, and a claimed
+// task's priority is never re-read: this chooses what starts, nothing else.
 func eligibleTasks(root string, exts []string, poll time.Duration) []string {
 	type found struct {
 		path string
 		mod  time.Time
+		prio int
 	}
 	var files []found
 
@@ -137,11 +152,39 @@ func eligibleTasks(root string, exts []string, poll time.Duration) []string {
 		if err != nil {
 			return nil
 		}
-		files = append(files, found{path, info.ModTime()})
+		// A fresh mtime means a save that is still landing: not seen yet, and
+		// not read, either.
+		if time.Since(info.ModTime()) <= 2*poll {
+			return nil
+		}
+		files = append(files, found{path: path, mod: info.ModTime()})
 		return nil
 	})
 
-	slices.SortFunc(files, func(a, b found) int {
+	// The read and parse: a file that is gone or cannot be read cleanly is out
+	// of the ordering and tried again on a later tick, like one still landing.
+	var ready []found
+	for _, f := range files {
+		data, err := os.ReadFile(f.path)
+		if err != nil {
+			continue
+		}
+		header, _, err := task.Parse(data)
+		if err != nil {
+			continue
+		}
+		f.prio = settledPriority(header.Priority)
+		ready = append(ready, f)
+	}
+
+	slices.SortFunc(ready, func(a, b found) int {
+		// Priority decides first: 1 is highest, so the lowest number starts next.
+		if a.prio != b.prio {
+			return a.prio - b.prio
+		}
+		// A tie keeps the order the queue has always used: oldest mtime first,
+		// then name. That is the rule, not something left to the sort's
+		// implementation.
 		if c := a.mod.Compare(b.mod); c != 0 {
 			return c
 		}
@@ -149,12 +192,20 @@ func eligibleTasks(root string, exts []string, poll time.Duration) []string {
 	})
 
 	var out []string
-	for _, f := range files {
-		if time.Since(f.mod) > 2*poll {
-			out = append(out, f.path)
-		}
+	for _, f := range ready {
+		out = append(out, f.path)
 	}
 	return out
+}
+
+// settledPriority is the priority the scan compares with: 5, the default, when
+// the header carries nothing, zero or a negative, so every comparison sees one
+// value rather than sorting a missing priority at the front as a zero.
+func settledPriority(p int) int {
+	if p < 1 {
+		return 5
+	}
+	return p
 }
 
 // nextTick does one pass over the active directory: it walks the eligible

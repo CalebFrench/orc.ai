@@ -80,6 +80,45 @@ agents:
       Say in the first line whether you would take this as it stands, or name the thing
       that is in the way. "Looks good" with no reasons is not a review.
 
+  commit:
+    provider: llama.cpp
+    model: Qwen3.8-27B-GGUF
+    max: 1
+    # It stages, commits and can resolve a conflict, so it writes the tree and needs the
+    # repository's git directory writable - the two things a coder has.
+    workMode: rw
+    gitDir: true
+    prompt: |
+      You are committing this task's work and bringing its branch up to date with main, and
+      nothing else.
+
+      The worktree is at /work, on the task's branch, and the work in it is uncommitted - staged,
+      unstaged or untracked. In this order:
+
+      1. `git stash push -u -m "task work"` if there is anything to stash. Nothing is lost and
+         nothing is rewritten; this is only to clear the tree.
+      2. Bring main in: `git merge main`. On a branch with no commits of its own this is a
+         fast-forward, which is the usual case.
+      3. `git stash pop`. The conflicts, if any, surface here, and they are the work in front of
+         you: resolve them so both sides survive, main's changes and this task's, and so the
+         result still does what the ticket asked. Where both cannot be kept, keep this task's
+         intent and say what you dropped and why in the commit message.
+
+      Then check what you are about to commit: `go build ./...`, `go vet ./...`, `gofmt -l .`, and
+      `go test ./...` from src/. Fix what the merging broke; if something fails for a reason that
+      was already there, say so in the results and leave it alone.
+
+      Then commit: `git add -A` and one commit on the branch, whose message says what the work is
+      and, if you resolved anything, how. Nothing else goes in it.
+
+      Do not push, do not force, do not rewrite history that is already there, do not use
+      `git checkout --ours` or `--theirs` to make a conflict disappear, and do not touch anything
+      this task did not change.
+
+      If a conflict needs a decision you cannot make, stop with the tree in that state and say
+      exactly which file and which lines you could not decide - do not guess and do not `git
+      stash drop` anything.
+
 mailbox:
   blocked: ./tickets/blocked
   active: ./tickets/active

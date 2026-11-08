@@ -10,10 +10,16 @@ import (
 	"unicode"
 )
 
-// render turns a pi `--mode json` event stream into readable log lines: text
-// and thinking verbatim, tool calls and results as one-line summaries. Decode
-// errors are reported on stderr and skipped.
-func render(r io.Reader, w io.Writer, showThinking bool) error {
+// render turns a pi `--mode rpc` event stream into readable log lines: text
+// and thinking verbatim, tool calls and results as one-line summaries, and a
+// refused prompt as one line where the run is recorded. Decode errors are
+// reported on stderr and skipped.
+//
+// onRunOver is called when the stream says nothing more will come out of
+// this run: agent_settled, or a response that refused the prompt so no run
+// ever starts. Ending the process from there is the caller's business;
+// render keeps reading until the stream closes either way.
+func render(r io.Reader, w io.Writer, showThinking bool, onRunOver func()) error {
 	for ev, err := range Events(r) {
 		if err != nil {
 			var de *DecodeError
@@ -39,6 +45,20 @@ func render(r io.Reader, w io.Writer, showThinking bool) error {
 				mark = "✗"
 			}
 			fmt.Fprintf(w, "[%s %s: %s]\n", e.Name, mark, oneLine(e.Output))
+		case PromptRejected:
+			// The response, and the failure it carries, in both places a
+			// run is looked at: the log and the supervisor's stderr, the
+			// way a decode error goes to stderr. A refused prompt must
+			// not read as a silent success.
+			fmt.Fprintln(os.Stderr, e)
+			fmt.Fprintf(w, "%s\n", oneLine(e.String()))
+			if onRunOver != nil {
+				onRunOver() // no run started, so nothing more is coming
+			}
+		case Settled:
+			if onRunOver != nil {
+				onRunOver()
+			}
 		}
 	}
 	return nil

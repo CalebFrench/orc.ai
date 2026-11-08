@@ -19,7 +19,7 @@ import (
 // this run: agent_settled, or a response that refused the prompt so no run
 // ever starts. Ending the process from there is the caller's business;
 // render keeps reading until the stream closes either way.
-func render(r io.Reader, w io.Writer, showThinking bool, onRunOver func()) error {
+func render(r io.Reader, w io.Writer, showThinking, showEvents bool, onRunOver func()) error {
 	for ev, err := range Events(r) {
 		if err != nil {
 			var de *DecodeError
@@ -31,6 +31,13 @@ func render(r io.Reader, w io.Writer, showThinking bool, onRunOver func()) error
 		}
 
 		switch e := ev.(type) {
+		case Raw:
+			// The record's type, and nothing else. Off by default: it makes a
+			// log useful for working out what pi was doing and unreadable for
+			// reading a run, so it is a switch rather than the shape.
+			if showEvents {
+				fmt.Fprintf(w, "[%s]\n", e.Type)
+			}
 		case Text:
 			fmt.Fprintln(w, e.Text)
 		case Thinking:

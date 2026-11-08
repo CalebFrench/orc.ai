@@ -22,9 +22,15 @@ import (
 	"strings"
 )
 
-// Event is one of: Text, Thinking, ToolCall, ToolResult, Done, Settled,
+// Event is one of: Raw, Text, Thinking, ToolCall, ToolResult, Done, Settled,
 // PromptRejected.
 type Event interface{ isEvent() }
+
+// Raw is a record in the stream, by type and nothing else. It is emitted for
+// every record before whatever that record decodes to, so a log can show what
+// pi was actually doing - including the records nothing else renders, like a
+// turn starting or a session settling - without printing the payloads.
+type Raw struct{ Type string }
 
 // Text is a completed block of assistant text.
 type Text struct{ Text string }
@@ -66,6 +72,7 @@ func (e PromptRejected) String() string {
 	return "prompt rejected: " + e.Error
 }
 
+func (Raw) isEvent()            {}
 func (Text) isEvent()           {}
 func (Thinking) isEvent()       {}
 func (ToolCall) isEvent()       {}
@@ -151,6 +158,17 @@ func parse(line []byte) ([]Event, error) {
 		return nil, err
 	}
 
+	// Every record says what it is first, then what it has to say: the raw type
+	// is what makes a filtered-out record visible at all.
+	rest, err := decode(w)
+	if err != nil {
+		return nil, err
+	}
+	return append([]Event{Raw{Type: w.Type}}, rest...), nil
+}
+
+// decode is what a record has to say, once its type is known.
+func decode(w wireEvent) ([]Event, error) {
 	switch w.Type {
 	case "message_end":
 		if w.Message.Role != "assistant" {

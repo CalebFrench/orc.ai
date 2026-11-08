@@ -121,7 +121,7 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	go func() {
 		defer close(done)
 		defer closeNow() // the stream ended without saying so: nothing more is coming
-		if err := render(pr, out, cfg.Agent.ShowThinking, closeNow); err != nil {
+		if err := render(pr, out, cfg.Agent.ShowThinking, cfg.Agent.ShowEvents, closeNow); err != nil {
 			log.Printf("agent[%s]: render %s: %v", id, dest, err)
 		}
 	}()

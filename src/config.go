@@ -110,6 +110,12 @@ type AgentSettings struct {
 
 	LogDir       string `yaml:"logDir"` // one subdirectory per task; unset saves nothing
 	ShowThinking bool   `yaml:"showThinking"`
+	// ShowEvents writes each of pi's records to the log by type alone -
+	// [agent_end], [turn_start], [message_update] - before whatever that record
+	// says. Off by default: it is how the log answers "what was pi doing", and it
+	// is noise in a log somebody is reading for the work. It shows the records the
+	// renderer otherwise drops, so a run that dies can be read for where it was.
+	ShowEvents bool `yaml:"showEvents"`
 	// Max is the intended global limit on concurrent runs across all agents. It is
 	// still parsed and defaulted, but nothing enforces it yet: a limit counted by
 	// container label has to span servers, and that is the work that will build it

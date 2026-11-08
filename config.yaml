@@ -6,6 +6,10 @@
 
 agent:
   logDir: ./logs
+  # Every record's type in brackets, before whatever it says - including the ones the
+  # renderer drops. On while we are getting a feel for what pi does; off makes a run log
+  # readable again.
+  showEvents: true
 
 docker:
   image: orc-ai:latest

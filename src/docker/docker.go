@@ -30,9 +30,14 @@ type ContainerSpec struct {
 	// The address "host-gateway" means the host's own gateway address.
 	ExtraHosts []string
 
-	// Stdin, when set, is copied to the container's standard input, then the
-	// stream is closed so the program reads EOF.
-	Stdin io.Reader
+	// Stdin, when set, is copied to the container's standard input. When
+	// StdinClosed is nil the stream is closed as soon as the copy is done,
+	// so the program reads EOF; when it is not, the stream is held open
+	// until that channel closes, or until the container is gone - the caller
+	// decides when nothing more is coming, which for a long-lived client is
+	// when the run is over rather than when the copy is.
+	Stdin       io.Reader
+	StdinClosed <-chan struct{}
 
 	// Labels are Docker metadata: who owns this container and which run it is. Any
 	// other process can list them, which is how a second server counts slots and a
@@ -40,9 +45,10 @@ type ContainerSpec struct {
 	Labels map[string]string
 }
 
-// RunContainer creates and starts the container, sends spec.Stdin if given,
-// streams its stdout/stderr to the given writers as it runs, removes it
-// afterward, and returns the exit code.
+// RunContainer creates and starts the container, sends spec.Stdin if given
+// - holding its stream open while spec.StdinClosed is open, as the comment
+// on the field says - streams its stdout/stderr to the given writers as it
+// runs, removes it afterward, and returns the exit code.
 func RunContainer(ctx context.Context, spec ContainerSpec, stdout, stderr io.Writer) (int64, error) {
 	cli, err := client.New(client.FromEnv) // honors DOCKER_HOST etc.
 	if err != nil {
@@ -85,7 +91,12 @@ func RunContainer(ctx context.Context, spec ContainerSpec, stdout, stderr io.Wri
 	}
 
 	if spec.Stdin != nil {
-		if err := writeStdin(ctx, cli, resp.ID, spec.Stdin); err != nil {
+		// The closer's escape hatch, open for the life of this call: when the
+		// container is gone there is nothing left to close, and the closer
+		// should not outlive the call.
+		stdinDone := make(chan struct{})
+		defer close(stdinDone)
+		if err := writeStdin(ctx, cli, resp.ID, spec.Stdin, spec.StdinClosed, stdinDone); err != nil {
 			return -1, err
 		}
 	}
@@ -112,10 +123,14 @@ func RunContainer(ctx context.Context, spec ContainerSpec, stdout, stderr io.Wri
 	}
 }
 
-// writeStdin feeds a started container's standard input and then closes the
-// stream, which is how the program inside learns nothing more is coming. Only
-// stdin is attached here; output still arrives through ContainerLogs.
-func writeStdin(ctx context.Context, cli *client.Client, id string, in io.Reader) error {
+// writeStdin feeds a started container's standard input and returns when the
+// copy is done. When closed is nil the stream is closed on the return, which
+// is how the program inside learns nothing more is coming; when it is not, the
+// stream is left open and closed when closed closes - the caller saying the
+// same thing - or when done closes, the container being gone and there being
+// nothing to close. Only stdin is attached here; output still arrives through
+// ContainerLogs.
+func writeStdin(ctx context.Context, cli *client.Client, id string, in io.Reader, closed, done <-chan struct{}) error {
 	attached, err := cli.ContainerAttach(ctx, id, client.ContainerAttachOptions{
 		Stdin:  true,
 		Stream: true,
@@ -123,10 +138,25 @@ func writeStdin(ctx context.Context, cli *client.Client, id string, in io.Reader
 	if err != nil {
 		return err
 	}
-	defer attached.Close()
 
 	if _, err := io.Copy(attached.Conn, in); err != nil {
+		attached.Close()
 		return err
 	}
-	return attached.CloseWrite()
+	if closed == nil {
+		err := attached.CloseWrite()
+		attached.Close()
+		return err
+	}
+	go func() {
+		select {
+		case <-closed:
+		case <-done:
+		}
+		// Best effort: when done has closed the container is already gone and
+		// the close is a no-op.
+		attached.CloseWrite()
+		attached.Close()
+	}()
+	return nil
 }

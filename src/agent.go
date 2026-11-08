@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/CalebFrench/docker"
@@ -15,8 +18,16 @@ import (
 	"github.com/moby/moby/api/types/mount"
 )
 
+// runContainer is how a run is started and waited on: one container, the
+// prompt command on stdin, the event stream out on stdout, the exit code at
+// the end. A test replaces it with a process that speaks pi's rpc protocol,
+// so a run can be driven without a docker daemon; the framing, the rendering
+// and the history all run the same either way.
+var runContainer = docker.RunContainer
+
 // runAgent runs one container for the claimed task file taskPath, using the agent
-// named in its header. The prompt goes in over stdin, the run's output goes to
+// named in its header. The prompt goes in over stdin as one rpc command,
+// the run's output goes to
 // <agent.logDir>/<task id>/<agent>-<run>.log or nowhere when agent.logDir is unset,
 // and progress and failures go to stderr. When the container finishes runAgent
 // returns and the server keeps running.
@@ -64,6 +75,19 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 		return
 	}
 
+	// The transport is rpc: pi is a long-lived client, and the run ends when the
+	// process exits, so the process has to be told to exit. The protocol's orderly
+	// shutdown is a close of stdin, and the stream is held open until the run is
+	// over - agent_settled, or a response that refused the prompt and started no
+	// run at all. The renderer, which is the only one that sees where the stream
+	// is, closes the channel at that moment.
+	closeStdin := make(chan struct{})
+	var closeOnce sync.Once
+	closeNow := func() {
+		closeOnce.Do(func() { close(closeStdin) })
+	}
+	spec.StdinClosed = closeStdin
+
 	logPath, err := runLogPath(cfg, id, agent.Name, run)
 	if err != nil {
 		log.Printf("agent[%s]: %v", id, err)
@@ -87,14 +111,17 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	}
 
 	// The renderer consumes the container's stdout on its own goroutine, while
-	// RunContainer writes into the other end of the pipe.
+	// runContainer writes into the other end of the pipe. Keeping stdout drained
+	// continuously is what lets pi's own writes keep flowing: it honors pipe
+	// backpressure, and a reader that stops can stall it.
 	pr, pw := io.Pipe()
 	defer pr.Close()
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if err := render(pr, out, cfg.Agent.ShowThinking); err != nil {
+		defer closeNow() // the stream ended without saying so: nothing more is coming
+		if err := render(pr, out, cfg.Agent.ShowThinking, closeNow); err != nil {
 			log.Printf("agent[%s]: render %s: %v", id, dest, err)
 		}
 	}()
@@ -102,7 +129,7 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	log.Printf("agent[%s]: /work from %s", id, workSource)
 	log.Printf("agent[%s]: running %s on a %d byte prompt (%s)", id, agent.Name, len(prompt), dest)
 	start := time.Now()
-	code, err := docker.RunContainer(ctx, spec, pw, os.Stderr)
+	code, err := runContainer(ctx, spec, pw, os.Stderr)
 	pw.Close() // EOF for the renderer, whatever happened to the container
 	<-done
 
@@ -295,7 +322,8 @@ func toMounts(entries []Mount, tree string) ([]mount.Mount, error) {
 }
 
 // containerSpec describes the agent container: the image, the resolved agent's
-// provider and model, and the prompt waiting on stdin. Its mounts are what mountsFor
+// provider and model, and the prompt waiting on stdin as one rpc command. Its
+// mounts are what mountsFor
 // says of the config - the automatic /work entry and whatever the config declares -
 // plus the repository's git directory, which is the supervisor's on every run. Nothing
 // else knows a path of its own: what pi reads arrives through the configured mounts.
@@ -374,6 +402,13 @@ func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, repo, workSource,
 	// A run with a worktree - which is every run - gets that worktree's own metadata, so
 	// the branch, the index and the refs are the task's and not the main checkout's.
 	env = append(env, "GIT_DIR="+containerRepoGit+"/worktrees/"+id)
+	// The one command the run sends pi, framed for rpc mode: one JSON object
+	// terminated by LF, the run id as its id. Encoding can only fail on a
+	// string that holds invalid UTF-8, which a prompt never does.
+	stdin, err := promptCommand(run, prompt)
+	if err != nil {
+		return docker.ContainerSpec{}, err
+	}
 	// The identity a commit is made under, when the config gives one: the same
 	// name and email for author and committer, and only the four variables, so
 	// nothing in the container has to hold an identity.
@@ -387,16 +422,39 @@ func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, repo, workSource,
 	return docker.ContainerSpec{
 		Image:  cfg.Docker.Image,
 		Labels: labels,
-		// A run is ephemeral and unattended: nothing to resume, and no one to answer pi's
-		// project-local trust question. Without both, pi tries to write a session directory
-		// and a trust lock in its agent directory, and exits with EACCES when that directory
-		// is read-only.
-		Cmd:        []string{"--provider", agent.Provider, "--model", agent.Model, "--mode", "json", "-p", "--no-session", "--approve"},
+		// rpc mode: pi is a long-lived client, driven over JSONL - commands in on
+		// stdin, session events out on stdout - and the run's one prompt goes in as
+		// the prompt command. The supervisor is the client that way, so talking to a
+		// run later is a matter of sending another command rather than replacing the
+		// transport a second time. Nothing else is ever sent in this run.
+		//
+		// A run is ephemeral and unattended: nothing to resume, and no one to answer
+		// pi's project-local trust question. Without both, pi tries to write a session
+		// directory and a trust lock in its agent directory, and exits with EACCES when
+		// that directory is read-only. --no-session stays: a session that lives nowhere
+		// is fine here.
+		Cmd:        []string{"--provider", agent.Provider, "--model", agent.Model, "--mode", "rpc", "--no-session", "--approve"},
 		User:       fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
 		WorkDir:    "/work",
-		Stdin:      strings.NewReader(prompt),
+		Stdin:      bytes.NewReader(stdin),
 		Env:        env,
 		ExtraHosts: []string{"host.docker.internal:host-gateway"},
 		Mounts:     mounts,
 	}, nil
+}
+
+// promptCommand is the one command a run sends pi: the prompt, framed as one
+// JSON object terminated by LF, carrying the run id as its id. pi answers it
+// with a response record that carries the same id, and then streams the run's
+// session events on stdout. Nothing else is ever sent.
+func promptCommand(run, prompt string) ([]byte, error) {
+	rec, err := json.Marshal(struct {
+		ID      string `json:"id"`
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	}{ID: run, Type: "prompt", Message: prompt})
+	if err != nil {
+		return nil, fmt.Errorf("encode the prompt command: %v", err)
+	}
+	return append(rec, '\n'), nil
 }

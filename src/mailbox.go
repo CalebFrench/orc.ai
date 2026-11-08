@@ -9,9 +9,11 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/CalebFrench/task"
 )
@@ -20,91 +22,219 @@ import (
 // different filesystems, which task directories are allowed to do.
 var errCrossDevice = syscall.EXDEV
 
-// serveMailbox runs a container for each task already queued in root - the
-// mailbox's active directory, which holds every queued and in-flight task - and
-// then for each file that arrives afterwards. A bare <task id>.<ext> - ext one of
-// the mailbox's task extensions - is eligible for an agent; anything else in the
-// directory is somebody else's file and is never claimed, mentioned or touched.
-// Claiming renames the file to <task id>.<run id>.<ext>.wip, keeping its own
-// extension, which keeps the backlog scan and the watcher from both firing, keeps
-// logs and appends from looking like new work, and puts the run id where a
-// listing can see it.
+// serveMailbox runs a container for each task queued in root - the mailbox's
+// active directory, which holds every queued and in-flight task. A bare
+// <task id>.<ext> - ext one of the mailbox's task extensions - is a queued
+// task; anything else in the directory is somebody else's file and is never
+// claimed, mentioned or touched.
 //
-// A claimed task runs on its own goroutine, and how many of the same agent may
-// run at once is the per-agent slot count, agents.<name>.max. Agents with their
-// own slot free run at the same time, whatever other agents are running. agent.max
-// is not enforced here: it is the global limit another piece of work will build,
-// and enforcing it half-way, within one server, would serialise agents that were
-// meant to run side by side. Tasks naming an agent that isn't configured go back
-// to the blocked directory. serveMailbox never stops the server.
+// The loop polls the directory every cfg.Mailbox.Poll, and only while some
+// agent has a slot free: with every slot taken it does nothing to any task -
+// no read, no agent resolved, no run id minted, no rename - and a queued task
+// is exactly the bare file it was before the mailbox started, with no run
+// stamp and no suffix. .wip means a container is working on a file, and a
+// task that is hoping for a slot is not worked on, so a queued task may not
+// wear that name.
+//
+// A tick scans the directory, sorts it, and takes the first queued task whose
+// agent has a slot free. A file is eligible only while its name is bare and
+// its mtime is older than two intervals, so a save that is still landing is
+// seen whole, not half. For the task it picks the whole job happens in one
+// pass, in order: read, resolve the agent from that read, take the slot, mint
+// the run id, freeze, publish as <task id>.<run id>.<ext>.wip, and start. The
+// run id and the .wip name appear at the moment the slot is taken and the run
+// is about to start, and nothing earlier: a task that never gets a slot never
+// gets a run id, and a shutdown that finds one still waiting leaves a bare
+// file behind, with no history entry to write.
+//
+// The pick and the claim are the same act, done by the one goroutine that
+// polls, and nothing else claims: a second server watching the same directory
+// can only race the claim's rename, and only one rename of a file can succeed.
+// The claim opens the first of two freeze windows: the file is frozen at its
+// bare name and published from there, so no rewrite ever lands on a name a
+// person or another writer may be looking at; only an agent's single
+// submission appends in the open, and the run closes the second window when it
+// writes history on the way back to blocked. While the file is frozen it is
+// being worked on, not running; the .wip suffix appears at the publish and
+// nowhere else.
+//
+// The run itself runs on its own goroutine, because the poll has to keep
+// ticking while it takes minutes; that goroutine is the run, not a waiter - it
+// holds its slot from the moment the file is published until the run is over,
+// and it does not read the file or touch the mailbox on its way in.
+//
+// How many of one agent may run at once is the per-agent slot count,
+// agents.<name>.max: agents with their own slot free run at the same time,
+// whatever other agents are running, and a task whose agent is at its max
+// waits, bare, until a slot of its opens. agent.max is not enforced here: it
+// is the global limit another piece of work will build, and enforcing it
+// half-way, within one server, would serialise agents that were meant to run
+// side by side. Tasks naming an agent that isn't configured go back to the
+// blocked directory, under the name they arrived with. serveMailbox never
+// stops the server.
 func serveMailbox(ctx context.Context, cfg *OrcAiConfig, root string, submissions *submissions) {
 	perAgent := make(map[string]chan struct{}, len(cfg.Agents))
 	for name, spec := range cfg.Agents {
 		perAgent[name] = make(chan struct{}, max(spec.Max, 1))
 	}
 
-	// claim opens the first of two freeze windows - mint a run id, take the file at
-	// that name, publish it as in flight - and the run closes the second one when it
-	// writes history on the way back to blocked. Freezing is per phase, so no
-	// rewrite ever lands on a name a person or another writer may be looking at;
-	// only an agent's single submission appends in the open. The .wip suffix appears
-	// at the publish and nowhere else: while the file is frozen it is being worked
-	// on, not running.
-	claim := func(path string) {
-		run, err := task.NewRunID()
-		if err != nil {
-			log.Printf("mailbox: %v", err)
+	tick := time.NewTicker(cfg.Mailbox.Poll)
+	defer tick.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
 			return
-		}
-
-		frozen, err := freeze(path, root, run, cfg.Mailbox.TaskExt)
-		if err != nil {
-			if !errors.Is(err, fs.ErrNotExist) {
-				log.Printf("mailbox: %v", err)
+		case <-tick.C:
+			// A slot free somewhere is the condition for any work at all. With
+			// none, the directory is not even listed, let alone read from.
+			if !slotFree(perAgent) {
+				continue
 			}
-			return // already claimed by another event, or gone
+			nextTick(ctx, cfg, root, perAgent, submissions)
 		}
-		log.Printf("mailbox: claimed %s", frozen)
+	}
+}
 
-		agent, ok := taskAgent(cfg, frozen)
+// slotFree reports whether any agent may take one more run, which is all the
+// poll needs to know before it looks at any task.
+func slotFree(perAgent map[string]chan struct{}) bool {
+	for _, slot := range perAgent {
+		if len(slot) < cap(slot) {
+			return true
+		}
+	}
+	return false
+}
+
+// eligibleTasks is what the poll may claim this tick: the files in root whose
+// names are bare and whose mtime is older than two intervals, oldest first, so
+// a queue is a line in the order the tasks arrived. A bare name is the only
+// name a queued task has; a file that is still being written has a fresh mtime
+// and waits out the two intervals before it is seen, so a save that is landing
+// is read whole rather than half.
+func eligibleTasks(root string, exts []string, poll time.Duration) []string {
+	type found struct {
+		path string
+		mod  time.Time
+	}
+	var files []found
+
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+				if d != nil && d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			return err
+		}
+		if d.IsDir() || !task.Plain(d.Name(), exts) {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		files = append(files, found{path, info.ModTime()})
+		return nil
+	})
+
+	slices.SortFunc(files, func(a, b found) int {
+		if c := a.mod.Compare(b.mod); c != 0 {
+			return c
+		}
+		return strings.Compare(a.path, b.path)
+	})
+
+	var out []string
+	for _, f := range files {
+		if time.Since(f.mod) > 2*poll {
+			out = append(out, f.path)
+		}
+	}
+	return out
+}
+
+// nextTick does one pass over the active directory: it walks the eligible
+// tasks in order and starts the first whose agent has a slot free, leaving
+// the rest where they are. A task whose agent is at its max is read to learn
+// that, and touched for nothing else; a task that cannot be resolved at all is
+// refused, because nothing else will ever decide it.
+func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, perAgent map[string]chan struct{}, submissions *submissions) {
+	for _, path := range eligibleTasks(root, cfg.Mailbox.TaskExt, cfg.Mailbox.Poll) {
+		agent, ok := taskAgent(cfg, path)
 		if !ok {
 			// Nothing watches the blocked directory, so this waits for a person
-			// instead of arriving again in a loop. The run id goes out of the name
-			// with it: nothing ran.
-			if _, err := moveTask(frozen, cfg.Mailbox.Blocked, cfg.Mailbox.TaskExt); err != nil {
+			// instead of arriving again in a loop. The move is from the name the
+			// file was picked up under, and nothing ran, so nothing is stamped.
+			if _, err := moveTask(path, cfg.Mailbox.Blocked, cfg.Mailbox.TaskExt); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				log.Printf("mailbox: %v", err)
 			}
-			return
+			continue
 		}
+		if len(perAgent[agent.Name]) == cap(perAgent[agent.Name]) {
+			// The agent is at its max: the task stays where it is, bare, and is
+			// looked at again when a later tick finds its agent free.
+			continue
+		}
+		claimAndStart(ctx, cfg, root, perAgent, submissions, path, agent)
+		return
+	}
+}
 
-		// The file keeps the extension it arrived with: renaming a .task into a .md
-		// would change its identity out from under it.
-		claimed, err := unfreeze(frozen, task.Stem(frozen, cfg.Mailbox.TaskExt)+"."+run+taskFileExt(frozen, cfg.Mailbox.TaskExt)+task.WIPSuffix)
-		if err != nil {
+// claimAndStart does the rest of the job for one task whose agent has a slot
+// free: take the slot, mint a run id, freeze, publish as in flight, and start
+// the run. Everything up to the publish is the claim, and it happens on the
+// polling goroutine, where it cannot race itself: from the moment the file is
+// a .wip name, the run owns it, and the bare name nothing is queued under is
+// gone.
+func claimAndStart(ctx context.Context, cfg *OrcAiConfig, root string, perAgent map[string]chan struct{}, submissions *submissions, path string, agent AgentSpec) {
+	// The slot comes before the mint, because the run id and the .wip name
+	// belong to a run that is about to happen: a task that never gets a slot
+	// never gets a run id, and stays a bare file. The slot was found free a
+	// line above, and only this goroutine takes slots, so the take cannot wait.
+	release, ok := acquire(ctx, perAgent[agent.Name])
+	if !ok {
+		// The context ended between the check and the take. The file is left
+		// bare, and a restart's backlog picks it up again.
+		return
+	}
+
+	run, err := task.NewRunID()
+	if err != nil {
+		log.Printf("mailbox: %v", err)
+		release()
+		return
+	}
+
+	frozen, err := freeze(path, root, run, cfg.Mailbox.TaskExt)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
 			log.Printf("mailbox: %v", err)
-			return
 		}
-
-		go func() {
-			release, ok := acquire(ctx, perAgent[agent.Name])
-			if !ok {
-				log.Printf("mailbox: %s never ran: shutting down", claimed)
-				return
-			}
-			defer release()
-
-			runAgent(ctx, cfg, agent, run, submissions, claimed)
-		}()
+		release() // gone before the slot came
+		return
 	}
 
-	opts := Options{Debounce: cfg.Mailbox.Debounce, Ext: cfg.Mailbox.TaskExt}
-	if err := Backlog(root, opts, claim); err != nil {
-		log.Printf("mailbox: backlog: %v", err)
+	// The file keeps the extension it arrived with: renaming a .task into a
+	// .md would change its identity out from under it.
+	claimed, err := unfreeze(frozen, task.Stem(frozen, cfg.Mailbox.TaskExt)+"."+run+taskFileExt(frozen, cfg.Mailbox.TaskExt)+task.WIPSuffix)
+	if err != nil {
+		log.Printf("mailbox: %v", err)
+		release()
+		return
 	}
+	log.Printf("mailbox: claimed %s", claimed)
 
-	if err := Watch(ctx, root, opts, claim); err != nil && !errors.Is(err, context.Canceled) {
-		log.Printf("mailbox: watcher stopped: %v", err)
-	}
+	// The run is its own goroutine, holding the slot until it is over, so the
+	// poll keeps ticking while it takes minutes and another agent's task can
+	// start in the same moment.
+	go func() {
+		defer release()
+		runAgent(ctx, cfg, agent, run, submissions, claimed)
+	}()
 }
 
 // acquire takes one slot in each channel, in order, and returns the function that

@@ -127,13 +127,14 @@ func serve(cfgPath string) {
 	go shutdownOnSignal(ctx, srv)
 
 	// The active directory holds every queued and in-flight task: a bare <task
-	// id>.<ext> there is eligible for an agent, <task id>.<run id>.<ext>.wip means
-	// one is running it now, and anything that is not a task file at all is left
-	// where it landed.
+	// id>.<ext> there is queued - waiting for its agent's slot, or still inside
+	// the two intervals a save takes to settle - <task id>.<run id>.<ext>.wip
+	// means a container is working on it now, and anything that is not a task
+	// file at all is left where it landed.
 	go serveMailbox(ctx, cfg, cfg.Mailbox.Active, submissions)
 
-	log.Printf("Watching %s (max runs at once per agent: %s)",
-		cfg.Mailbox.Active, agentSlots(cfg))
+	log.Printf("Polling %s every %s (max runs at once per agent: %s)",
+		cfg.Mailbox.Active, cfg.Mailbox.Poll, agentSlots(cfg))
 
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)

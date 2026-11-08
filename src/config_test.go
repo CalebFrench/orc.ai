@@ -13,6 +13,13 @@ import (
 // TestMain keeps the machine's own config out of every test in the package. Without
 // it, a real ~/.config/orc.ai/config.yaml would be read by every loadConfig call
 // below and quietly change the values the assertions make.
+//
+// It also unsets the git variables an agent container carries - GIT_DIR,
+// GIT_WORK_TREE and GIT_INDEX_FILE, which point the container's git at a
+// read-only repository - so a test run inside one of them does not point the
+// suite's own git commands at a repository the suite does not own. The suite
+// must not depend on ambient git variables: every helper that builds a
+// repository sets up its own environment, as gitEnv in git_test.go does.
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "orc-ai-no-config")
 	if err != nil {
@@ -20,6 +27,9 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	os.Setenv("XDG_CONFIG_HOME", dir)
+	for _, v := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"} {
+		os.Unsetenv(v)
+	}
 
 	code := m.Run()
 	os.RemoveAll(dir)

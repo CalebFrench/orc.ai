@@ -9,9 +9,21 @@ import (
 )
 
 // gitEnv is the environment every test commit is made with: an author and a
-// committer, so git needs no machine identity and reads none.
+// committer, so git needs no machine identity and reads none. It drops the
+// ambient GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE as well: a test run inside
+// an agent container inherits those variables, and git with them would operate
+// against the container's read-only repository rather than the throwaway one
+// the test is building. TestMain unsets the same three for the whole binary;
+// this is belt and braces for the commands that get an explicit environment.
 func gitEnv() []string {
-	return append(os.Environ(),
+	env := make([]string, 0, len(os.Environ()))
+	for _, e := range os.Environ() {
+		if k := e[:strings.IndexByte(e, '=')]; k == "GIT_DIR" || k == "GIT_WORK_TREE" || k == "GIT_INDEX_FILE" {
+			continue
+		}
+		env = append(env, e)
+	}
+	return append(env,
 		"GIT_AUTHOR_NAME=orc", "GIT_AUTHOR_EMAIL=orc@example.com",
 		"GIT_COMMITTER_NAME=orc", "GIT_COMMITTER_EMAIL=orc@example.com")
 }
@@ -348,6 +360,44 @@ func TestWorktreeRoot(t *testing.T) {
 	cfg.Docker.WorkDir = t.TempDir()
 	if root, err = worktreeRoot(cfg); err != nil || root != cfg.Git.WorktreeDir {
 		t.Errorf("worktreeRoot with git.worktreeDir = %q, %v; want %q", root, err, cfg.Git.WorktreeDir)
+	}
+}
+
+// TestSuitePassesUnderAmbientGitEnv is the proof that the suite does not depend
+// on ambient git variables: it re-runs itself in a process carrying GIT_DIR,
+// GIT_WORK_TREE and GIT_INDEX_FILE pointing at a throwaway repository the suite
+// does not own - exactly the environment an agent container carries - and the
+// inner run must finish green. Without the scrub in TestMain and the filtering
+// in gitEnv, the inner run fails every test that touches git.
+func TestSuitePassesUnderAmbientGitEnv(t *testing.T) {
+	if os.Getenv("ORC_AI_TEST_AMBIENT_GIT") != "" {
+		return // the inner run: its result is the outer test's to check
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is not installed")
+	}
+
+	// A repository the suite under test does not own, with a worktree and an index
+	// of its own: the container's three variables, in miniature.
+	dir := t.TempDir()
+	gitRepo(t, dir)
+
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	cmd := exec.Command("go", "test", "-count=1", "./...")
+	cmd.Dir = wd
+	cmd.Env = append(os.Environ(),
+		"GIT_DIR="+filepath.Join(dir, ".git"),
+		"GIT_WORK_TREE="+dir,
+		"GIT_INDEX_FILE="+filepath.Join(dir, ".git", "index"),
+		"ORC_AI_TEST_AMBIENT_GIT=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go test under ambient git variables: %v:\n%s", err, out)
 	}
 }
 

@@ -16,10 +16,14 @@ const runHeader = "X-Orc-Run"
 
 // mcpServerConfig and mcpConfig mirror pi's mcp.json: a map of server names to a
 // stdio command or a streamable HTTP URL, with headers whose values pi expands
-// from the environment.
+// from the environment. Exposure says how the tools reach the model: pi's default
+// is "codemode", which declares nothing and leaves the model to find the tool with
+// searchTools() inside a script - that is how runs came to end with a review
+// written in prose and no submission. "direct" declares them like built-in tools.
 type mcpServerConfig struct {
-	URL     string            `json:"url"`
-	Headers map[string]string `json:"headers,omitempty"`
+	URL      string            `json:"url"`
+	Headers  map[string]string `json:"headers,omitempty"`
+	Exposure string            `json:"exposure,omitempty"`
 }
 
 type mcpConfig struct {
@@ -42,8 +46,9 @@ func writeMCPConfig(cfg *OrcAiConfig) error {
 
 	file := mcpConfig{MCPServers: map[string]mcpServerConfig{
 		"orc-ai": {
-			URL:     fmt.Sprintf("http://host.docker.internal:%d/mcp", cfg.Server.Port),
-			Headers: map[string]string{"x-orc-run": "${ORC_RUN}"},
+			URL:      fmt.Sprintf("http://host.docker.internal:%d/mcp", cfg.Server.Port),
+			Headers:  map[string]string{"x-orc-run": "${ORC_RUN}"},
+			Exposure: "direct",
 		},
 	}}
 

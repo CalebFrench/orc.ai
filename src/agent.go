@@ -81,12 +81,65 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	// over - agent_settled, or a response that refused the prompt and started no
 	// run at all. The renderer, which is the only one that sees where the stream
 	// is, closes the channel at that moment.
+	// The stdin stream is ours to write to more than once: the prompt command now, and
+	// a nudge later if the run stops without submitting. One record per line, so the
+	// second one is read exactly as the first was - no new transport, nothing to
+	// restart.
+	stdinR, stdinW := io.Pipe()
+	spec.Stdin = stdinR
+
 	closeStdin := make(chan struct{})
 	var closeOnce sync.Once
 	closeNow := func() {
-		closeOnce.Do(func() { close(closeStdin) })
+		closeOnce.Do(func() {
+			close(closeStdin)
+			stdinW.Close()
+		})
 	}
 	spec.StdinClosed = closeStdin
+
+	// One command goes now, on its own goroutine because a pipe write waits for the
+	// reader and the container is not attached until runContainer is called.
+	command, err := promptCommand(run, prompt)
+	if err != nil {
+		log.Printf("agent[%s]: %v", id, err)
+		return
+	}
+	go func() {
+		if _, err := stdinW.Write(command); err != nil {
+			log.Printf("agent[%s]: write the prompt command: %v", id, err)
+		}
+	}()
+
+	// A run that stops without submitting gets told to carry on or submit, a bounded
+	// number of times. The run is over when it has submitted, when the nudges are
+	// spent, or when the prompt was refused - and then stdin is closed, which is how
+	// pi is told nothing more is coming.
+	nudges := 0
+	nudge := func() bool {
+		if submissions.has(run) || nudges >= agent.NudgeCount() {
+			return false
+		}
+		nudges++
+		cmd, err := promptCommand(fmt.Sprintf("%s-nudge-%d", run, nudges), nudgePrompt)
+		if err != nil {
+			log.Printf("agent[%s]: %v", id, err)
+			return false
+		}
+		log.Printf("agent[%s]: run %s stopped without submitting; nudge %d of %d",
+			id, run, nudges, agent.NudgeCount())
+		if _, err := stdinW.Write(cmd); err != nil {
+			log.Printf("agent[%s]: nudge: %v", id, err)
+			return false
+		}
+		return true
+	}
+	onRunOver := func(settled bool) {
+		if settled && nudge() {
+			return // it is being asked to finish: the run is not over
+		}
+		closeNow()
+	}
 
 	logPath, err := runLogPath(cfg, id, agent.Name, run)
 	if err != nil {
@@ -125,7 +178,7 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	go func() {
 		defer close(done)
 		defer closeNow() // the stream ended without saying so: nothing more is coming
-		if err := render(pr, out, cfg.Agent.ShowThinking, cfg.Agent.ShowEvents, closeNow); err != nil {
+		if err := render(pr, out, cfg.Agent.ShowThinking, cfg.Agent.ShowEvents, onRunOver); err != nil {
 			log.Printf("agent[%s]: render %s: %v", id, dest, err)
 		}
 	}()
@@ -141,6 +194,18 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 		log.Printf("agent[%s]: container failed: %v", id, err)
 	} else {
 		log.Printf("agent[%s]: container exited with code %d", id, code)
+	}
+
+	// A run that never submitted is a failure whatever the exit code says. A run
+	// that talked and never filed exits 0, which is exactly how a lost run comes to
+	// look like a finished one, so the task is told in the place a person reads.
+	if !submissions.has(run) {
+		entry := fmt.Sprintf("Stopped without calling SubmitResults, after %d nudge(s), so nothing it did reached the user. The run is recorded as a failure.\n\nIts log: %s",
+			nudges, dest)
+		if err := appendResults(taskPath, nudgeAuthor, run, entry); err != nil {
+			log.Printf("agent[%s]: %v", id, err)
+		}
+		log.Printf("agent[%s]: run %s ended without submitting", id, run)
 	}
 
 	// The run is over, so the file goes back to blocked for a person to read and
@@ -444,6 +509,17 @@ func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, repo, workSource,
 		Mounts:     mounts,
 	}, nil
 }
+
+// nudgePrompt is what a run is told when a turn ends and it has not submitted. It leaves
+// both doors open on purpose: a stopped turn is not always a finished one, and telling it
+// only to submit would turn a half-done run into a confident bad answer.
+const nudgePrompt = `You stopped without calling SubmitResults, so nothing you have done so far has reached the
+user. If there is work left, continue it. When you are done - or if you cannot go on - call
+SubmitResults with what you have.`
+
+// nudgeAuthor is the name a supervisor-written entry is filed under. It is not an agent's
+// name on purpose: a run that had to be told to submit did not write its own ending.
+const nudgeAuthor = "orc.ai"
 
 // promptCommand is the one command a run sends pi: the prompt, framed as one
 // JSON object terminated by LF, carrying the run id as its id. pi answers it

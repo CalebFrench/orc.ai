@@ -9,7 +9,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/CalebFrench/docker"
 	"github.com/CalebFrench/task"
@@ -96,9 +98,14 @@ func rpcFixture(t *testing.T) (*OrcAiConfig, AgentSpec, string) {
 // with the script standing in for pi in place of the container. It returns
 // the spec the run was given and the path where the fake pi kept what it read
 // on stdin.
-func runAgainstFakePi(t *testing.T, cfg *OrcAiConfig, agent AgentSpec, wip, script string) (docker.ContainerSpec, string) {
+func runAgainstFakePi(t *testing.T, cfg *OrcAiConfig, agent AgentSpec, wip, script string, subs *submissions, commands string) (docker.ContainerSpec, string) {
 	t.Helper()
-	commands := filepath.Join(t.TempDir(), "commands.jsonl")
+	if commands == "" {
+		commands = filepath.Join(t.TempDir(), "commands.jsonl")
+	}
+	if subs == nil {
+		subs = newSubmissions()
+	}
 	var gotSpec docker.ContainerSpec
 	real := runContainer
 	runContainer = func(ctx context.Context, spec docker.ContainerSpec, stdout, stderr io.Writer) (int64, error) {
@@ -107,7 +114,7 @@ func runAgainstFakePi(t *testing.T, cfg *OrcAiConfig, agent AgentSpec, wip, scri
 	}
 	defer func() { runContainer = real }()
 
-	runAgent(context.Background(), cfg, agent, rpcTestRun, newSubmissions(), wip)
+	runAgent(context.Background(), cfg, agent, rpcTestRun, subs, wip)
 	return gotSpec, commands
 }
 
@@ -166,6 +173,9 @@ func fakePi(spec docker.ContainerSpec, stdout, stderr io.Writer, script, command
 // and that the exit code reached the history.
 func TestRunAgentDrivesPiOverRPC(t *testing.T) {
 	cfg, agent, wip := rpcFixture(t)
+	// Nudging off: this fake never submits, and the point of this test is the one
+	// command the run sends, not what happens when a turn ends without one.
+	agent.Nudges = -1
 	prompt, err := renderPrompt(cfg, agent, wip)
 	if err != nil {
 		t.Fatalf("renderPrompt: %v", err)
@@ -176,7 +186,7 @@ func TestRunAgentDrivesPiOverRPC(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	gotSpec, commands := runAgainstFakePi(t, cfg, agent, wip, script)
+	gotSpec, commands := runAgainstFakePi(t, cfg, agent, wip, script, nil, "")
 
 	// The container is pi in rpc mode: the same provider, model, session and
 	// trust posture, the same working directory - and no -p, the flag json
@@ -269,13 +279,14 @@ func TestRunAgentDrivesPiOverRPC(t *testing.T) {
 // process exits - history written, ticket back where a person will find it.
 func TestRunAgentLogsAResjectedPrompt(t *testing.T) {
 	cfg, agent, wip := rpcFixture(t)
+	agent.Nudges = -1 // a refused prompt starts no run, so there is nothing to nudge
 
 	script := filepath.Join(t.TempDir(), "fake-pi.sh")
 	if err := os.WriteFile(script, []byte(fakePiRejectScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	runAgainstFakePi(t, cfg, agent, wip, script)
+	runAgainstFakePi(t, cfg, agent, wip, script, nil, "")
 
 	logged, err := os.ReadFile(filepath.Join(cfg.Agent.LogDir, rpcTestID, agent.Name+"-"+rpcTestRun+task.LogSuffix))
 	if err != nil {
@@ -299,5 +310,147 @@ func TestRunAgentLogsAResjectedPrompt(t *testing.T) {
 	}
 	if h := header.History[0]; h.Run != rpcTestRun || h.Agent != agent.Name || h.Exit != 0 {
 		t.Errorf("history entry = %+v, want the run %s by %s with exit 0", h, rpcTestRun, agent.Name)
+	}
+}
+
+// fakePiSilentScript is the fake pi that ends a turn without calling
+// SubmitResults, the way every review tonight did: it answers the prompt, runs a
+// turn, settles - and then waits to be told to carry on. Each extra line it reads
+// is one nudge, and it ends a turn again after each, without ever submitting.
+const fakePiSilentScript = `#!/bin/sh
+read -r cmd
+printf '%s\n' "$cmd" > "$FAKE_PI_COMMANDS"
+printf '%s\n' \
+  '{"id":"'$FAKE_PI_ID'","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}' \
+  '{"type":"agent_start"}' \
+  '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"here is my review, in prose"}]}}' \
+  '{"type":"agent_end"}' \
+  '{"type":"agent_settled"}'
+while read -r cmd; do
+  printf '%s\n' "$cmd" >> "$FAKE_PI_COMMANDS"
+  printf '%s\n' '{"type":"agent_end"}' '{"type":"agent_settled"}'
+done
+exit 0
+`
+
+// TestRunAgentNudgesARunThatStopsWithoutSubmitting is the ticket: a turn ends, the
+// run has not submitted, and the supervisor says so on the same open stdin - once,
+// because that is all this agent is allowed - and when the nudge is ignored the run
+// is recorded as a failure in the place a person reads, with its log named.
+func TestRunAgentNudgesARunThatStopsWithoutSubmitting(t *testing.T) {
+	cfg, agent, wip := rpcFixture(t)
+	agent.Nudges = 1
+
+	script := filepath.Join(t.TempDir(), "fake-pi.sh")
+	if err := os.WriteFile(script, []byte(fakePiSilentScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	_, commands := runAgainstFakePi(t, cfg, agent, wip, script, nil, "")
+
+	raw, err := os.ReadFile(commands)
+	if err != nil {
+		t.Fatalf("the fake pi kept no record of its stdin: %v", err)
+	}
+	lines := bytes.Split(bytes.TrimSuffix(raw, []byte("\n")), []byte("\n"))
+	if len(lines) != 2 {
+		t.Fatalf("commands written = %d, want the prompt and one nudge:\n%s", len(lines), raw)
+	}
+	var nudge struct {
+		ID      string `json:"id"`
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(lines[1], &nudge); err != nil {
+		t.Fatalf("the nudge is not one JSON object: %v", err)
+	}
+	if nudge.Type != "prompt" {
+		t.Errorf("nudge type = %q, want prompt", nudge.Type)
+	}
+	if nudge.ID != rpcTestRun+"-nudge-1" {
+		t.Errorf("nudge id = %q, want %q", nudge.ID, rpcTestRun+"-nudge-1")
+	}
+	if !strings.Contains(nudge.Message, "without calling SubmitResults") {
+		t.Errorf("the nudge does not say what was missed: %q", nudge.Message)
+	}
+
+	// The ticket says the run is a failure and where to read it, in the one place a
+	// person looks.
+	back, err := os.ReadFile(filepath.Join(cfg.Mailbox.Blocked, rpcTestID+".md"))
+	if err != nil {
+		t.Fatalf("the task did not come back to blocked: %v", err)
+	}
+	if !bytes.Contains(back, []byte("# "+nudgeAuthor+" - "+rpcTestRun)) {
+		t.Errorf("no supervisor entry under the run:\n%s", back)
+	}
+	if !bytes.Contains(back, []byte("without calling SubmitResults")) {
+		t.Errorf("the entry does not say what happened:\n%s", back)
+	}
+}
+
+// fakePiSilentThenWaitScript settles without submitting, then - after the nudge it
+// is sent - waits a moment before settling again, which is the window in which a
+// real pi would answer the nudge by calling the tool.
+const fakePiSilentThenWaitScript = `#!/bin/sh
+read -r cmd
+printf '%s\n' "$cmd" > "$FAKE_PI_COMMANDS"
+printf '%s\n' \
+  '{"id":"'$FAKE_PI_ID'","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}' \
+  '{"type":"agent_start"}' \
+  '{"type":"agent_end"}' \
+  '{"type":"agent_settled"}'
+read -r cmd
+printf '%s\n' "$cmd" >> "$FAKE_PI_COMMANDS"
+sleep 0.3
+printf '%s\n' '{"type":"agent_end"}' '{"type":"agent_settled"}'
+cat >> "$FAKE_PI_COMMANDS"
+exit 0
+`
+
+// TestRunAgentSubmitsAfterANudge is the path the review said was untested: a turn
+// ends without submitting, the nudge goes out, and the run then submits. Nothing is
+// recorded as a failure, and the submission is filed under the agent the task names.
+func TestRunAgentSubmitsAfterANudge(t *testing.T) {
+	cfg, agent, wip := rpcFixture(t)
+	agent.Nudges = 2
+
+	script := filepath.Join(t.TempDir(), "fake-pi.sh")
+	if err := os.WriteFile(script, []byte(fakePiSilentThenWaitScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	subs := newSubmissions()
+	commands := filepath.Join(t.TempDir(), "commands.jsonl")
+	// Answer the nudge the way pi would: once it has been written, submit.
+	go func() {
+		for range 500 {
+			if b, err := os.ReadFile(commands); err == nil && bytes.Count(b, []byte("\n")) >= 2 {
+				_, _ = submitResults(cfg, rpcTestRun, subs, submitResultsIn{Results: "the review, filed after a nudge"})
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	runAgainstFakePi(t, cfg, agent, wip, script, subs, commands)
+
+	raw, err := os.ReadFile(commands)
+	if err != nil {
+		t.Fatalf("the fake pi kept no record of its stdin: %v", err)
+	}
+	lines := bytes.Split(bytes.TrimSuffix(raw, []byte("\n")), []byte("\n"))
+	if len(lines) != 2 {
+		t.Fatalf("commands written = %d, want the prompt and one nudge:\n%s", len(lines), raw)
+	}
+
+	back, err := os.ReadFile(filepath.Join(cfg.Mailbox.Blocked, rpcTestID+".md"))
+	if err != nil {
+		t.Fatalf("the task did not come back to blocked: %v", err)
+	}
+	if bytes.Contains(back, []byte("# "+nudgeAuthor+" - "+rpcTestRun)) {
+		t.Errorf("the run submitted, so no failure entry should have been written:\n%s", back)
+	}
+	if !bytes.Contains(back, []byte("# coder - "+rpcTestRun)) {
+		t.Errorf("the submission is not on the task:\n%s", back)
 	}
 }

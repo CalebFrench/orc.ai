@@ -15,15 +15,15 @@ import (
 func TestNewTaskID(t *testing.T) {
 	pattern := regexp.MustCompile(`^login-crash-[0-9a-f]{8}$`)
 
-	first, err := newTaskID("login crash")
+	first, err := newTaskID("login-crash")
 	if err != nil {
 		t.Fatalf("newTaskID: %v", err)
 	}
 	if !pattern.MatchString(first) {
-		t.Errorf("newTaskID(%q) = %q, want %s", "login crash", first, pattern)
+		t.Errorf("newTaskID(%q) = %q, want %s", "login-crash", first, pattern)
 	}
 
-	second, err := newTaskID("login crash")
+	second, err := newTaskID("login-crash")
 	if err != nil {
 		t.Fatalf("newTaskID: %v", err)
 	}
@@ -31,8 +31,18 @@ func TestNewTaskID(t *testing.T) {
 		t.Errorf("ids must not repeat: both %q", first)
 	}
 
-	if _, err := newTaskID("bad/name"); err == nil {
-		t.Error("newTaskID should reject a name with a path separator")
+	// A name that is not [a-zA-Z0-9_-] is refused, not rewritten: the person is
+	// told to type a proper name, and no file is minted at all. A name with no
+	// alphanumerics at all is refused too, since with it <id> would be a file
+	// that starts with a dash and no id anyone can type back.
+	for _, bad := range []string{"login crash", `one agent's run`, "a:b", "fix,me", "..", "bad/name", "-"} {
+		if _, err := newTaskID(bad); err == nil {
+			t.Errorf("newTaskID(%q) should be refused", bad)
+		}
+	}
+
+	if _, err := newTaskID(""); err == nil {
+		t.Error("newTaskID should refuse an empty name; it would mint -<hex>.md")
 	}
 }
 
@@ -363,7 +373,9 @@ func TestApproveTask(t *testing.T) {
 		cfg := setUp(t)
 		newDraft(t, cfg)
 
-		if _, err := approveTask(cfg, "fix backup", "planner"); err != nil {
+		// By the name as it sits on disk: the ref is matched as typed, so the
+		// space in the heading's "fix backup" is not a reference anyone can type.
+		if _, err := approveTask(cfg, "fix-backup", "planner"); err != nil {
 			t.Fatalf("approveTask by task name: %v", err)
 		}
 		if _, err := os.Stat(filepath.Join(cfg.Mailbox.Active, id+".md")); err != nil {

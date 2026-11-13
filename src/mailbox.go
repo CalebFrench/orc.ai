@@ -390,6 +390,15 @@ func (s *submissions) release(run string) {
 	delete(s.seen, run)
 }
 
+// has reports whether this run has already submitted, without claiming anything. It
+// is how the supervisor knows whether a turn that has just ended did the one thing the
+// run exists for, before deciding to nudge it.
+func (s *submissions) has(run string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.seen[run]
+}
+
 // recordHistory appends one attempt to a task file's header, in place. One run at
 // a time can hold a file, because the .wip suffix keeps anyone else from claiming
 // it, so reading, appending and writing back needs no lock. A file that arrived as

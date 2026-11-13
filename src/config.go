@@ -29,6 +29,12 @@ type AgentSpec struct {
 	Prompt   string `yaml:"prompt"`
 	Max      int    `yaml:"max"` // concurrent runs of this agent
 
+	// Nudges is how many times a run that stops without calling SubmitResults is told
+	// to carry on or submit, before it is given up on. Unset, or 0, means two; a
+	// negative value turns nudging off, for an agent whose runs are trusted to end
+	// themselves.
+	Nudges int `yaml:"nudges"`
+
 	// WorkMode is what this agent may do to the worktree mounted for it at /work: "ro",
 	// the default, or "rw". Unset means read-only, so an agent has to be told it may change
 	// the project rather than get that permission by omission - the mount is the guard, and
@@ -62,6 +68,20 @@ const (
 	WorkModeReadOnly  = "ro"
 	WorkModeReadWrite = "rw"
 )
+
+// DefaultNudges is how many times a run is told to carry on or submit when it stops
+// without calling SubmitResults, unless agents.<name>.nudges says otherwise. Two: one
+// for a turn that ended early, one for a run that forgot, and then it is a failure.
+const DefaultNudges = 2
+
+// NudgeCount is the number of nudges this agent's runs get: negative is none, and
+// validateAgents has already turned an unset 0 into the default.
+func (a AgentSpec) NudgeCount() int {
+	if a.Nudges < 0 {
+		return 0
+	}
+	return a.Nudges
+}
 
 // The two kinds of mount an entry can be. A bind comes from the host; a tmpfs is an empty
 // writable directory in memory, which is the only way a run gets somewhere to write that
@@ -492,6 +512,9 @@ func (c *OrcAiConfig) validateAgents() error {
 
 		if spec.Max < 1 {
 			spec.Max = 1
+		}
+		if spec.Nudges == 0 {
+			spec.Nudges = DefaultNudges
 		}
 
 		// Either of the two above may have just filled in a default, and every reader

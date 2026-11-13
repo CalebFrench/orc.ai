@@ -19,7 +19,11 @@ import (
 // this run: agent_settled, or a response that refused the prompt so no run
 // ever starts. Ending the process from there is the caller's business;
 // render keeps reading until the stream closes either way.
-func render(r io.Reader, w io.Writer, showThinking, showEvents bool, onRunOver func()) error {
+// render writes one run's events to w as they arrive. onRunOver is told when the run
+// is over and how: settled, when pi has no automatic work left and a turn has ended -
+// which is the moment to ask whether it submitted, and to nudge it if it did not - or
+// refused, when the prompt was rejected and no run started at all.
+func render(r io.Reader, w io.Writer, showThinking, showEvents bool, onRunOver func(settled bool)) error {
 	for ev, err := range Events(r) {
 		if err != nil {
 			var de *DecodeError
@@ -60,11 +64,11 @@ func render(r io.Reader, w io.Writer, showThinking, showEvents bool, onRunOver f
 			fmt.Fprintln(os.Stderr, e)
 			fmt.Fprintf(w, "%s\n", oneLine(e.String()))
 			if onRunOver != nil {
-				onRunOver() // no run started, so nothing more is coming
+				onRunOver(false) // no run started, so nothing more is coming
 			}
 		case Settled:
 			if onRunOver != nil {
-				onRunOver()
+				onRunOver(true)
 			}
 		}
 	}

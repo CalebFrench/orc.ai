@@ -207,17 +207,20 @@ func writeStdin(ctx context.Context, cli *client.Client, id string, in io.Reader
 	if err != nil {
 		return err
 	}
-
-	if _, err := io.Copy(attached.Conn, in); err != nil {
-		attached.Close()
-		return err
-	}
-	if closed == nil {
-		err := attached.CloseWrite()
-		attached.Close()
-		return err
-	}
+	// The copy runs on its own goroutine, because the stream can carry more than the
+	// first command: a run that stops without submitting is nudged with a second
+	// record on the same open stdin, and blocking here until the stream ends would
+	// mean the supervisor could not see the events that tell it to nudge at all.
 	go func() {
+		if _, err := io.Copy(attached.Conn, in); err != nil {
+			attached.Close()
+			return
+		}
+		if closed == nil {
+			attached.CloseWrite()
+			attached.Close()
+			return
+		}
 		select {
 		case <-closed:
 		case <-done:

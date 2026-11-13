@@ -43,6 +43,11 @@ func TestWriteMCPConfig(t *testing.T) {
 	if got := agent.Headers["x-orc-run"]; got != "${ORC_RUN}" {
 		t.Errorf("x-orc-run = %q, want the env var for pi to expand", got)
 	}
+	// Direct, not pi's default of codemode: a tool the model has to search for is a
+	// tool it forgets to call, and a run that never calls it delivers nothing.
+	if agent.Exposure != "direct" {
+		t.Errorf("exposure = %q, want direct so SubmitResults is declared to the model", agent.Exposure)
+	}
 }
 
 // With no agent directory configured nothing is written and nothing fails: the

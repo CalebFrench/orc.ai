@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -17,7 +18,8 @@ import (
 )
 
 // New tasks start life as drafts, which the watcher never picks up: a task only
-// becomes work when `task send` moves it to the active directory.
+// becomes work when `task send` moves it to the active directory, or `approve`
+// undrafts and moves it in one step.
 const (
 	defaultTaskAgent = "human"
 	defaultTaskPrio  = 5
@@ -41,6 +43,19 @@ Flags:
   -priority int      priority, 1 is highest (default 5)
 `
 
+const approveUsage = `Usage:
+  orc.ai approve [-config file] <id> <agent>
+
+Undraft a blocked task and hand it to an agent in one step: exactly a rename
+off .draft and task send one after the other, with nothing in between. <id> may
+be the task name, its full id, or its filename, as long as it is unique among
+the blocked tasks. <agent> must be a configured agent; the header is not
+consulted.
+
+Flags:
+  -config path       config file, for the mailbox directories (default ./config.yaml)
+`
+
 // runTask is the "task" subcommand: file-level operations on tasks.
 func runTask(args []string) {
 	if len(args) == 0 {
@@ -61,6 +76,115 @@ func runTask(args []string) {
 		fmt.Fprint(os.Stderr, taskUsage)
 		os.Exit(2)
 	}
+}
+
+// runApprove is the "approve" subcommand: the one deliberate step between a
+// finished draft and an agent running it. It is a top-level verb rather than a
+// task command because it is what a person does, not what a tool does to a
+// ticket's contents.
+func runApprove(args []string) {
+	fs := flag.NewFlagSet("orc.ai approve", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "config file")
+	fs.Usage = func() { fmt.Fprint(os.Stderr, approveUsage) }
+	fs.Parse(args)
+
+	// The agent is an argument every time, so approving is always a deliberate
+	// statement about who runs it; there is no agent to default to.
+	if fs.NArg() != 2 {
+		fmt.Fprintln(os.Stderr, "orc.ai approve: needs a task and an agent")
+		fs.Usage()
+		os.Exit(2)
+	}
+	ref, agent := fs.Arg(0), fs.Arg(1)
+
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	to, err := approveTask(cfg, ref, agent)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "orc.ai approve: %v\n", err)
+		os.Exit(2)
+	}
+	fmt.Println(to)
+}
+
+// approveTask undrafts the ticket ref points at and hands it to agent: the
+// same two things a rename and task send do, in the same order they would do
+// them, with a step between them nothing is left half done.
+//
+// The order is load-bearing. The agent is checked before anything is renamed,
+// and the id guard (setTaskAgent) runs before the rename as well, so a refused
+// ticket is still the draft it arrived as. Only the publish can find a ticket
+// already undrafted, and that one renames it back.
+func approveTask(cfg *OrcAiConfig, ref, agent string) (string, error) {
+	ext := cfg.Mailbox.TaskExt
+
+	from, err := task.Resolve(cfg.Mailbox.Blocked, ref, ext)
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasSuffix(from, task.DraftSuffix) {
+		return "", fmt.Errorf("%s is not a draft; use task send to send a ticket that is already plain", filepath.Base(from))
+	}
+
+	if _, ok := cfg.Agents[agent]; !ok {
+		if names := agentNames(cfg); len(names) == 0 {
+			return "", fmt.Errorf("%q is not a configured agent, and no agents are configured", agent)
+		} else {
+			return "", fmt.Errorf("%q is not a configured agent; the configured agents are %s", agent, strings.Join(names, ", "))
+		}
+	}
+
+	// The id in the frontmatter is filled or checked here, on the draft, by the
+	// same guard task send uses: a file whose name and id disagree is refused
+	// rather than renamed into an inconsistency.
+	if err := setTaskAgent(from, agent, ext); err != nil {
+		return "", err
+	}
+
+	frozen, err := freeze(from, cfg.Mailbox.Active, "", ext)
+	if err != nil {
+		return "", err
+	}
+	to, err := unfreeze(frozen, plainName(frozen, ext))
+	if err != nil {
+		// The publish refused: rename the ticket back to the draft it was rather
+		// than leave it as an unsent plain ticket, or worse, under a frozen name.
+		if rbErr := restoreDraft(frozen, from); rbErr != nil {
+			return "", fmt.Errorf("%v; and the draft could not be restored: %w", err, rbErr)
+		}
+		return "", err
+	}
+	return to, nil
+}
+
+// restoreDraft puts a ticket back where it was undrafted from. A rename does it
+// in the ordinary case; the copy covers the one freeze made for directories on
+// different filesystems, where the original no longer exists to rename into.
+func restoreDraft(frozen, draft string) error {
+	if err := os.Rename(frozen, draft); err != nil {
+		if !errors.Is(err, errCrossDevice) {
+			return err
+		}
+		if err := copyFile(frozen, draft); err != nil {
+			return err
+		}
+		return os.Remove(frozen)
+	}
+	return nil
+}
+
+// agentNames is the configured agents in sorted order, for the error that has
+// to name all of them.
+func agentNames(cfg *OrcAiConfig) []string {
+	names := make([]string, 0, len(cfg.Agents))
+	for name := range cfg.Agents {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // taskNew creates one task draft from a name.

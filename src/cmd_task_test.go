@@ -288,3 +288,206 @@ func TestSetTaskAgent(t *testing.T) {
 		}
 	})
 }
+
+// approveTask promotes a draft exactly as a rename and task send one after the
+// other would have done, and a step that refuses leaves the ticket findable as
+// it was.
+func TestApproveTask(t *testing.T) {
+	const id = "fix-backup-5fb761e4"
+
+	// Each subtest gets its own tree and a config loaded in it, so the mailbox
+	// directories are absolute paths into the subtest's own temporary directory.
+	setUp := func(t *testing.T) *OrcAiConfig {
+		t.Helper()
+		t.Chdir(t.TempDir())
+		cfg, err := loadConfig("")
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		cfg.Agents = map[string]AgentSpec{
+			"planner": {},
+			"review":  {},
+		}
+		return cfg
+	}
+
+	newDraft := func(t *testing.T, cfg *OrcAiConfig) string {
+		t.Helper()
+		path, err := writeTaskDraft(cfg, id, "fix backup", "human", 5)
+		if err != nil {
+			t.Fatalf("writeTaskDraft: %v", err)
+		}
+		return path
+	}
+
+	t.Run("a draft lands in the active directory as a plain ticket", func(t *testing.T) {
+		cfg := setUp(t)
+		draft := newDraft(t, cfg)
+
+		to, err := approveTask(cfg, id, "planner")
+		if err != nil {
+			t.Fatalf("approveTask: %v", err)
+		}
+		if want := filepath.Join(cfg.Mailbox.Active, id+".md"); to != want {
+			t.Errorf("to = %q, want %q", to, want)
+		}
+		if _, err := os.Stat(to); err != nil {
+			t.Errorf("published file missing: %v", err)
+		}
+		if _, err := os.Stat(draft); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("draft should be gone, stat: %v", err)
+		}
+		leftovers, err := filepath.Glob(filepath.Join(cfg.Mailbox.Active, "*"+task.FrozenSuffix))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(leftovers) != 0 {
+			t.Errorf("no .frozen should survive: %v", leftovers)
+		}
+
+		// The header carries the agent that was named, and nothing else moved.
+		data, err := os.ReadFile(to)
+		if err != nil {
+			t.Fatal(err)
+		}
+		header, _, err := task.Parse(data)
+		if err != nil {
+			t.Fatalf("published file does not parse: %v\n%s", err, data)
+		}
+		if header.Agent != "planner" || header.ID != id || header.Priority != 5 {
+			t.Errorf("header = %+v, want agent planner, id %s, priority 5", header, id)
+		}
+	})
+
+	t.Run("the reference resolves by name, as every other task command does", func(t *testing.T) {
+		cfg := setUp(t)
+		newDraft(t, cfg)
+
+		if _, err := approveTask(cfg, "fix backup", "planner"); err != nil {
+			t.Fatalf("approveTask by task name: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(cfg.Mailbox.Active, id+".md")); err != nil {
+			t.Errorf("published file missing: %v", err)
+		}
+	})
+
+	t.Run("a ticket that is not a draft is refused", func(t *testing.T) {
+		cfg := setUp(t)
+		draft := newDraft(t, cfg)
+		plain := strings.TrimSuffix(draft, task.DraftSuffix)
+		if err := os.Rename(draft, plain); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = approveTask(cfg, id, "planner")
+		if err == nil {
+			t.Fatal("approving a plain ticket should fail")
+		}
+		if !strings.Contains(err.Error(), "not a draft") || !strings.Contains(err.Error(), "task send") {
+			t.Errorf("err = %q, want it to say the ticket is not a draft and point at task send", err)
+		}
+		after, err := os.ReadFile(plain)
+		if err != nil {
+			t.Fatalf("plain ticket missing after refusal: %v", err)
+		}
+		if string(before) != string(after) {
+			t.Error("the refused ticket was rewritten")
+		}
+		if _, err := os.Stat(filepath.Join(cfg.Mailbox.Active, id+".md")); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("nothing may land in the active directory: %v", err)
+		}
+	})
+
+	t.Run("an unknown agent is refused before anything is renamed", func(t *testing.T) {
+		cfg := setUp(t)
+		draft := newDraft(t, cfg)
+		before, err := os.ReadFile(draft)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = approveTask(cfg, id, "coder")
+		if err == nil {
+			t.Fatal("an unconfigured agent should be refused")
+		}
+		if !strings.Contains(err.Error(), "coder") {
+			t.Errorf("err = %q, want the agent named", err)
+		}
+		if !strings.Contains(err.Error(), "planner") || !strings.Contains(err.Error(), "review") {
+			t.Errorf("err = %q, want the configured agents listed", err)
+		}
+		after, err := os.ReadFile(draft)
+		if err != nil {
+			t.Fatalf("draft missing after refusal: %v", err)
+		}
+		if string(before) != string(after) {
+			t.Error("the draft was rewritten although the agent is unknown")
+		}
+		if _, err := os.Stat(filepath.Join(cfg.Mailbox.Active, id+".md")); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("nothing may land in the active directory: %v", err)
+		}
+	})
+
+	t.Run("a ticket whose id and name disagree is refused, still a draft", func(t *testing.T) {
+		cfg := setUp(t)
+		draft := filepath.Join(cfg.Mailbox.Blocked, "carry-on-7777bbbb.md.draft")
+		data := "---\nid: carry-on-7777cccc\nagent: human\n---\nPut the bag under the seat.\n"
+		if err := os.MkdirAll(cfg.Mailbox.Blocked, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(draft, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := approveTask(cfg, "carry-on", "planner")
+		if err == nil {
+			t.Fatal("a ticket whose id and name disagree should be refused")
+		}
+		if !strings.Contains(err.Error(), "carry-on-7777cccc") || !strings.Contains(err.Error(), "carry-on-7777bbbb") {
+			t.Errorf("err = %q, want both ids named", err)
+		}
+		if _, err := os.Stat(draft); err != nil {
+			t.Errorf("the draft should still be there: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(cfg.Mailbox.Blocked, "carry-on-7777bbbb.md")); !errors.Is(err, fs.ErrNotExist) {
+			t.Error("the draft must not be renamed into an inconsistency")
+		}
+	})
+
+	t.Run("a refused publish renames the ticket back to the draft", func(t *testing.T) {
+		cfg := setUp(t)
+		draft := newDraft(t, cfg)
+		// A plain ticket already in the active directory under the same name is
+		// what unfreeze refuses: the published name would collide with it.
+		if err := os.MkdirAll(cfg.Mailbox.Active, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfg.Mailbox.Active, id+".md"), []byte("already here\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := approveTask(cfg, id, "planner")
+		if err == nil {
+			t.Fatal("a publish that collides should fail")
+		}
+
+		// The ticket is findable as it was: still the draft, in the blocked directory.
+		if _, err := os.Stat(draft); err != nil {
+			t.Errorf("the draft should be back where it was: %v", err)
+		}
+		leftovers, err := filepath.Glob(filepath.Join(cfg.Mailbox.Active, "*"+task.FrozenSuffix))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(leftovers) != 0 {
+			t.Errorf("no .frozen should survive: %v", leftovers)
+		}
+		if data, err := os.ReadFile(filepath.Join(cfg.Mailbox.Active, id+".md")); err != nil || string(data) != "already here\n" {
+			t.Errorf("the ticket that was already active was touched: %v %q", err, data)
+		}
+	})
+}

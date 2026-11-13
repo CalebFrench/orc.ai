@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestMain keeps the machine's own config out of every test in the package. Without
@@ -393,6 +394,72 @@ agents:
 	_, err = loadConfig("")
 	if err == nil || !strings.Contains(err.Error(), "agents.coder.workMode") {
 		t.Errorf("err = %v, want it to name the bad workMode", err)
+	}
+}
+
+// An agent's timeout is a duration with a default rather than a flag: unset
+// means an hour, not no timeout, and a value that is not a positive duration is
+// refused at load, like a bad workMode.
+func TestAgentTimeout(t *testing.T) {
+	t.Run("unset is the default", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		writeLocal(t, `
+agents:
+  coder:
+    provider: p
+    model: m
+`)
+		cfg, err := loadConfig("")
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		if got := cfg.Agents["coder"].RunTimeout(); got != DefaultAgentTimeout {
+			t.Errorf("agents.coder.timeout = %s, want the default %s", got, DefaultAgentTimeout)
+		}
+	})
+
+	t.Run("a duration is kept", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		writeLocal(t, `
+agents:
+  coder:
+    provider: p
+    model: m
+    timeout: 1h30m
+  review:
+    provider: p
+    model: m
+    timeout: 30m
+`)
+		cfg, err := loadConfig("")
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		if got := cfg.Agents["coder"].RunTimeout(); got != 90*time.Minute {
+			t.Errorf("agents.coder.timeout = %s, want 1h30m", got)
+		}
+		if got := cfg.Agents["review"].RunTimeout(); got != 30*time.Minute {
+			t.Errorf("agents.review.timeout = %s, want 30m", got)
+		}
+	})
+
+	for name, value := range map[string]string{
+		"zero":        "0s",
+		"zero bare":   "0",
+		"negative":    "-5m",
+		"no duration": "soon",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			writeLocal(t, "agents:\n  coder:\n    provider: p\n    model: m\n    timeout: "+value+"\n")
+			_, err := loadConfig("")
+			if err == nil {
+				t.Fatalf("timeout %s: err = nil, want it refused at load", value)
+			}
+			if !strings.Contains(err.Error(), value) {
+				t.Errorf("timeout %s: err = %v, want it naming the value", value, err)
+			}
+		})
 	}
 }
 

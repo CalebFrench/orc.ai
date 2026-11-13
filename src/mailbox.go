@@ -424,6 +424,34 @@ func recordHistory(path string, entry task.HistoryEntry) error {
 	return os.WriteFile(path, out, 0o644)
 }
 
+// appendResults adds one submission to the end of a task file: a rule, a heading
+// naming the agent and the run that wrote it, then the results as given. The file
+// is opened for appending only, so there is no way for this to rewrite what is
+// already there.
+//
+// The heading carries the run id because it is the only link between a paragraph in
+// the body and the history entry, the log file and the container that produced it.
+// It is the write side of the submission contract: the MCP handler appends an
+// agent's results through it, and the supervisor appends its own entries - a nudge
+// that went unheard, a run that timed out - through the same call, so a live file
+// never has two writers.
+func appendResults(path, agent, run, results string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	// The newline goes first because "---" under a line of text is a setext
+	// heading, and the file may or may not end with a newline of its own.
+	text := fmt.Sprintf("\n---\n\n# %s - %s\n\n%s\n", agent, run, strings.TrimRight(results, "\n"))
+	if _, err := io.WriteString(f, text); err != nil {
+		return err
+	}
+	// This is the work product; don't leave it sitting in a page cache.
+	return f.Sync()
+}
+
 // freeze takes a task file out of circulation by renaming it to
 // <task id>[.<run id>].md.frozen in dir, the editing name: the watcher ignores it,
 // so nothing can claim the file, and anyone else looking sees contents being worked

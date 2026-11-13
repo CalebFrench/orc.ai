@@ -25,12 +25,24 @@ import (
 // and the history all run the same either way.
 var runContainer = docker.RunContainer
 
+// stopRun is how a run that has passed its deadline is stopped: docker.StopRun
+// is the answer - SIGTERM, then SIGKILL after the grace - and the same call a
+// cancelled run will make. A test replaces it with the stop of whatever stands
+// in for the container.
+var stopRun = docker.StopRun
+
 // runAgent runs one container for the claimed task file taskPath, using the agent
 // named in its header. The prompt goes in over stdin as one rpc command,
 // the run's output goes to
 // <agent.logDir>/<task id>/<agent>-<run>.log or nowhere when agent.logDir is unset,
 // and progress and failures go to stderr. When the container finishes runAgent
 // returns and the server keeps running.
+//
+// The run has a deadline, agents.<name>.timeout, from when the container starts
+// to the end of the whole run, nudges included. A run that passes it is stopped
+// - SIGTERM, then killed after the grace - and the task is told it timed out,
+// the slot and the ticket are let go, and the history records the run with the
+// code the kill produced.
 //
 // What the container gets of the project is settled first, because a run that cannot
 // be given its tree must not start: every agent gets the task's worktree at /work -
@@ -109,6 +121,39 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 		if _, err := stdinW.Write(command); err != nil {
 			log.Printf("agent[%s]: write the prompt command: %v", id, err)
 		}
+	}()
+
+	// The deadline, from when the container starts to the end of the whole run:
+	// nudges inside the run share it, so a nudge buys no fresh time, and the
+	// clock, not the gap between lines, is what a run must stay inside. When it
+	// passes, the container is stopped and the run's stdin is closed with it: a
+	// supervisor cannot nudge a container it has just killed, and the nudge loop
+	// ends with the run.
+	//
+	// fired is closed, not sent on: the timer's own channel is one-shot, and the
+	// stop and the verdict must both be able to see that the deadline passed.
+	// A timer, not time.After: a run that ends in minutes would otherwise keep
+	// the timer's internal resources until the deadline it outlived.
+	timeout := agent.RunTimeout()
+	fired := make(chan struct{})
+	over := make(chan struct{})
+	defer close(over)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	go func() {
+		select {
+		case <-over:
+			return // the run ended before its deadline: nothing to stop
+		case <-timer.C:
+		}
+		close(fired) // the verdict reads this: the timer's own channel is one-shot
+		log.Printf("agent[%s]: run %s passed its %s deadline; stopping the container", id, run, timeout)
+		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*docker.StopGrace)
+		defer stopCancel()
+		if _, err := stopRun(stopCtx, run, docker.StopGrace); err != nil {
+			log.Printf("agent[%s]: stop %s after the timeout: %v", id, run, err)
+		}
+		closeNow()
 	}()
 
 	// A run that stops without submitting gets told to carry on or submit, a bounded
@@ -190,6 +235,15 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	pw.Close() // EOF for the renderer, whatever happened to the container
 	<-done
 
+	// The verdict is the clock: the run outlived its deadline if it had passed by
+	// the time the container was over, whatever the container's exit code says.
+	timedOut := false
+	select {
+	case <-fired:
+		timedOut = true
+	default:
+	}
+
 	if err != nil {
 		log.Printf("agent[%s]: container failed: %v", id, err)
 	} else {
@@ -200,12 +254,24 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	// that talked and never filed exits 0, which is exactly how a lost run comes to
 	// look like a finished one, so the task is told in the place a person reads.
 	if !submissions.has(run) {
-		entry := fmt.Sprintf("Stopped without calling SubmitResults, after %d nudge(s), so nothing it did reached the user. The run is recorded as a failure.\n\nIts log: %s",
-			nudges, dest)
-		if err := appendResults(taskPath, nudgeAuthor, run, entry); err != nil {
-			log.Printf("agent[%s]: %v", id, err)
+		if timedOut {
+			// The timeout entry stands in for the one a run that merely stopped would
+			// get: the run was killed, and the entry says why, with the heading naming
+			// the writer so nobody reads it as something the agent said.
+			entry := fmt.Sprintf("Timed out after %s, the deadline agents.%s.timeout gives this agent's runs. The container was stopped with SIGTERM and, still running, killed %s later, so the exit code the history records is the kill's rather than an answer.\n\nAgent: %s\nRun: %s\nLog: %s",
+				timeout, agent.Name, docker.StopGrace, agent.Name, run, dest)
+			if err := appendResults(taskPath, timeoutAuthor, run, entry); err != nil {
+				log.Printf("agent[%s]: %v", id, err)
+			}
+			log.Printf("agent[%s]: run %s timed out after %s", id, run, timeout)
+		} else {
+			entry := fmt.Sprintf("Stopped without calling SubmitResults, after %d nudge(s), so nothing it did reached the user. The run is recorded as a failure.\n\nIts log: %s",
+				nudges, dest)
+			if err := appendResults(taskPath, nudgeAuthor, run, entry); err != nil {
+				log.Printf("agent[%s]: %v", id, err)
+			}
+			log.Printf("agent[%s]: run %s ended without submitting", id, run)
 		}
-		log.Printf("agent[%s]: run %s ended without submitting", id, run)
 	}
 
 	// The run is over, so the file goes back to blocked for a person to read and
@@ -220,14 +286,20 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 
 	// The attempt belongs to the task now, however it ended. A run that never
 	// started or was killed at shutdown still lands as a failed attempt, with the
-	// code Docker gave us, so the file shows the work was tried.
-	if err := recordHistory(frozen, task.HistoryEntry{
+	// code Docker gave us, so the file shows the work was tried; a run that
+	// outlived its deadline lands the same way, with the deadline that stopped it
+	// recorded so a person reading the entry sees why the code is the kill's.
+	entry := task.HistoryEntry{
 		Run:   run,
 		Agent: agent.Name,
 		Start: start,
 		End:   time.Now(),
 		Exit:  int(code),
-	}); err != nil {
+	}
+	if timedOut {
+		entry.Timeout = timeout
+	}
+	if err := recordHistory(frozen, entry); err != nil {
 		// The run happened whether or not the record can be written, so publish the
 		// file with whatever the agent left in it rather than strand it frozen.
 		log.Printf("agent[%s]: history: %v", id, err)
@@ -520,6 +592,11 @@ SubmitResults with what you have.`
 // nudgeAuthor is the name a supervisor-written entry is filed under. It is not an agent's
 // name on purpose: a run that had to be told to submit did not write its own ending.
 const nudgeAuthor = "orc.ai"
+
+// timeoutAuthor is the heading a timed-out run's entry is filed under: the
+// supervisor's name with the reason, so the entry is told apart from an
+// agent's own submission - and from a run that merely stopped - at a glance.
+const timeoutAuthor = "orc.ai (timeout)"
 
 // promptCommand is the one command a run sends pi: the prompt, framed as one
 // JSON object terminated by LF, carrying the run id as its id. pi answers it

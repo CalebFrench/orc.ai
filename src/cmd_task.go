@@ -31,8 +31,9 @@ const taskUsage = `Usage:
   orc.ai task help
 
 new    create <id><ext>.draft in the mailbox's blocked directory and print its
-       path, where <id> is the name plus 8 random hex chars and <ext> the
-       mailbox's first task extension (default .md)
+       path, where <id> is the name plus 8 random hex chars, <ext> the
+       mailbox's first task extension (default .md), and the name is one word
+       containing only [a-zA-Z0-9_-]
 send   set the task's agent, then move it into the mailbox's active directory,
        which hands it to that agent. <id> may be the task name, its full id, or
        its filename, as long as it is unique among the blocked tasks.
@@ -196,8 +197,15 @@ func taskNew(args []string) {
 	fs.Usage = func() { fmt.Fprint(os.Stderr, taskUsage) }
 	fs.Parse(args)
 
-	// Accept an unquoted name: `task new login crash` == `task new "login crash"`.
-	name := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	// The name is one argument, one word of [a-zA-Z0-9_-]: there is no
+	// unquoted form of a longer name. Refusing the extra arguments here rather
+	// than letting Slug complain about a space the caller never typed.
+	if fs.NArg() > 1 {
+		fmt.Fprintln(os.Stderr, "orc.ai task new: one name, one word, [a-zA-Z0-9_-]")
+		fs.Usage()
+		os.Exit(2)
+	}
+	name := fs.Arg(0)
 	if name == "" {
 		fmt.Fprintln(os.Stderr, "orc.ai task new: a name is required")
 		fs.Usage()
@@ -319,10 +327,10 @@ func setTaskAgent(path, agent string, exts []string) error {
 	return os.WriteFile(path, out, 0o644)
 }
 
-// newTaskID is the name's slug plus 8 random hex chars. That string is both the
-// task ID and the file's basename.
+// newTaskID is the name, as Slug checked it, plus 8 random hex chars. That
+// string is both the task ID and the file's basename.
 func newTaskID(name string) (string, error) {
-	slug, err := task.Slug(name)
+	checked, err := task.Slug(name)
 	if err != nil {
 		return "", err
 	}
@@ -331,7 +339,7 @@ func newTaskID(name string) (string, error) {
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}
-	return slug + "-" + hex.EncodeToString(b[:]), nil
+	return checked + "-" + hex.EncodeToString(b[:]), nil
 }
 
 // writeTaskDraft writes <id><ext>.draft in the configured blocked directory, <ext>

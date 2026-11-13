@@ -144,17 +144,32 @@ func RunFromName(path string, exts []string) string {
 	return run[1:] // drop the leading dot
 }
 
-// Slug makes a name usable in a filename: no path characters, no whitespace.
-// Case and punctuation are left alone.
+// Slug checks a name a person typed for use in a task file name: it must be
+// exactly [a-zA-Z0-9_-], and it is returned unchanged - no lowercasing, no
+// collapsing, no trimming, so a file name always says the name the person
+// typed. A name that fails is refused, not rewritten, because the answer to a
+// rejected name is to type a proper one, not to guess what was changed. The id
+// minted from it, <name>-<hex>, is not checked separately: the hex suffix is
+// safe by construction, so the name is the whole of it.
+//
+// A name made only of - and _ carries no alphanumerics, and is refused with the
+// empty-name error rather than minted: with such a name, <name>-<hex> is a
+// file that starts with a dash and no id anyone can type back.
 func Slug(name string) (string, error) {
-	if strings.ContainsAny(name, `/\`) {
-		return "", fmt.Errorf("name %q must not contain a path separator", name)
-	}
-	s := strings.Trim(strings.Join(strings.Fields(name), "-"), "-.")
-	if s == "" {
+	if name == "" || strings.Trim(name, "-_") == "" {
 		return "", fmt.Errorf("name %q has nothing to build a filename from", name)
 	}
-	return s, nil
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case r == '_' || r == '-':
+		default:
+			return "", fmt.Errorf("task name %q has %q: a task name may contain only [a-zA-Z0-9_-]", name, r)
+		}
+	}
+	return name, nil
 }
 
 // Stem is the task id a filename stands for - name and uniqueness suffix both -
@@ -177,16 +192,18 @@ func Stem(path string, exts []string) string {
 // yet a task anyone may pick up, and offering it would hand a caller a file that
 // is about to change name.
 func Resolve(dir, ref string, exts []string) (string, error) {
-	// Reject paths before Stem, which would silently take the basename, then match
-	// on the slug so "login crash" finds login-crash-<hex>.
+	// Reject paths before Stem, which would silently take the basename.
 	if strings.ContainsAny(ref, `/\`) {
 		return "", fmt.Errorf("no task matches %q: not a task name", ref)
 	}
-	want, err := Slug(Stem(ref, exts))
-	if err != nil {
-		return "", fmt.Errorf("no task matches %q: %w", ref, err)
-	}
-	if want == "" {
+	// The ref is matched as typed, whole id or name: this is a lookup, and ids
+	// minted before names were checked keep resolving, so nothing is rewritten
+	// here. A ref that names no file simply matches nothing.
+	want := Stem(ref, exts)
+	// A ref with nothing but dots in it cannot name a task: as typed it would
+	// match a hand-dropped file called ...md, where the id would be .. and the
+	// branch name git would not accept.
+	if want == "" || strings.Trim(want, ".") == "" {
 		return "", fmt.Errorf("no task matches %q", ref)
 	}
 

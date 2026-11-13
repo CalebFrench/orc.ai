@@ -1,38 +1,63 @@
 package task
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
+// slugNames is what a refusal says when a name carries a character outside the
+// set: the character, and the set itself, so the answer is to type a proper
+// name rather than to guess what was changed.
+func slugNames(r rune) string {
+	return fmt.Sprintf("has %q: a task name may contain only [a-zA-Z0-9_-]", r)
+}
+
+// Slug checks the name a person typed rather than rewriting it: the whole name
+// must be [a-zA-Z0-9_-], and the refusal names the first character that is not.
 func TestSlug(t *testing.T) {
 	tests := []struct {
+		name    string
 		in      string
 		want    string
-		wantErr bool
+		wantErr string // "" means the name is accepted unchanged
 	}{
-		{"login crash", "login-crash", false},
-		{"  login   crash  ", "login-crash", false},
-		{"login\tcrash", "login-crash", false},
-		{"Fix LDAP/SAML thing", "", true},
-		{`back\slash`, "", true},
-		{"---", "", true},
-		{"...", "", true},
-		{"Keep_Me.As-is", "Keep_Me.As-is", false},
+		{name: "a good name", in: "login-crash_01", want: "login-crash_01"},
+		{name: "uppercase is fine as typed", in: "Keep_Me-ASis", want: "Keep_Me-ASis"},
+		{name: "a leading dash is the caller's to fix, not ours", in: "-leading", want: "-leading"},
+		{name: "a space", in: "login crash", wantErr: slugNames(' ')},
+		{name: "an apostrophe", in: `one-agent's-run`, wantErr: slugNames('\'')},
+		{name: "a colon", in: "a:b", wantErr: slugNames(':')},
+		{name: "a comma", in: "fix,me", wantErr: slugNames(',')},
+		{name: "a run of dots", in: "..", wantErr: slugNames('.')},
+		{name: "a tab", in: "login\tcrash", wantErr: slugNames('\t')},
+		{name: "unicode", in: "login\u00e4scher", wantErr: slugNames('ä')},
+		{name: "a path separator", in: "bad/name", wantErr: slugNames('/')},
+		{name: "a backslash", in: `back\slash`, wantErr: slugNames('\\')},
+		{name: "an empty name", in: "", wantErr: "has nothing to build a filename from"},
+		// Nothing but - and _ carries no alphanumerics, and would mint a file
+		// that starts with a dash and no id anyone can type back.
+		{name: "a lone dash", in: "-", wantErr: "has nothing to build a filename from"},
+		{name: "a run of dashes", in: "--", wantErr: "has nothing to build a filename from"},
+		{name: "a lone underscore", in: "_", wantErr: "has nothing to build a filename from"},
 	}
 
 	for _, tt := range tests {
-		got, err := Slug(tt.in)
-		switch {
-		case tt.wantErr && err == nil:
-			t.Errorf("Slug(%q) = %q, want an error", tt.in, got)
-		case !tt.wantErr && err != nil:
-			t.Errorf("Slug(%q): unexpected error: %v", tt.in, err)
-		case !tt.wantErr && got != tt.want:
-			t.Errorf("Slug(%q) = %q, want %q", tt.in, got, tt.want)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := Slug(tt.in)
+			switch {
+			case tt.wantErr != "":
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Errorf("Slug(%q) = %q, %v; want an error containing %q", tt.in, got, err, tt.wantErr)
+				}
+			case err != nil:
+				t.Errorf("Slug(%q): unexpected error: %v", tt.in, err)
+			case got != tt.want:
+				t.Errorf("Slug(%q) = %q, want %q, rewritten", tt.in, got, tt.want)
+			}
+		})
 	}
 }
 
@@ -163,6 +188,8 @@ func TestResolve(t *testing.T) {
 		"notes.txt",
 		"deploy.md.swp",
 		"parked-55555555.md.frozen",
+		"one-agent's-run-66666666.md",
+		"...md",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("x\n"), 0o644); err != nil {
 			t.Fatal(err)
@@ -179,9 +206,21 @@ func TestResolve(t *testing.T) {
 		{ref: "deploy", exts: mdExt, want: "deploy-33333333.md"}, // by name
 		{ref: "notes", exts: mdExt, want: "notes.md.draft"},      // state suffix included
 		{ref: "login-crash-22222222", exts: mdExt, want: "login-crash-22222222.md"},
-		{ref: "login crash", exts: mdExt, wantErr: "ambiguous"}, // two tasks share the name
+		// Names are no longer rewritten on lookup: a ref that is not a task name
+		// or an id simply matches nothing.
+		{ref: "login crash", exts: mdExt, wantErr: "no task"},
+		{ref: "login-crash", exts: mdExt, wantErr: "ambiguous"}, // two tasks share the name
+
+		// An id minted before names were checked keeps resolving, by id and by name.
+		{ref: "one-agent's-run-66666666", exts: mdExt, want: "one-agent's-run-66666666.md"},
+		{ref: `one-agent's-run`, exts: mdExt, want: `one-agent's-run-66666666.md`},
 		{ref: "nope", exts: mdExt, wantErr: "no task"},
 		{ref: "a/b", exts: mdExt, wantErr: "not a task name"},
+
+		// A ref with nothing but dots cannot name a task: as typed it would
+		// match the ...md above, where the id would be ..
+		{ref: "..", exts: mdExt, wantErr: "no task"},
+		{ref: "...", exts: mdExt, wantErr: "no task"},
 
 		// A second extension, once configured, is findable the same way.
 		{ref: "build-44444444", exts: mdAndTask, want: "build-44444444.task"},

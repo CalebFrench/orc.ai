@@ -2,7 +2,9 @@ package docker
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"time"
 
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
@@ -125,6 +127,53 @@ func RunContainer(ctx context.Context, spec ContainerSpec, stdout, stderr io.Wri
 	}
 
 	wait := cli.ContainerWait(ctx, resp.ID, client.ContainerWaitOptions{})
+	select {
+	case err := <-wait.Error:
+		return -1, err
+	case res := <-wait.Result:
+		return res.StatusCode, nil
+	}
+}
+
+// StopGrace is how long a stop waits after SIGTERM before SIGKILL: a model
+// mid-tool-call gets the chance to end cleanly, and a container that cannot
+// is gone in bounded time. It is what a timeout's stop uses, and the default
+// a caller cancelling a run gives the same call.
+const StopGrace = 10 * time.Second
+
+// StopRun stops the run's container by its ai.orc.run label, gently: SIGTERM
+// first, then SIGKILL after grace, so a run caught mid-tool-call ends cleanly
+// when it can and is killed when it cannot. It answers the exit code the
+// container ends with - for a stopped run that is the stop's, not an answer
+// - and an error when the run has no container: one that has already ended
+// went with its removal, and there is nothing to stop.
+func StopRun(ctx context.Context, run string, grace time.Duration) (int64, error) {
+	items, err := listByRun(ctx, run)
+	if err != nil {
+		return -1, err
+	}
+	if len(items) == 0 {
+		return -1, fmt.Errorf("no container for run %s", run)
+	}
+	id := items[0].ID
+
+	cli, err := client.New(client.FromEnv) // honors DOCKER_HOST etc.
+	if err != nil {
+		return -1, err
+	}
+	defer cli.Close()
+
+	graceSec := int(grace.Round(time.Second) / time.Second)
+	if graceSec < 1 {
+		graceSec = 1 // the daemon takes whole seconds
+	}
+	if _, err := cli.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &graceSec}); err != nil {
+		return -1, err
+	}
+
+	// The stop is done: the code the container ended with is what a history
+	// entry for the run needs.
+	wait := cli.ContainerWait(ctx, id, client.ContainerWaitOptions{})
 	select {
 	case err := <-wait.Error:
 		return -1, err

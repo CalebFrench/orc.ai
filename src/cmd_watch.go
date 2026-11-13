@@ -387,9 +387,16 @@ func (w *watcher) evalHandedBack(path string) (int, bool) {
 // finish is how a run ended. The history entry is the only place a finished
 // run's exit code, agent and elapsed time survive - its container is already
 // removed - and the log path is named with that entry's agent, which the task
-// file name never carries.
+// file name never carries. A run the timeout stopped is said as such, with the
+// deadline and the run named on the state line: a person watching sees the
+// reason without opening the log.
 func (w *watcher) finish(e task.HistoryEntry) (int, bool) {
-	w.say("%s: run %s finished: exit %d in %s", w.id, e.Run, e.Exit, e.End.Sub(e.Start).Round(time.Second))
+	elapsed := e.End.Sub(e.Start).Round(time.Second)
+	if e.Timeout > 0 {
+		w.say("%s: run %s timed out after %s: exit %d in %s", w.id, e.Run, e.Timeout, e.Exit, elapsed)
+	} else {
+		w.say("%s: run %s finished: exit %d in %s", w.id, e.Run, e.Exit, elapsed)
+	}
 
 	logPath, err := runLogPath(w.cfg, w.id, e.Agent, e.Run)
 	switch {

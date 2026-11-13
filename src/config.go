@@ -42,6 +42,16 @@ type AgentSpec struct {
 	// worktree; this decides the mode, not the source. See workSourceFor.
 	WorkMode string `yaml:"workMode"`
 
+	// Timeout is the deadline a run of this agent has, from when its container starts
+	// to the end of the whole run, nudges included: a nudge is another turn on the
+	// same run, so it buys no fresh time, and a container that has said nothing for
+	// the whole of it is stopped exactly like one that has said everything - the check
+	// is a clock, not a gap between lines. When a run passes it the container is
+	// stopped and the task says so. A duration, as in 30m or 1h30m. Unset means
+	// DefaultAgentTimeout, not no timeout; a value of zero or less, or one that does
+	// not parse as a duration, is refused at load like a bad workMode.
+	Timeout *time.Duration `yaml:"timeout"`
+
 	// GitDir is whether this agent's mount of the repository's git directory at
 	// /repo.git is read-write. Every run gets the mount, read-only by default: git
 	// can read the branch, the index and the refs, and it refuses to change them.
@@ -73,6 +83,20 @@ const (
 // without calling SubmitResults, unless agents.<name>.nudges says otherwise. Two: one
 // for a turn that ended early, one for a run that forgot, and then it is a failure.
 const DefaultNudges = 2
+
+// DefaultAgentTimeout is the deadline a run gets when agents.<name>.timeout does
+// not say: one hour, a starting point rather than a measurement.
+const DefaultAgentTimeout = time.Hour
+
+// RunTimeout is this agent's run deadline: the configured timeout, or the
+// default when the spec was never validated - a nil there is the default, not
+// a run that never stops.
+func (a AgentSpec) RunTimeout() time.Duration {
+	if a.Timeout == nil {
+		return DefaultAgentTimeout
+	}
+	return *a.Timeout
+}
 
 // NudgeCount is the number of nudges this agent's runs get: negative is none, and
 // validateAgents has already turned an unset 0 into the default.
@@ -489,7 +513,9 @@ func mountTarget(target string) (string, error) {
 var agentNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 // validateAgents rejects an agent that could not be run: a name that would land
-// outside its log directory, or a missing model to point at.
+// outside its log directory, a missing model to point at, a workMode or a timeout
+// that does not mean what it says, and it fills in the defaults a run reads
+// rather than re-deriving them.
 func (c *OrcAiConfig) validateAgents() error {
 	for name, spec := range c.Agents {
 		if !agentNamePattern.MatchString(name) {
@@ -515,6 +541,14 @@ func (c *OrcAiConfig) validateAgents() error {
 		}
 		if spec.Nudges == 0 {
 			spec.Nudges = DefaultNudges
+		}
+		if spec.Timeout != nil && *spec.Timeout <= 0 {
+			return fmt.Errorf("config: agents.%s.timeout is %s, must be a positive duration such as 30m or 1h30m",
+				name, *spec.Timeout)
+		}
+		if spec.Timeout == nil {
+			d := DefaultAgentTimeout
+			spec.Timeout = &d
 		}
 
 		// Either of the two above may have just filled in a default, and every reader

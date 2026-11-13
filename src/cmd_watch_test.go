@@ -152,6 +152,40 @@ func TestWatchExitsNonZeroOnAFailedRun(t *testing.T) {
 	}
 }
 
+// A run the timeout stopped is reported as timed out, not as a finished run:
+// the state line names the deadline and the run id, and the exit is the
+// kill's, so a person watching sees the reason without opening the log.
+func TestWatchSaysTimedOutRatherThanFinished(t *testing.T) {
+	cfg := watchTestCfg(t)
+	run, err := task.NewRunID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := runWithHistory(t, run, 137)
+	entry.Timeout = time.Hour
+	writeWatchedTask(t, cfg.Mailbox.Blocked, watchTestID, task.Header{
+		ID:      watchTestID,
+		Agent:   "human",
+		History: []task.HistoryEntry{entry},
+	})
+
+	var out safeBuffer
+	code, err := watchTask(context.Background(), cfg, watchTestID, watchOptions{RunState: noDaemon}, &out)
+	if err != nil {
+		t.Fatalf("watchTask: %v", err)
+	}
+	if code != watchExitFailed {
+		t.Errorf("exit code = %d, want 1: the run was killed, not finished\noutput:\n%s", code, out.String())
+	}
+	s := out.String()
+	if !strings.Contains(s, "run "+run+" timed out after 1h0m0s: exit 137 in 2m0s") {
+		t.Errorf("the state line does not name the timeout and the run:\n%s", s)
+	}
+	if strings.Contains(s, "finished:") {
+		t.Errorf("a timed-out run is not reported as finished:\n%s", s)
+	}
+}
+
 // A queued task - plain in active, no run yet - says so and keeps waiting
 // until the watch is interrupted.
 func TestWatchWaitsOnAQueuedTask(t *testing.T) {

@@ -67,6 +67,12 @@ type HistoryEntry struct {
 	// Exit is the container's exit code; 0 is success. A run killed at shutdown
 	// lands here as a failed attempt.
 	Exit int `yaml:"exit"`
+
+	// Timeout is the deadline the run was stopped by, set only when it was killed
+	// for outliving agents.<name>.timeout: zero is a run that ended on its own,
+	// however it ended. With it set, the exit is the kill's rather than an answer,
+	// and the body's entry under the run's heading explains why.
+	Timeout time.Duration `yaml:"timeout,omitempty"`
 }
 
 // MarshalYAML writes an attempt in flow style, so history is one entry per
@@ -100,6 +106,9 @@ func (e HistoryEntry) MarshalYAML() (any, error) {
 		node("start", "!!str"), node(e.Start.UTC().Format(time.RFC3339Nano), "!!str"),
 		node("end", "!!str"), node(e.End.UTC().Format(time.RFC3339Nano), "!!str"),
 		node("exit", ""), node(strconv.Itoa(e.Exit), "!!int"),
+	}
+	if e.Timeout > 0 {
+		content = append(content, node("timeout", "!!str"), node(e.Timeout.String(), "!!str"))
 	}
 	if e.Run != "" {
 		content = append([]*yaml.Node{node("run", ""), node(e.Run, "")}, content...)

@@ -23,6 +23,7 @@ Usage:
   orc.ai task new <name>      create a task draft
   orc.ai task send <id> <who> hand a task to an agent
   orc.ai approve <id> <who>   undraft a task and hand it to an agent
+  orc.ai complete <id>        merge a finished task's branch and move the ticket on
   orc.ai watch <ref>          follow one task until it is no longer in flight
   orc.ai help                 print this message
 
@@ -52,6 +53,9 @@ func main() {
 			return
 		case "approve":
 			runApprove(rest)
+		case "complete":
+			runComplete(rest)
+			return
 		case "watch":
 			watchCommand(rest)
 			return

@@ -1,0 +1,385 @@
+// This file is the `complete` subcommand: the three git commands and a rename
+// that finish a ticket by hand, done in one step and refused together when any
+// one of them does not hold. Git on the host, the same way the worktrees are
+// cut - no agent, no container, and nothing is ever pushed.
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/CalebFrench/task"
+)
+
+const completeUsage = `Usage:
+  orc.ai complete [-config file] <id>
+  orc.ai complete help
+
+Finish a blocked ticket from its branch: merge the branch into main with a
+merge commit naming the ticket, check the merged main, move the ticket to
+the mailbox's complete directory, then remove the worktree and delete the
+branch. git on the host, the same way the worktrees are cut; nothing is
+pushed, and nothing about a run is touched - no ticket frozen, no history
+entry, no container.
+
+  <id>  the task name, its full id, or its filename, as long as it is unique
+        among the blocked tasks
+
+A failure is a refusal that removes nothing:
+
+  - a merge that conflicts is aborted; main is exactly what it was, the
+    ticket stays in blocked/, and the files that conflicted are named
+  - a worktree with uncommitted changes is refused before anything is
+    merged, and the files are named: the cleanup deletes the working copy,
+    and an uncommitted edit would not survive a command that reports success
+  - a dirty main is refused for the same reason, and one more: the reset a
+    failed check performs is a reset --hard
+  - a merged main that does not build, vet, pass gofmt -l or pass its tests
+    is reset to the commit it had before the merge; nothing is removed and
+    the ticket stays in blocked/
+
+A branch that is already in main moves the ticket without a second merge
+commit and says so; a ticket with no branch - work that was never committed
+- is refused and named. Only the cleanup can fail after the ticket has
+moved, and when it does the command names what it left behind.
+
+Exit codes:
+  0  the ticket is complete: merged, checked, moved, cleaned up
+  1  refused, or the cleanup left something behind (which is named)
+  2  usage
+
+Flags:
+  -config path  config file (default ./config.yaml)
+`
+
+// runComplete is the top-level "complete" subcommand: the one a person runs
+// when a ticket's branch is the finished work, in place of a hand merge, a
+// hope about conflicts and a hand move.
+func runComplete(args []string) {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, completeUsage)
+		os.Exit(2)
+	}
+	if args[0] == "help" {
+		fmt.Print(completeUsage)
+		return
+	}
+
+	fs := flag.NewFlagSet("orc.ai complete", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "config file")
+	fs.Usage = func() { fmt.Fprint(os.Stderr, completeUsage) }
+	fs.Parse(args)
+	if fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "orc.ai complete: needs a task reference")
+		fs.Usage()
+		os.Exit(2)
+	}
+
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	code, err := completeTask(cfg, fs.Arg(0), os.Stdout)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "orc.ai complete: %v\n", err)
+	}
+	os.Exit(code)
+}
+
+// completeTask finishes the ticket ref points at: it merges the ticket's
+// branch into main, checks the merged main, moves the ticket to the mailbox's
+// complete directory, and takes the worktree and the branch away. The branch
+// and the worktree are found from the ticket's id, the way every worktree is
+// cut, not from a config guess.
+//
+// Every step that can go wrong refuses rather than half-happens, and a
+// refusal removes nothing - no worktree, no branch, no move - because while
+// the merge has not landed, the branch is the only copy of the ticket's
+// changes. Only the cleanup runs after the move, so only it can fail with the
+// ticket already gone; then it names what it left behind rather than pass it
+// over in silence.
+func completeTask(cfg *OrcAiConfig, ref string, out io.Writer) (int, error) {
+	exts := cfg.Mailbox.TaskExt
+	from, err := task.Resolve(cfg.Mailbox.Blocked, ref, exts)
+	if err != nil {
+		return 1, err
+	}
+	id := task.Stem(from, exts)
+	switch {
+	case strings.HasSuffix(from, task.DraftSuffix):
+		return 1, fmt.Errorf("%s is still a draft; nothing has run, so there is nothing to complete", filepath.Base(from))
+	case strings.HasSuffix(from, task.WIPSuffix):
+		return 1, fmt.Errorf("%s is running; stop it first", id)
+	}
+
+	repo, err := repoRoot(cfg.Docker.WorkDir)
+	if err != nil {
+		return 1, err
+	}
+
+	// The branch is the work. A ticket with no branch had no run that
+	// committed anything, and there is nothing to merge - a refusal to name,
+	// not a guess about where its work might be.
+	haveBranch, err := branchExists(repo, id)
+	if err != nil {
+		return 1, err
+	}
+	if !haveBranch {
+		return 1, fmt.Errorf("ticket %s has no work to merge: branch %s does not exist; its work was never committed", id, id)
+	}
+
+	// main is merged in its own checkout, the repository's main worktree. It
+	// must be checked out there and clean: the merge writes to it, and the
+	// reset a failed check performs is a reset --hard, which would take
+	// uncommitted work in main with it.
+	checkedOut, err := git(repo, "branch", "--show-current")
+	if err != nil {
+		return 1, err
+	}
+	if checkedOut != "main" {
+		return 1, fmt.Errorf("main is not checked out in %s: that checkout is on %q; check main out there before completing", repo, checkedOut)
+	}
+	if files, err := dirtyFiles(repo); err != nil {
+		return 1, err
+	} else if len(files) > 0 {
+		return 1, fmt.Errorf("main's checkout at %s is dirty: %s; commit or discard them before completing %s", repo, strings.Join(files, ", "), id)
+	}
+
+	// The worktree is checked too, and before anything is merged: the merge
+	// brings the branch's commits into main, and the cleanup then deletes the
+	// working copy, so an uncommitted edit would be destroyed by a command
+	// that reports success.
+	wtRoot, err := worktreeRoot(cfg)
+	if err != nil {
+		return 1, err
+	}
+	wtDir := filepath.Join(wtRoot, id)
+	hasWorktree := isDir(wtDir)
+	if hasWorktree {
+		if files, err := dirtyFiles(wtDir); err != nil {
+			return 1, err
+		} else if len(files) > 0 {
+			return 1, fmt.Errorf("the worktree at %s has uncommitted changes: %s; commit or discard them before completing %s", wtDir, strings.Join(files, ", "), id)
+		}
+	}
+
+	preMerge, err := git(repo, "rev-parse", "HEAD")
+	if err != nil {
+		return 1, err
+	}
+
+	merged, mergedAt, err := mergeBranchIntoMain(repo, id, preMerge)
+	if err != nil {
+		return 1, err
+	}
+	if !merged {
+		fmt.Fprintf(out, "orc.ai complete: branch %s is already in main; no merge commit\n", id)
+	}
+
+	// The merged main is checked before the ticket moves: a merge that lands a
+	// red main is the same kind of refusal as a conflict, one step later. The
+	// reset is to the pre-merge commit - nothing has been pushed, and the
+	// branch still holds the work - and nothing else is removed.
+	if err := postMergeCheck(filepath.Join(repo, "src")); err != nil {
+		if _, rerr := gitRun(repo, "reset", "--hard", preMerge); rerr != nil {
+			return 1, fmt.Errorf("the merged main fails its checks, and resetting main to %s failed: %v; the failures were:\n%s", preMerge, rerr, err)
+		}
+		return 1, fmt.Errorf("the merged main fails its checks; main was reset to %s, nothing was removed, and the ticket stays in blocked/. The failures were:\n%s", preMerge, err)
+	}
+
+	to, err := moveTask(from, cfg.Mailbox.Complete, exts)
+	if err != nil {
+		return 1, fmt.Errorf("main is merged at %s, but the ticket could not move to %s: %v", mergedAt, cfg.Mailbox.Complete, err)
+	}
+	if merged {
+		fmt.Fprintf(out, "orc.ai complete: merged branch %s into main at %s\n", id, mergedAt)
+	}
+	fmt.Fprintf(out, "orc.ai complete: ticket %s moved to %s\n", id, to)
+
+	// The cleanup is the completion's own: the work is in main and the ticket
+	// and its logs are the record, so the working copy and the merged branch
+	// are gone with the run. The move has happened by this point, so a failure
+	// here is named - with the path it left - rather than passed over.
+	code := 0
+	if isDir(wtDir) {
+		if _, rerr := gitRun(repo, "worktree", "remove", wtDir); rerr != nil {
+			fmt.Fprintf(out, "orc.ai complete: the worktree at %s was not removed: %v; the ticket has already moved to %s\n", wtDir, rerr, to)
+			code = 1
+		} else if isDir(wtDir) {
+			fmt.Fprintf(out, "orc.ai complete: %s is still there after git worktree remove; the ticket has already moved to %s\n", wtDir, to)
+			code = 1
+		} else {
+			fmt.Fprintf(out, "orc.ai complete: worktree %s removed\n", wtDir)
+		}
+	}
+	// Forget registrations whose directories are gone - a hand-deleted tree -
+	// so the branch deletion below is not refused for a tree that is not there.
+	if _, err := gitRun(repo, "worktree", "prune"); err != nil {
+		fmt.Fprintf(out, "orc.ai complete: git worktree prune: %v\n", err)
+		code = 1
+	}
+	if _, err := gitRun(repo, "branch", "-d", id); err != nil {
+		// -d is git's own refusal for a branch that is not fully merged, which
+		// cannot happen here for a merged branch; whatever it is, it is named.
+		fmt.Fprintf(out, "orc.ai complete: branch %s was not deleted: %v; the work is in main and the ticket has moved to %s\n", id, err, to)
+		code = 1
+	} else {
+		fmt.Fprintf(out, "orc.ai complete: branch %s deleted\n", id)
+	}
+	return code, nil
+}
+
+// mergeBranchIntoMain merges branch into main in the repository's main worktree
+// with git merge --no-ff and a merge commit naming the branch, so the graph
+// shows what came in and when. It answers where main is afterwards, and
+// whether a merge commit was made at all: a branch that is already in main is
+// not merged a second time.
+//
+// A conflict is a refusal, not a half-merge: the merge is aborted, main is
+// exactly what it was, and the files that conflicted are named.
+func mergeBranchIntoMain(repo, branch, preMerge string) (bool, string, error) {
+	// exit 0 is "already in main": no second merge commit. Exit 1 is "not an
+	// ancestor": the branch has commits of its own, and the merge may run.
+	// Anything else is git unable to answer, and it is reported as one.
+	_, isAncestorErr := gitRun(repo, "merge-base", "--is-ancestor", branch, "main")
+	var exit gitExit
+	switch {
+	case isAncestorErr == nil:
+		return false, preMerge, nil
+	case errors.As(isAncestorErr, &exit) && exit.code == 1:
+	default:
+		return false, "", isAncestorErr
+	}
+
+	if _, err := gitRun(repo, "merge", "--no-ff", "-m", "Merge branch '"+branch+"'", branch); err != nil {
+		files, uerr := git(repo, "diff", "--name-only", "--diff-filter=U")
+		if uerr == nil && files != "" {
+			// A real conflict: unmerged paths exist, so a merge is in progress
+			// and the abort is what puts the checkout back.
+			if _, aerr := gitRun(repo, "merge", "--abort"); aerr != nil {
+				return false, "", fmt.Errorf("merging %s into main conflicted in %s, and the merge could not be aborted: %v", branch, files, aerr)
+			}
+			return false, "", fmt.Errorf("merging %s into main conflicted in %s; the merge was aborted, main is still at %s, and the ticket stays in blocked/", branch, files, preMerge)
+		}
+		return false, "", err
+	}
+
+	mergedAt, err := git(repo, "rev-parse", "HEAD")
+	if err != nil {
+		return false, "", err
+	}
+	return true, mergedAt, nil
+}
+
+// postMergeCheck runs the checks a merged main has to pass before the ticket
+// may move: go build, go vet, gofmt -l and go test, from the repository's src
+// directory, where the module lives. It collects every failure, because the
+// answer to a red main is the whole list, not the first line of it.
+//
+// The go commands write into the tree they check: go build leaves the main
+// package's binary in its directory. The check is responsible for what it
+// makes - whatever the tree did not have before the run is the check's, and
+// it is taken back before the answer is given, so the tree is what the merge
+// made of it and nothing else.
+func postMergeCheck(srcDir string) error {
+	if fi, err := os.Stat(srcDir); err != nil || !fi.IsDir() {
+		return fmt.Errorf("no module to check at %s", srcDir)
+	}
+
+	before, err := dirtyFiles(srcDir)
+	if err != nil {
+		return err
+	}
+
+	run := func(args ...string) (string, error) {
+		cmd := exec.Command(args[0], args[1:]...)
+		cmd.Dir = srcDir
+		raw, err := cmd.CombinedOutput()
+		out := strings.TrimSpace(string(raw))
+		if err != nil {
+			if out != "" {
+				return "", fmt.Errorf("%s: %v:\n%s", strings.Join(args, " "), err, out)
+			}
+			return "", fmt.Errorf("%s: %v", strings.Join(args, " "), err)
+		}
+		return out, nil
+	}
+
+	var failures []string
+	for _, args := range [][]string{
+		{"go", "build", "./..."},
+		{"go", "vet", "./..."},
+		{"go", "test", "./..."},
+	} {
+		if _, err := run(args...); err != nil {
+			failures = append(failures, err.Error())
+		}
+	}
+	// gofmt -l exits zero even when it names files: any file it lists is a
+	// failure, because the tree a merge lands is the tree that goes forward.
+	if files, err := run("gofmt", "-l", "."); err != nil {
+		failures = append(failures, err.Error())
+	} else if files != "" {
+		failures = append(failures, "gofmt -l: not gofmt clean: "+strings.Join(strings.Fields(files), ", "))
+	}
+	// Take the tree back to what the merge made of it: every file the checks
+	// made in it is gone. The paths are rooted at the repository, which is
+	// where the removal has to start from.
+	root, err := repoRoot(srcDir)
+	if err != nil {
+		return err
+	}
+	if now, err := dirtyFiles(srcDir); err == nil {
+		kept := make(map[string]bool, len(before))
+		for _, f := range before {
+			kept[f] = true
+		}
+		for _, f := range now {
+			if kept[f] {
+				continue
+			}
+			if rerr := os.Remove(filepath.Join(root, f)); rerr != nil {
+				failures = append(failures, "the check left "+f+" behind and it could not be removed: "+rerr.Error())
+			}
+		}
+	}
+	if len(failures) > 0 {
+		return errors.New(strings.Join(failures, "\n"))
+	}
+	return nil
+}
+
+// dirtyFiles names the files that stand in the way: status --porcelain, one
+// line per path with its two status characters. An empty list is a clean
+// tree, and the paths are what a refusal prints.
+//
+// The :/ pathspec is the point: without it, status in a subdirectory of the
+// repository shows only that subdirectory, and a refusal that misses a dirty
+// file is worse than no refusal at all. With it, the tree is whole and the
+// paths are rooted at the repository root, whatever directory the command
+// was run from.
+func dirtyFiles(dir string) ([]string, error) {
+	root, err := repoRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	out, err := gitRun(root, "status", "--porcelain", "--", ":/")
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if len(line) > 2 {
+			files = append(files, strings.TrimSpace(line[2:]))
+		}
+	}
+	return files, nil
+}

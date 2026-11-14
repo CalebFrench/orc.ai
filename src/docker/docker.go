@@ -13,8 +13,8 @@ import (
 )
 
 // The labels a run's container carries, and how any other process finds it by
-// them: RunContainer stamps them on, and RunState reads them back, so the two
-// spellings live here rather than in two files that could drift.
+// them: RunContainer stamps them on, and RunState and TaskRuns read them back,
+// so the two spellings live here rather than in two files that could drift.
 const (
 	LabelManagedBy = "managed-by"
 	LabelRun       = "ai.orc.run"
@@ -148,7 +148,7 @@ const StopGrace = 10 * time.Second
 // - and an error when the run has no container: one that has already ended
 // went with its removal, and there is nothing to stop.
 func StopRun(ctx context.Context, run string, grace time.Duration) (int64, error) {
-	items, err := listByRun(ctx, run)
+	items, err := listByLabel(ctx, LabelRun, run)
 	if err != nil {
 		return -1, err
 	}
@@ -203,7 +203,7 @@ type RunInfo struct {
 // agent and how long it ran - has to come from the task file's history, the
 // only record that survives the removal.
 func RunState(ctx context.Context, run string) (*RunInfo, error) {
-	items, err := listByRun(ctx, run)
+	items, err := listByLabel(ctx, LabelRun, run)
 	if err != nil {
 		return nil, err
 	}
@@ -220,11 +220,34 @@ func RunState(ctx context.Context, run string) (*RunInfo, error) {
 	}, nil
 }
 
-// listByRun is the label query RunState answers with: every container of one
-// run, finished ones included. Run ids are random twelve hex characters, so
-// more than one match is a collision, not a normal shape, and callers take the
-// first.
-func listByRun(ctx context.Context, run string) ([]container.Summary, error) {
+// TaskRuns answers what is running for a task: every container carrying its
+// ai.orc.task label, finished ones included. A task runs one run at a time -
+// the .wip name is one at a time - so more than one match is a container that
+// outlived the run that started it, and a caller that stops by task stops
+// every one it finds.
+func TaskRuns(ctx context.Context, task string) ([]RunInfo, error) {
+	items, err := listByLabel(ctx, LabelTask, task)
+	if err != nil {
+		return nil, err
+	}
+	infos := make([]RunInfo, len(items))
+	for i, s := range items {
+		infos[i] = RunInfo{
+			ID:      s.ID,
+			State:   string(s.State),
+			Status:  s.Status,
+			Created: s.Created,
+			Labels:  s.Labels,
+		}
+	}
+	return infos, nil
+}
+
+// listByLabel is the label query the lookups above answer with: every
+// container carrying label=value, finished ones included. Run ids are random
+// twelve hex characters, so more than one match by run is a collision, not a
+// normal shape, and callers take the first.
+func listByLabel(ctx context.Context, label, value string) ([]container.Summary, error) {
 	cli, err := client.New(client.FromEnv) // honors DOCKER_HOST etc.
 	if err != nil {
 		return nil, err
@@ -233,7 +256,7 @@ func listByRun(ctx context.Context, run string) ([]container.Summary, error) {
 
 	resp, err := cli.ContainerList(ctx, client.ContainerListOptions{
 		All:     true,
-		Filters: make(client.Filters).Add("label", LabelRun+"="+run),
+		Filters: make(client.Filters).Add("label", label+"="+value),
 	})
 	if err != nil {
 		return nil, err

@@ -177,81 +177,219 @@ func TestExtOf(t *testing.T) {
 	}
 }
 
+// writeTaskFile writes name in dir as a real task file for id: the frontmatter
+// the pipeline reads and a body, not a placeholder.
+func writeTaskFile(t *testing.T, dir, name, id string) {
+	t.Helper()
+	data, err := Encode(Header{ID: id, Agent: "human", Priority: 5}, []byte("# "+id+"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Resolve matches a ref against the task files of the directories and returns
+// every match: a full id, the file's own name, and patterns with * - nothing
+// else. One directory of real task files is the ground the table stands on.
 func TestResolve(t *testing.T) {
 	dir := t.TempDir()
-	for _, name := range []string{
-		"login-crash-11111111.md",
-		"login-crash-22222222.md",
-		"deploy-33333333.md",
-		"build-44444444.task",
-		"notes.md.draft",
-		"notes.txt",
-		"deploy.md.swp",
-		"parked-55555555.md.frozen",
-		"one-agent's-run-66666666.md",
-		"...md",
+	const (
+		longID = "task-names-allow-only-safe-characters-d2e11bf5"
+		fixA   = "fix-1a4b3c4d"
+		fixB   = "fix-2b5c6d7e"
+		deploy = "deploy-33333333"
+	)
+	for _, f := range []struct{ name, id string }{
+		{longID + ".md", longID},
+		{fixA + ".md", fixA},
+		{fixB + ".md", fixB},
+		{deploy + ".md", deploy},
 	} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("x\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeTaskFile(t, dir, f.name, f.id)
+	}
+	// Not task files for this mailbox: none of the refs below may reach them.
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 
 	tests := []struct {
 		ref     string
-		exts    []string
-		want    string // "" means expect an error
+		want    []string // task ids, in the order they must come back; "" means an error
 		wantErr string
 	}{
-		{ref: "deploy-33333333", exts: mdExt, want: "deploy-33333333.md"},
-		{ref: "deploy", exts: mdExt, want: "deploy-33333333.md"}, // by name
-		{ref: "notes", exts: mdExt, want: "notes.md.draft"},      // state suffix included
-		{ref: "login-crash-22222222", exts: mdExt, want: "login-crash-22222222.md"},
-		// Names are no longer rewritten on lookup: a ref that is not a task name
-		// or an id simply matches nothing.
-		{ref: "login crash", exts: mdExt, wantErr: "no task"},
-		{ref: "login-crash", exts: mdExt, wantErr: "ambiguous"}, // two tasks share the name
-
-		// An id minted before names were checked keeps resolving, by id and by name.
-		{ref: "one-agent's-run-66666666", exts: mdExt, want: "one-agent's-run-66666666.md"},
-		{ref: `one-agent's-run`, exts: mdExt, want: `one-agent's-run-66666666.md`},
-		{ref: "nope", exts: mdExt, wantErr: "no task"},
-		{ref: "a/b", exts: mdExt, wantErr: "not a task name"},
-
-		// A ref with nothing but dots cannot name a task: as typed it would
-		// match the ...md above, where the id would be ..
-		{ref: "..", exts: mdExt, wantErr: "no task"},
-		{ref: "...", exts: mdExt, wantErr: "no task"},
-
-		// A second extension, once configured, is findable the same way.
-		{ref: "build-44444444", exts: mdAndTask, want: "build-44444444.task"},
-		{ref: "build", exts: mdAndTask, want: "build-44444444.task"}, // by name
-		{ref: "build", exts: mdExt, wantErr: "no task"},              // not with the default list
-
-		// Foreign files are not tickets, whatever they are called.
-		{ref: "notes.txt", exts: mdAndTask, wantErr: "no task"},
-		{ref: "deploy.md.swp", exts: mdAndTask, wantErr: "no task"},
-
-		// Frozen files stay invisible, in either extension.
-		{ref: "parked-55555555", exts: mdExt, wantErr: "no task"},
+		{ref: longID, want: []string{longID}},                                  // full id
+		{ref: longID + ".md", want: []string{longID}},                          // the file's own name
+		{ref: "d2e11bf5", want: nil},                                           // the hex tail, by itself: no implicit suffix match
+		{ref: "*d2e11bf5*", want: []string{longID}},                            // hex tail, with the wildcard
+		{ref: "task-names*", want: []string{longID}},                           // prefix
+		{ref: "*safe-characters*", want: []string{longID}},                     // contains
+		{ref: "*allow-only-safe-characters-d2e11bf5*", want: []string{longID}}, // the whole id, wrapped
+		{ref: "*", want: []string{deploy, fixA, fixB, longID}},                 // every task, in filename order
+		{ref: "fix*", want: []string{fixA, fixB}},                              // two files, one pattern, stable order
+		{ref: "*nope*", want: nil},                                             // a pattern that matches nothing
+		{ref: "fix?1a4b3c4d", want: nil},                                       // ? is not a wildcard and no name has it
+		{ref: "fix[1a]4b3c4d", want: nil},                                      // [ is not a wildcard either
+		{ref: "deploy-3333", wantErr: "no task"},                               // a path separator is refused before matching
+		{ref: "..", want: nil},                                                 // nothing but dots names no task
 	}
+	tests[12] = struct {
+		ref     string
+		want    []string
+		wantErr string
+	}{ref: "deploy/33333333", wantErr: "path separator"}
 
 	for _, tt := range tests {
-		got, err := Resolve(dir, tt.ref, tt.exts)
-		switch {
-		case tt.wantErr != "":
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Errorf("Resolve(%q) = %q, %v; want error containing %q", tt.ref, got, err, tt.wantErr)
+		t.Run(tt.ref, func(t *testing.T) {
+			got, err := Resolve([]string{dir}, tt.ref, mdExt)
+			switch {
+			case tt.wantErr != "":
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Errorf("Resolve(%q) = %v, %v; want error containing %q", tt.ref, ids(got), err, tt.wantErr)
+				}
+			case err != nil:
+				t.Errorf("Resolve(%q): unexpected error: %v", tt.ref, err)
+			case !equalIDs(got, tt.want):
+				t.Errorf("Resolve(%q) = %v, want %v", tt.ref, ids(got), tt.want)
 			}
-		case err != nil:
-			t.Errorf("Resolve(%q): unexpected error: %v", tt.ref, err)
-		case filepath.Base(got) != tt.want:
-			t.Errorf("Resolve(%q) = %q, want %q", tt.ref, got, tt.want)
-		}
+		})
 	}
 }
 
-// The run id sits between the task id and .md for as long as a run is in progress,
-// and everything about the file's identity has to keep working around it.
+// ids is the match list reduced to task ids, for an error message that names
+// what came back rather than a slice of structs.
+func ids(ms []Match) []string {
+	out := make([]string, len(ms))
+	for i, m := range ms {
+		out[i] = m.ID
+	}
+	return out
+}
+
+// equalIDs says whether the matches are exactly want, in order, each from the
+// directory it was matched in.
+func equalIDs(got []Match, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range want {
+		if got[i].ID != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// The directories come back in the order the caller gave them, then by
+// filename: the order is what a refusal lists by, so it has to be stable.
+func TestResolveOrdersByDirectoryThenFilename(t *testing.T) {
+	a := t.TempDir()
+	b := t.TempDir()
+	for _, f := range []struct{ dir, id string }{
+		{a, "zeta-aaaaaaaa"}, {a, "alpha-11111111"},
+		{b, "zeta-bbbbbbbb"}, {b, "alpha-22222222"},
+	} {
+		writeTaskFile(t, f.dir, f.id+".md", f.id)
+	}
+
+	got, err := Resolve([]string{a, b}, "*", mdExt)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	want := []string{"alpha-11111111", "zeta-aaaaaaaa", "alpha-22222222", "zeta-bbbbbbbb"}
+	for i, m := range got {
+		if m.ID != want[i] {
+			t.Fatalf("match %d = %s, want %s (order: %v)", i, m.ID, want[i], ids(got))
+		}
+	}
+	for i, m := range got {
+		wantDir := a
+		if i >= 2 {
+			wantDir = b
+		}
+		if m.Dir != wantDir || filepath.Dir(m.Path) != wantDir {
+			t.Errorf("match %d: Dir = %q, want %q", i, m.Dir, wantDir)
+		}
+	}
+
+	// A directory that is not there contributes no matches and no error: a
+	// mailbox can be wiped while a command runs.
+	if got, err := Resolve([]string{a, filepath.Join(a, "gone")}, "*", mdExt); err != nil || len(got) != 2 {
+		t.Errorf("Resolve with a missing directory = %v, %v; want the two tasks of the one that is there", ids(got), err)
+	}
+}
+
+// The resolver sees the task a state name belongs to, and the task file itself
+// when it is there: a .wip or .frozen name is never a second candidate for the
+// id it is the state of, and it matches the same refs as the plain name.
+func TestResolveSeesTheTaskFileBehindAStateName(t *testing.T) {
+	dir := t.TempDir()
+	const id = "deploy-1a4b3c4d"
+	const run = "9f2c1a7b3d4e"
+	for _, name := range []string{
+		id + ".md",
+		id + "." + run + ".md.wip",  // in flight beside its task file
+		"parked-22222222.md.frozen", // frozen, the only form there is
+		"draft-33333333.md.draft",   // a draft is a candidate: send has to find it to refuse it
+	} {
+		writeTaskFile(t, dir, name, id)
+	}
+
+	for _, tt := range []struct {
+		ref  string
+		want []string
+	}{
+		{ref: id, want: []string{id}}, // the task file, not the .wip beside it
+		{ref: "*" + "1a4b3c4d" + "*", want: []string{id}},
+		{ref: "*", want: []string{id, "draft-33333333", "parked-22222222"}},
+	} {
+		got, err := Resolve([]string{dir}, tt.ref, mdExt)
+		if err != nil || !equalIDs(got, tt.want) {
+			t.Errorf("Resolve(%q) = %v, %v; want %v", tt.ref, ids(got), err, tt.want)
+		}
+	}
+
+	// The .wip path is the match's file when the .wip is all there is, which is
+	// how watch follows a task whose hex tail it was given while it runs.
+	dir2 := t.TempDir()
+	writeTaskFile(t, dir2, id+"."+run+".md.wip", id)
+	got, err := Resolve([]string{dir2}, "*"+id[8:]+"*", mdExt)
+	if err != nil || len(got) != 1 || got[0].ID != id || !strings.HasSuffix(got[0].Path, WIPSuffix) {
+		t.Errorf("Resolve on a lone .wip = %v, %v; want the task behind it", ids(got), err)
+	}
+}
+
+// Suggest is the near miss's second try: the ref wrapped in *, naming at most
+// one task, because a suggestion that names several is a question, not an
+// answer.
+func TestSuggest(t *testing.T) {
+	dir := t.TempDir()
+	const longID = "task-names-allow-only-safe-characters-d2e11bf5"
+	writeTaskFile(t, dir, longID+".md", longID)
+	writeTaskFile(t, dir, "fix-1a4b3c4d.md", "fix-1a4b3c4d")
+	writeTaskFile(t, dir, "fix-2b5c6d7e.md", "fix-2b5c6d7e")
+
+	if m, pattern, ok := Suggest([]string{dir}, "d2e11bf5", mdExt); !ok || m.ID != longID || pattern != "*d2e11bf5*" {
+		t.Errorf("Suggest(d2e11bf5) = %v, %q, %v; want the task with that hex tail and *d2e11bf5*", m, pattern, ok)
+	}
+	if m, pattern, ok := Suggest([]string{dir}, "task-names", mdExt); !ok || m.ID != longID || pattern != "*task-names*" {
+		t.Errorf("Suggest(task-names) = %v, %q, %v; want the task with that name and *task-names*", m, pattern, ok)
+	}
+	// The extension comes off before the wrapping: the id is what a pattern
+	// matches, and the .md is not part of it.
+	if m, pattern, ok := Suggest([]string{dir}, "d2e11bf5.md", mdExt); !ok || m.ID != longID || pattern != "*d2e11bf5*" {
+		t.Errorf("Suggest(d2e11bf5.md) = %v, %q, %v; want the task behind that filename, wrapped without it", m, pattern, ok)
+	}
+	for _, ref := range []string{"fix", "*", "nope", "a/b", "fix?"} {
+		if m, pattern, ok := Suggest([]string{dir}, ref, mdExt); ok {
+			t.Errorf("Suggest(%q) = %v, %q; want no suggestion", ref, m, pattern)
+		}
+	}
+}
 func TestStemAndRunFromName(t *testing.T) {
 	const id = "deploy-1a4b3c4d"
 	const run = "9f2c1a7b3d4e"

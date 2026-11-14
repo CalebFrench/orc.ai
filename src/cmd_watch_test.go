@@ -229,6 +229,66 @@ func TestWatchRefusesAnUnknownRef(t *testing.T) {
 	if code != watchExitNotFound {
 		t.Errorf("exit code = %d, want 3", code)
 	}
+	// And when a ref that would have matched exists, the refusal names it: the
+	// hex tail by itself matches nothing, and *<hex>* is the reference to try.
+	writeWatchedTask(t, cfg.Mailbox.Blocked, watchTestID, task.Header{ID: watchTestID, Agent: "human"})
+	var out2 safeBuffer
+	if _, err := watchTask(context.Background(), cfg, "1a2b3c4d", watchOptions{RunState: noDaemon}, &out2); err == nil {
+		t.Fatal("the hex tail alone matches nothing")
+	} else if !strings.Contains(err.Error(), "*1a2b3c4d* matches "+watchTestID) {
+		t.Errorf("err = %v; want the refusal to name the reference that would have matched", err)
+	}
+}
+
+// The reference can be a pattern: *<hex>* finds the running task while
+// <id>.<run>.md.wip is where the run sits, the same way the plain id does.
+func TestWatchResolvesByPattern(t *testing.T) {
+	cfg := watchTestCfg(t)
+	run, err := task.NewRunID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := task.Encode(task.Header{ID: watchTestID, Agent: "coder"}, []byte("# "+watchTestID+"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wipPath := filepath.Join(cfg.Mailbox.Active, watchTestID+"."+run+".md.wip")
+	if err := os.MkdirAll(cfg.Mailbox.Active, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wipPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// The container is alive for as long as the test lasts: the watch is found
+	// by the pattern, follows the id, and gives up on the -timeout while the
+	// run is still in flight.
+	fake := func(ctx context.Context, r string) (*docker.RunInfo, error) {
+		return &docker.RunInfo{
+			ID:     "0123456789abcdef0123456789abcdef",
+			State:  "running",
+			Labels: map[string]string{docker.LabelAgent: "coder"},
+		}, nil
+	}
+
+	var out safeBuffer
+	done := make(chan int, 1)
+	go func() {
+		code, _ := watchTask(context.Background(), cfg, "*1a2b3c4d*", watchOptions{RunState: fake, Timeout: 2 * time.Second}, &out)
+		done <- code
+	}()
+
+	select {
+	case code := <-done:
+		if code != watchExitTimeout {
+			t.Errorf("exit code = %d, want 4: the pattern must find the task and follow it, and only then time out", code)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("the watch never ended")
+	}
+	if !strings.Contains(out.String(), "watching "+watchTestID+" at "+wipPath) {
+		t.Errorf("the watch should have started from the pattern, at the .wip:\n%s", out.String())
+	}
 }
 
 // A plain task sitting in blocked with no history never started: it is a

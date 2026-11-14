@@ -25,18 +25,22 @@ const (
 	defaultTaskPrio  = 5
 )
 
+// The usage texts all say a task reference is "the task's full id, or a
+// pattern with *" - the same sentence in each, on purpose: one resolver serves
+// every command, so every command takes the same references.
 const taskUsage = `Usage:
   orc.ai task new [-config file] [-agent name] [-priority n] <name>
-  orc.ai task send [-config file] <id> <agent>
+  orc.ai task send [-config file] <ref> <agent>
   orc.ai task help
 
-new    create <id><ext>.draft in the mailbox's blocked directory and print its
-       path, where <id> is the name plus 8 random hex chars, <ext> the
-       mailbox's first task extension (default .md), and the name is one word
-       containing only [a-zA-Z0-9_-]
-send   set the task's agent, then move it into the mailbox's active directory,
-       which hands it to that agent. <id> may be the task name, its full id, or
-       its filename, as long as it is unique among the blocked tasks.
+new        create <id><ext>.draft in the mailbox's blocked directory and print
+           its path, where <id> is the name plus 8 random hex chars, <ext> the
+           mailbox's first task extension (default .md), and the name is one
+           word containing only [a-zA-Z0-9_-]
+send       set the task's agent, then move it into the mailbox's active
+           directory, which hands it to that agent. <ref> is the task's full
+           id, or a pattern with *. A pattern that matches several tasks is
+           refused, with the full id of each on its own line.
 
 Flags:
   -config path       config file, for the mailbox directories (default ./config.yaml)
@@ -45,13 +49,12 @@ Flags:
 `
 
 const approveUsage = `Usage:
-  orc.ai approve [-config file] <id> <agent>
+  orc.ai approve [-config file] <ref> <agent>
 
 Undraft a blocked task and hand it to an agent in one step: exactly a rename
-off .draft and task send one after the other, with nothing in between. <id> may
-be the task name, its full id, or its filename, as long as it is unique among
-the blocked tasks. <agent> must be a configured agent; the header is not
-consulted.
+off .draft and task send one after the other, with nothing in between. <ref> is
+the task's full id, or a pattern with *. <agent> must be a configured agent; the
+header is not consulted.
 
 Flags:
   -config path       config file, for the mailbox directories (default ./config.yaml)
@@ -122,10 +125,20 @@ func runApprove(args []string) {
 func approveTask(cfg *OrcAiConfig, ref, agent string) (string, error) {
 	ext := cfg.Mailbox.TaskExt
 
-	from, err := task.Resolve(cfg.Mailbox.Blocked, ref, ext)
+	m, err := resolveOne([]string{cfg.Mailbox.Blocked}, ref, ext)
 	if err != nil {
 		return "", err
 	}
+	// A draft is the file approve exists for, so only the other states are
+	// refused here: a wip is running, and a frozen is being edited this very
+	// moment.
+	switch {
+	case strings.HasSuffix(m.Path, task.WIPSuffix):
+		return "", fmt.Errorf("%s is running; stop it first", task.Stem(m.Path, ext))
+	case strings.HasSuffix(m.Path, task.FrozenSuffix):
+		return "", fmt.Errorf("%s is being edited; try again", task.Stem(m.Path, ext))
+	}
+	from := m.Path
 	if !strings.HasSuffix(from, task.DraftSuffix) {
 		return "", fmt.Errorf("%s is not a draft; use task send to send a ticket that is already plain", filepath.Base(from))
 	}
@@ -250,11 +263,12 @@ func taskSend(args []string) {
 	}
 
 	exts := cfg.Mailbox.TaskExt
-	from, err := task.Resolve(cfg.Mailbox.Blocked, ref, exts)
+	m, err := resolveOne([]string{cfg.Mailbox.Blocked}, ref, exts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "orc.ai task send: %v\n", err)
 		os.Exit(2)
 	}
+	from := m.Path
 	switch {
 	case strings.HasSuffix(from, task.DraftSuffix):
 		fmt.Fprintf(os.Stderr, "orc.ai task send: %s is still a draft; rename it to %s to send it\n",
@@ -262,6 +276,9 @@ func taskSend(args []string) {
 		os.Exit(2)
 	case strings.HasSuffix(from, task.WIPSuffix):
 		fmt.Fprintf(os.Stderr, "orc.ai task send: %s is running; stop it first\n", task.Stem(from, exts))
+		os.Exit(2)
+	case strings.HasSuffix(from, task.FrozenSuffix):
+		fmt.Fprintf(os.Stderr, "orc.ai task send: %s is being edited; try again\n", task.Stem(from, exts))
 		os.Exit(2)
 	}
 

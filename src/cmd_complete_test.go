@@ -101,7 +101,7 @@ func TestCompleteMergesAndCleansUp(t *testing.T) {
 	commitIn(t, wt, "add the feature")
 
 	var out bytes.Buffer
-	code, err := completeTask(cfg, "merge-me", &out) // by the task name, as every other task command resolves
+	code, err := completeTask(cfg, "merge-me*", &out) // by a pattern, the way every other task command resolves now
 	if err != nil || code != 0 {
 		t.Fatalf("completeTask: code %d, err %v; want success", code, err)
 	}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -103,9 +104,6 @@ func ExtOf(path string, exts []string) string {
 // The task directories themselves come from config (mailbox.blocked,
 // .active, .complete) and are not related to each other by path.
 
-// uniqueSuffix matches the random part that makes a generated task id unique.
-var uniqueSuffix = regexp.MustCompile(`-[0-9a-f]{8}$`)
-
 // runPart matches the run id a name in progress carries between the task id and
 // .md. Run ids are 12 random hex characters, so one run id is unique for good and
 // no counter is needed: history entries, log filenames, container labels and the
@@ -182,63 +180,150 @@ func Stem(path string, exts []string) string {
 	return strings.TrimSuffix(base, runPart.FindString(base))
 }
 
-// Resolve finds the file in dir that ref points at. A ref matches the whole
-// task id, or the task name - the task id without its uniqueness suffix - when
-// only one file there shares that name. It does not look in subdirectories, and
-// it sees only task files: a name that carries none of the extensions exts is
-// not a ticket to point at, whatever else sits in the directory.
+// Match is one task file a reference resolved to: the file, the directory it
+// came from, and the task id it stands for. Commands act on the path and take
+// everything about the task's identity from the id.
+type Match struct {
+	Dir  string
+	Path string
+	ID   string
+}
+
+// Resolve matches ref against the task files of directories, in the order they
+// are given, and returns every match in a stable order - the directories in the
+// order given, and within one, by filename. It does not look in
+// subdirectories, and it sees only task files: a name that carries none of the
+// extensions exts is not a ticket to point at, whatever else sits in the
+// directory. The caller decides what zero matches and several matches mean; the
+// resolver only reports.
 //
-// Frozen files are invisible: that name means someone is mid-edit, so it is not
-// yet a task anyone may pick up, and offering it would hand a caller a file that
-// is about to change name.
-func Resolve(dir, ref string, exts []string) (string, error) {
-	// Reject paths before Stem, which would silently take the basename.
+// A ref with no * matches the whole task id - as in deploy-1a4b3c4d - or the
+// file's own name - as in deploy-1a4b3c4d.md - and nothing else: not a prefix,
+// not the id without its uniqueness suffix. Matching the name implicitly is how
+// one command came to accept a reference another refused, so it is gone; * is
+// what finds a task by name now.
+//
+// * is the only wildcard and may appear anywhere: *1a4b3c4d* by hex tail,
+// deploy* by prefix, *-1a4b3c4d* by both, and * alone matches every task. A ref
+// that carries a ?, [ or ] matches nothing: a task name cannot contain those,
+// so the only file such a ref could point at is one nobody else can name. A ref
+// with a path separator is refused before any matching, since it would leave
+// the mailbox.
+//
+// The match is against the task id a file stands for, so a file in flight as
+// <task id>.<run id>.md.wip matches the same refs as its plain name. One id in
+// one directory is one match: where a task wears a .frozen or .wip name at the
+// same moment as its task file, the state name is not a second candidate - the
+// resolver sees the task file. A directory that is not there contributes no
+// matches and no error: a mailbox can be wiped while the commands run.
+func Resolve(directories []string, ref string, exts []string) ([]Match, error) {
+	// Reject paths before matching: a separator would take the ref out of the
+	// mailbox, and there is no task to point at with it.
 	if strings.ContainsAny(ref, `/\`) {
-		return "", fmt.Errorf("no task matches %q: not a task name", ref)
+		return nil, fmt.Errorf("no task matches %q: a path separator leaves the mailbox", ref)
 	}
-	// The ref is matched as typed, whole id or name: this is a lookup, and ids
-	// minted before names were checked keep resolving, so nothing is rewritten
-	// here. A ref that names no file simply matches nothing.
-	want := Stem(ref, exts)
 	// A ref with nothing but dots in it cannot name a task: as typed it would
 	// match a hand-dropped file called ...md, where the id would be .. and the
-	// branch name git would not accept.
-	if want == "" || strings.Trim(want, ".") == "" {
-		return "", fmt.Errorf("no task matches %q", ref)
+	// branch name git would not accept. A ref carrying a character a task name
+	// cannot have matches nothing, as the matching below would already give.
+	if ref == "" || strings.Trim(ref, ".") == "" || strings.ContainsAny(ref, `?[]`) {
+		return nil, nil
 	}
 
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return "", fmt.Errorf("%s: %w", dir, err)
+	var pattern *regexp.Regexp
+	if strings.Contains(ref, "*") {
+		pattern = refPattern(ref)
 	}
 
-	var exact, byName []string
-	for _, entry := range entries {
-		if entry.IsDir() || strings.HasSuffix(entry.Name(), FrozenSuffix) {
-			continue
+	var matches []Match
+	for _, dir := range directories {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue // not a directory right now: no tasks in it to match
 		}
-		if !IsTask(entry.Name(), exts) {
-			continue // not a task file for this mailbox; nothing to resolve to
-		}
-		path := filepath.Join(dir, entry.Name())
-		stem := Stem(entry.Name(), exts)
+		// One candidate per id: perDir keeps the best name a matched id wears
+		// in this directory, so a state name cannot stand beside its task file.
+		perDir := map[string]Match{}
+		for _, entry := range entries {
+			if entry.IsDir() || !IsTask(entry.Name(), exts) {
+				continue // not a task file for this mailbox; nothing to resolve to
+			}
+			id := Stem(entry.Name(), exts)
+			if pattern != nil {
+				if !pattern.MatchString(id) {
+					continue
+				}
+			} else if id != ref && entry.Name() != ref {
+				continue // whole id or the file's own name, and nothing else
+			}
 
-		switch {
-		case stem == want:
-			exact = append(exact, path)
-		case uniqueSuffix.MatchString(stem) && strings.TrimSuffix(stem, uniqueSuffix.FindString(stem)) == want:
-			byName = append(byName, path)
+			if m, seen := perDir[id]; seen && formRank(entry.Name(), exts) >= formRank(m.Path, exts) {
+				continue // the task file already stands for this id here
+			}
+			perDir[id] = Match{Dir: dir, Path: filepath.Join(dir, entry.Name()), ID: id}
+		}
+
+		// By filename, the way ReadDir listed it: the stable order the
+		// commands' refusals are listed in.
+		dirMatches := make([]Match, 0, len(perDir))
+		for _, m := range perDir {
+			dirMatches = append(dirMatches, m)
+		}
+		sort.Slice(dirMatches, func(i, j int) bool { return dirMatches[i].Path < dirMatches[j].Path })
+		matches = append(matches, dirMatches...)
+	}
+	return matches, nil
+}
+
+// refPattern is a ref with * turned into an anchored regexp over a task id: the
+// * may sit anywhere and matches anything, and the rest of the ref is literal.
+func refPattern(ref string) *regexp.Regexp {
+	parts := strings.Split(ref, "*")
+	for i, p := range parts {
+		parts[i] = regexp.QuoteMeta(p)
+	}
+	return regexp.MustCompile("^" + strings.Join(parts, ".*") + "$")
+}
+
+// formRank orders the names one task can wear in a directory: the task file
+// itself first, then the states a file passes through, oldest meaning last. It
+// is how Resolve keeps the task file as the candidate for an id rather than a
+// state name it wears at the same moment.
+func formRank(name string, exts []string) int {
+	switch {
+	case Plain(name, exts):
+		return 0
+	case strings.HasSuffix(name, DraftSuffix):
+		return 1
+	case strings.HasSuffix(name, WIPSuffix):
+		return 2
+	case strings.HasSuffix(name, FrozenSuffix):
+		return 3
+	}
+	return 4 // a run's output rather than a task: last resort
+}
+
+// Suggest is what a no-match names: the ref wrapped in * - *<ref>* - matched
+// against the same directories, which is the reference that would have found
+// the task a near miss meant. A ref with a task extension on it is wrapped
+// with it stripped as well: the id is what the pattern matches, and the
+// extension is not part of it. It offers at most one task, because a
+// suggestion that names several is a question rather than an answer, and a ref
+// that is already a pattern has nothing left to wrap. The answer names the
+// task the pattern matched and the pattern itself, so the caller can say both.
+func Suggest(directories []string, ref string, exts []string) (Match, string, bool) {
+	if ref == "" || strings.ContainsAny(ref, `/*\?[]`) {
+		return Match{}, "", false
+	}
+	candidates := []string{"*" + ref + "*"}
+	if ext := ExtOf(ref, exts); ext != "" {
+		candidates = append(candidates, "*"+strings.TrimSuffix(ref, ext)+"*")
+	}
+	for _, c := range candidates {
+		matches, err := Resolve(directories, c, exts)
+		if err == nil && len(matches) == 1 {
+			return matches[0], c, true
 		}
 	}
-
-	for _, matches := range [][]string{exact, byName} {
-		switch len(matches) {
-		case 1:
-			return matches[0], nil
-		case 0:
-		default:
-			return "", fmt.Errorf("%q is ambiguous:\n  %s", ref, strings.Join(matches, "\n  "))
-		}
-	}
-	return "", fmt.Errorf("no task in %s matches %q", dir, ref)
+	return Match{}, "", false
 }

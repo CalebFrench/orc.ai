@@ -21,11 +21,13 @@ const usage = `orc.ai - an MCP server driving a pi agent in a container
 Usage:
   orc.ai [flags]              serve the MCP server (default)
   orc.ai task new <name>      create a task draft
-  orc.ai task send <id> <who> hand a task to an agent
-  orc.ai approve <id> <who>   undraft a task and hand it to an agent
+  orc.ai task send <ref> <who> hand a task to an agent
+  orc.ai approve <ref> <who>   undraft a task and hand it to an agent
   orc.ai complete <id>        merge a finished task's branch and move the ticket on
   orc.ai watch <ref>          follow one task until it is no longer in flight
   orc.ai help                 print this message
+
+Every <ref> is the task's full id, or a pattern with *.
 
 Flags:
   -config path           config file (default: ./config.yaml)

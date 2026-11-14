@@ -369,14 +369,17 @@ func TestApproveTask(t *testing.T) {
 		}
 	})
 
-	t.Run("the reference resolves by name, as every other task command does", func(t *testing.T) {
+	t.Run("the reference resolves by pattern, as every other task command does", func(t *testing.T) {
 		cfg := setUp(t)
 		newDraft(t, cfg)
 
-		// By the name as it sits on disk: the ref is matched as typed, so the
-		// space in the heading's "fix backup" is not a reference anyone can type.
-		if _, err := approveTask(cfg, "fix-backup", "planner"); err != nil {
-			t.Fatalf("approveTask by task name: %v", err)
+		// The name alone no longer matches anything: * is what finds a task by
+		// name now, and the pattern says exactly the same in every command.
+		if _, err := approveTask(cfg, "fix-backup", "planner"); err == nil {
+			t.Fatal("the name without its hex suffix must match nothing")
+		}
+		if _, err := approveTask(cfg, "fix-backup*", "planner"); err != nil {
+			t.Fatalf("approveTask by pattern: %v", err)
 		}
 		if _, err := os.Stat(filepath.Join(cfg.Mailbox.Active, id+".md")); err != nil {
 			t.Errorf("published file missing: %v", err)
@@ -455,7 +458,7 @@ func TestApproveTask(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		_, err := approveTask(cfg, "carry-on", "planner")
+		_, err := approveTask(cfg, "*carry-on*", "planner")
 		if err == nil {
 			t.Fatal("a ticket whose id and name disagree should be refused")
 		}

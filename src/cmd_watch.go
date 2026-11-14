@@ -43,8 +43,7 @@ Follow one task through the mailbox until it is no longer in flight: which
 run it is, that it started, that it is still going, and how it ended. A task
 already finished prints its last run and returns.
 
-  <ref>  the task name, its full id, or its filename, as long as it is unique
-         in the mailbox
+  <ref>  the task's full id, or a pattern with *
 
 Exit codes:
   0    the run finished with exit 0
@@ -141,14 +140,14 @@ func watchTask(ctx context.Context, cfg *OrcAiConfig, ref string, opts watchOpti
 	// The reference resolves where the task happens to be; the id is what the
 	// follow keeps using, because the file keeps changing name under it between
 	// the directories and their state suffixes.
-	id, path, err := resolveRef(cfg.Mailbox.Active, cfg.Mailbox.Blocked, ref, cfg.Mailbox.TaskExt)
+	m, err := resolveOne([]string{cfg.Mailbox.Active, cfg.Mailbox.Blocked}, ref, cfg.Mailbox.TaskExt)
 	if err != nil {
 		return watchExitNotFound, err
 	}
 
 	w := &watcher{
 		cfg:        cfg,
-		id:         id,
+		id:         m.ID,
 		out:        out,
 		now:        opts.Now,
 		runState:   opts.RunState,
@@ -157,14 +156,14 @@ func watchTask(ctx context.Context, cfg *OrcAiConfig, ref string, opts watchOpti
 		started:    opts.Now(),
 		watchedDir: map[string]bool{},
 	}
-	w.say("watching %s at %s", w.id, path)
+	w.say("watching %s at %s", w.id, m.Path)
 
 	// A task already out of the active directory is already done: the last
 	// entry of its history is the answer, and there is nothing to wait for.
-	if filepath.Dir(path) == cfg.Mailbox.Blocked && !strings.HasSuffix(path, task.WIPSuffix) {
-		header, err := readTaskHeader(path)
+	if filepath.Dir(m.Path) == cfg.Mailbox.Blocked && !strings.HasSuffix(m.Path, task.WIPSuffix) {
+		header, err := readTaskHeader(m.Path)
 		if err != nil {
-			return watchExitNotFound, fmt.Errorf("%s: %v", path, err)
+			return watchExitNotFound, fmt.Errorf("%s: %v", m.Path, err)
 		}
 		if entry, ok := lastEntry(header.History); ok {
 			code, _ := w.finish(entry)
@@ -447,22 +446,6 @@ func (w *watcher) heartbeat(taskPath string) {
 	}
 	w.lastBeat = w.now()
 	w.say("%s: %s elapsed, run %s: %s", w.id, w.now().Sub(w.started).Round(time.Second), w.runID, line)
-}
-
-// resolveRef finds the task file in the active directory first and the blocked
-// one second, and answers with the id it stands for. A ref is the task's name
-// or its full id, as task.Resolve accepts it - the same reference `task send`
-// takes - not an arbitrary prefix.
-func resolveRef(activeDir, blockedDir, ref string, exts []string) (id, path string, err error) {
-	var errs []string
-	for _, dir := range []string{activeDir, blockedDir} {
-		p, err := task.Resolve(dir, ref, exts)
-		if err == nil {
-			return task.Stem(p, exts), p, nil
-		}
-		errs = append(errs, err.Error())
-	}
-	return "", "", fmt.Errorf("no task matches %q: %s", ref, strings.Join(errs, "; "))
 }
 
 // taskFileIn is the task file named by id in dir, in whatever state it is in -

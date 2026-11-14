@@ -160,28 +160,55 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	// number of times. The run is over when it has submitted, when the nudges are
 	// spent, or when the prompt was refused - and then stdin is closed, which is how
 	// pi is told nothing more is coming.
+	//
+	// How the run ended is what the verdict writes down, and the two ways that are
+	// not a submission are told apart here: the nudges spent, or the prompt
+	// refused, is the supervisor ending the run, and it is recorded as a stop; a
+	// nudge write that fails is the container gone while the loop is still in it -
+	// the run was stopped from outside, a cancel - and it is recorded as such. A
+	// run a person stopped on purpose must not carry the
+	// ended-without-submitting entry, so the reason the nudge went unsent is what
+	// comes back, not only whether it was sent.
 	nudges := 0
-	nudge := func() bool {
+	endedByUs := false
+	type nudgeOutcome int
+	const (
+		nudgeAsked  nudgeOutcome = iota // a nudge went out: the run is not over
+		nudgeSpent                      // the nudges are spent, or the run submitted: the supervisor ends it
+		nudgeFailed                     // the write failed: the container is gone, the run was stopped
+	)
+	nudge := func() nudgeOutcome {
 		if submissions.has(run) || nudges >= agent.NudgeCount() {
-			return false
+			return nudgeSpent
 		}
 		nudges++
 		cmd, err := promptCommand(fmt.Sprintf("%s-nudge-%d", run, nudges), nudgePrompt)
 		if err != nil {
 			log.Printf("agent[%s]: %v", id, err)
-			return false
+			return nudgeSpent
 		}
 		log.Printf("agent[%s]: run %s stopped without submitting; nudge %d of %d",
 			id, run, nudges, agent.NudgeCount())
 		if _, err := stdinW.Write(cmd); err != nil {
+			// The write failed, so the container is gone: the run was stopped while
+			// the loop was still in it. The failure is not a stop the supervisor
+			// made, and it is what the verdict reads as a cancel.
 			log.Printf("agent[%s]: nudge: %v", id, err)
-			return false
+			return nudgeFailed
 		}
-		return true
+		return nudgeAsked
 	}
 	onRunOver := func(settled bool) {
-		if settled && nudge() {
-			return // it is being asked to finish: the run is not over
+		if settled {
+			switch nudge() {
+			case nudgeAsked:
+				return // it is being asked to finish: the run is not over
+			case nudgeSpent:
+				endedByUs = true // the nudges are spent, or the run submitted: the run ends on its own terms
+			}
+			// nudgeFailed: the container is gone and the run was stopped from outside
+		} else {
+			endedByUs = true // the prompt was refused: no run started
 		}
 		closeNow()
 	}
@@ -232,6 +259,12 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	log.Printf("agent[%s]: running %s on a %d byte prompt (%s)", id, agent.Name, len(prompt), dest)
 	start := time.Now()
 	code, err := runContainer(ctx, spec, pw, os.Stderr)
+	// The container is gone: the protocol's orderly shutdown goes now. A nudge
+	// whose write is still out cannot block on a pipe nothing reads - it fails
+	// instead, which is what the verdict reads as a cancel - and the run cannot
+	// be left frozen behind a nudge that arrives after the kill. Whatever else
+	// closed stdin first, the once makes this a no-op.
+	closeNow()
 	pw.Close() // EOF for the renderer, whatever happened to the container
 	<-done
 
@@ -253,8 +286,14 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	// A run that never submitted is a failure whatever the exit code says. A run
 	// that talked and never filed exits 0, which is exactly how a lost run comes to
 	// look like a finished one, so the task is told in the place a person reads.
+	// A run that was stopped from outside - a cancel - is not a run that merely
+	// stopped: the entry it gets says so, beside the timeout one, and the same
+	// way the run's own completion path always writes, so a cancel is not a
+	// second way a run ends and the ticket cannot be left frozen behind it.
+	cancelled := !submissions.has(run) && !timedOut && !endedByUs
 	if !submissions.has(run) {
-		if timedOut {
+		switch {
+		case timedOut:
 			// The timeout entry stands in for the one a run that merely stopped would
 			// get: the run was killed, and the entry says why, with the heading naming
 			// the writer so nobody reads it as something the agent said.
@@ -264,7 +303,18 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 				log.Printf("agent[%s]: %v", id, err)
 			}
 			log.Printf("agent[%s]: run %s timed out after %s", id, run, timeout)
-		} else {
+		case cancelled:
+			// The container is gone with the run still in flight, and the supervisor
+			// never ended the run: it was stopped from outside, a cancel. The entry
+			// is the cancel's, with the heading naming the writer so nobody reads it
+			// as something the agent said - or as a run that merely stopped.
+			entry := fmt.Sprintf("Cancelled: the container was stopped from outside the run - SIGTERM, and, still running, killed %s later - so the exit code the history records is the stop's rather than an answer. The ticket is back in the blocked directory for a person to read it and send the run again.\n\nAgent: %s\nRun: %s\nLog: %s",
+				docker.StopGrace, agent.Name, run, dest)
+			if err := appendResults(taskPath, cancelAuthor, run, entry); err != nil {
+				log.Printf("agent[%s]: %v", id, err)
+			}
+			log.Printf("agent[%s]: run %s was cancelled: the container was stopped from outside the run", id, run)
+		default:
 			entry := fmt.Sprintf("Stopped without calling SubmitResults, after %d nudge(s), so nothing it did reached the user. The run is recorded as a failure.\n\nIts log: %s",
 				nudges, dest)
 			if err := appendResults(taskPath, nudgeAuthor, run, entry); err != nil {
@@ -288,7 +338,9 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	// started or was killed at shutdown still lands as a failed attempt, with the
 	// code Docker gave us, so the file shows the work was tried; a run that
 	// outlived its deadline lands the same way, with the deadline that stopped it
-	// recorded so a person reading the entry sees why the code is the kill's.
+	// recorded so a person reading the entry sees why the code is the kill's; and
+	// a cancelled run the same way again, with the cancel marked so the code -
+	// the stop's, whatever it was - is not read as an answer.
 	entry := task.HistoryEntry{
 		Run:   run,
 		Agent: agent.Name,
@@ -298,6 +350,9 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	}
 	if timedOut {
 		entry.Timeout = timeout
+	}
+	if cancelled {
+		entry.Cancelled = true
 	}
 	if err := recordHistory(frozen, entry); err != nil {
 		// The run happened whether or not the record can be written, so publish the
@@ -597,6 +652,12 @@ const nudgeAuthor = "orc.ai"
 // supervisor's name with the reason, so the entry is told apart from an
 // agent's own submission - and from a run that merely stopped - at a glance.
 const timeoutAuthor = "orc.ai (timeout)"
+
+// cancelAuthor is the heading a cancelled run's entry is filed under: the
+// supervisor's name with the reason, the way the timeout entry is filed, so a
+// run a person stopped on purpose reads as a cancel at a glance and not as
+// something the agent said - or as a run that merely stopped.
+const cancelAuthor = "orc.ai (cancel)"
 
 // promptCommand is the one command a run sends pi: the prompt, framed as one
 // JSON object terminated by LF, carrying the run id as its id. pi answers it

@@ -113,3 +113,45 @@ func TestNewTicketBody(t *testing.T) {
 		t.Errorf("template referenced a missing field:\n%s", s)
 	}
 }
+
+// A cancelled run is recorded the way a timed-out one is: the field survives
+// the file, so a watch that reads the history after the container is gone
+// still says cancelled rather than finished.
+func TestEncodeRoundTripCancelled(t *testing.T) {
+	start := time.Date(2026, 11, 6, 0, 14, 3, 0, time.UTC)
+	end := time.Date(2026, 11, 6, 0, 15, 5, 0, time.UTC)
+
+	in := Header{
+		ID: "cancel-me-1a2b3c4d", Agent: "coder", Priority: 5,
+		History: []HistoryEntry{
+			{Agent: "planner", Start: start, End: end, Exit: 0},
+			{Agent: "coder", Start: end, End: end.Add(7 * time.Minute), Exit: 137, Cancelled: true},
+		},
+	}
+
+	data, err := Encode(in, []byte("body\n"))
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	s := string(data)
+	if !strings.Contains(s, "cancelled: true") {
+		t.Errorf("the cancelled entry should carry cancelled: true:\n%s", s)
+	}
+	if n := strings.Count(s, "cancelled"); n != 1 {
+		t.Errorf("cancelled appears %d times, want 1 - the plain entry must not claim it:\n%s", n, s)
+	}
+
+	got, _ := decodeForTest(t, data)
+	if len(got.History) != 2 {
+		t.Fatalf("history = %+v, want 2 entries", got.History)
+	}
+	if !got.History[1].Cancelled {
+		t.Errorf("history[1].Cancelled = false, want true")
+	}
+	if got.History[0].Cancelled {
+		t.Errorf("history[0].Cancelled = true, want false")
+	}
+	if got.History[1].Exit != 137 {
+		t.Errorf("history[1].Exit = %d, want 137", got.History[1].Exit)
+	}
+}

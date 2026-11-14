@@ -87,5 +87,5 @@ func TestRunContainerLabels(t *testing.T) {
 // runContainers is the query a process with no state of its own makes: the
 // containers of one run, finished ones included, found by label alone.
 func runContainers(ctx context.Context, run string) ([]container.Summary, error) {
-	return listByRun(ctx, run)
+	return listByLabel(ctx, LabelRun, run)
 }

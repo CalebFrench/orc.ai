@@ -1,19 +1,24 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/CalebFrench/docker"
 	"github.com/CalebFrench/task"
 )
 
@@ -31,6 +36,7 @@ const (
 const taskUsage = `Usage:
   orc.ai task new [-config file] [-agent name] [-priority n] <name>
   orc.ai task send [-config file] <ref> <agent>
+  orc.ai task cancel [-config file] <ref>
   orc.ai task help
 
 new        create <id><ext>.draft in the mailbox's blocked directory and print
@@ -41,6 +47,15 @@ send       set the task's agent, then move it into the mailbox's active
            directory, which hands it to that agent. <ref> is the task's full
            id, or a pattern with *. A pattern that matches several tasks is
            refused, with the full id of each on its own line.
+cancel     stop the run for <ref>, the way a timeout stops one: SIGTERM to the
+           container, and, still running, killed after the grace. The run
+           records itself as cancelled and the ticket comes back to the blocked
+           directory. A task with no running container is reported as such and
+           nothing is changed. <ref> is the task's full id, or a pattern with
+           *.
+
+Exit codes for cancel: 0 one or more containers were stopped, 1 nothing was
+running for the task (said so, nothing changed), 2 usage.
 
 Flags:
   -config path       config file, for the mailbox directories (default ./config.yaml)
@@ -75,6 +90,8 @@ func runTask(args []string) {
 		taskNew(rest)
 	case "send":
 		taskSend(rest)
+	case "cancel":
+		taskCancel(rest)
 	default:
 		fmt.Fprintf(os.Stderr, "orc.ai task: unknown command %q\n\n", cmd)
 		fmt.Fprint(os.Stderr, taskUsage)
@@ -401,4 +418,111 @@ func writeTaskDraft(cfg *OrcAiConfig, id, name, agent string, priority int) (str
 		return "", err
 	}
 	return path, nil
+}
+
+// listTaskRuns is how a cancel finds a task's containers: docker.TaskRuns is
+// the answer - every container carrying the task's ai.orc.task label - and a
+// test supplies its own so no daemon is needed.
+var listTaskRuns = docker.TaskRuns
+
+// taskCancel is the "task cancel" subcommand: what a person does by hand -
+// find the task's container by its label and stop it - from the command
+// line. The stop is the one a run's own timeout uses, so a cancel and a
+// timeout leave the same shape behind: the container is gone, the run
+// records itself as cancelled in the history, and the ticket is back in the
+// blocked directory. What a cancel adds is that a person asked for it, and
+// the line it prints says who stopped what, with the signal.
+func taskCancel(args []string) {
+	fs := flag.NewFlagSet("orc.ai task cancel", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "config file")
+	fs.Usage = func() { fmt.Fprint(os.Stderr, taskUsage) }
+	fs.Parse(args)
+
+	if fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "orc.ai task cancel: needs a task reference")
+		fs.Usage()
+		os.Exit(2)
+	}
+	ref := fs.Arg(0)
+
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Ctrl-C ends the command the way it ends the watch. A stop already asked
+	// for keeps running in the daemon that received it, so the container is
+	// still stopped even when the command goes first.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	code, err := cancelTask(ctx, cfg, ref, os.Stdout)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "orc.ai task cancel: %v\n", err)
+	}
+	os.Exit(code)
+}
+
+// cancelTask stops the run the ref points at. The container is found by its
+// ai.orc.task label - the same query the second server and the watch use -
+// and stopped with the stop the run's own timeout uses: SIGTERM, then a
+// kill after the grace. It writes nothing itself: the run's own completion
+// path records the attempt and hands the ticket back, so a cancel is not a
+// second way a run ends, and the ticket cannot be left frozen behind it.
+//
+// The exit code is 0 when a container was stopped and 1 when none was found,
+// with the answer said rather than a success implied: a task with no
+// container is queued, or a run that has ended has already gone with its
+// removal, and a script that branches on the cancel needs to tell the two
+// apart from a stopped one.
+func cancelTask(ctx context.Context, cfg *OrcAiConfig, ref string, out io.Writer) (int, error) {
+	m, err := resolveOne([]string{cfg.Mailbox.Active, cfg.Mailbox.Blocked}, ref, cfg.Mailbox.TaskExt)
+	if err != nil {
+		return 1, err
+	}
+	id, path := m.ID, m.Path
+
+	runs, err := listTaskRuns(ctx, id)
+	if err != nil {
+		return 1, fmt.Errorf("cannot ask the daemon for %s's containers: %v", id, err)
+	}
+	if len(runs) == 0 {
+		// Nothing is running. Say what the file says the task is, the way the
+		// watch says it, rather than a bare "no container".
+		switch {
+		case strings.HasSuffix(path, task.WIPSuffix):
+			run := task.RunFromName(path, cfg.Mailbox.TaskExt)
+			fmt.Fprintf(out, "%s: nothing to cancel: run %s has no container; it just ended, or its server died\n", id, run)
+		case filepath.Dir(path) == cfg.Mailbox.Active:
+			fmt.Fprintf(out, "%s: nothing to cancel: queued, no run yet\n", id)
+		default:
+			fmt.Fprintf(out, "%s: nothing to cancel: no container carries the task's label\n", id)
+		}
+		return 1, nil
+	}
+
+	// More than one match is a container that outlived the run that started
+	// it: stop every one of them, the way the timeout's stop does for the
+	// run it owns.
+	stopped := 0
+	for _, r := range runs {
+		run := r.Labels[docker.LabelRun]
+		if run == "" {
+			fmt.Fprintf(out, "%s: container %s has no run label; skipping\n", id, shortID(r.ID))
+			continue
+		}
+		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*docker.StopGrace)
+		code, stopErr := stopRun(stopCtx, run, docker.StopGrace)
+		stopCancel()
+		if stopErr != nil {
+			fmt.Fprintf(os.Stderr, "orc.ai task cancel: %s: run %s: %v\n", id, run, stopErr)
+			continue
+		}
+		stopped++
+		fmt.Fprintf(out, "%s: run %s cancelled: SIGTERM, killed after %s if still running; exit %d\n", id, run, docker.StopGrace, code)
+	}
+	if stopped == 0 {
+		return 1, fmt.Errorf("%s: no container was stopped", id)
+	}
+	return 0, nil
 }

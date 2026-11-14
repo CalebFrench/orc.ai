@@ -73,6 +73,13 @@ type HistoryEntry struct {
 	// however it ended. With it set, the exit is the kill's rather than an answer,
 	// and the body's entry under the run's heading explains why.
 	Timeout time.Duration `yaml:"timeout,omitempty"`
+
+	// Cancelled is set when the run was stopped from outside it - a task cancel
+	// on its container, SIGTERM and, still running, a kill - rather than ending
+	// on its own, timing out, or being nudged to a stop. With it set, the exit
+	// is the stop's rather than an answer, and the body's entry under the run's
+	// heading says it was a cancel.
+	Cancelled bool `yaml:"cancelled,omitempty"`
 }
 
 // MarshalYAML writes an attempt in flow style, so history is one entry per
@@ -109,6 +116,9 @@ func (e HistoryEntry) MarshalYAML() (any, error) {
 	}
 	if e.Timeout > 0 {
 		content = append(content, node("timeout", "!!str"), node(e.Timeout.String(), "!!str"))
+	}
+	if e.Cancelled {
+		content = append(content, node("cancelled", ""), node("true", "!!bool"))
 	}
 	if e.Run != "" {
 		content = append([]*yaml.Node{node("run", ""), node(e.Run, "")}, content...)

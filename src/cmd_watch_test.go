@@ -186,6 +186,40 @@ func TestWatchSaysTimedOutRatherThanFinished(t *testing.T) {
 	}
 }
 
+// A run a person stopped is reported as cancelled, with the signal named on
+// the state line - not as finished, which would read the stop's exit code as
+// an answer.
+func TestWatchSaysCancelledRatherThanFinished(t *testing.T) {
+	cfg := watchTestCfg(t)
+	run, err := task.NewRunID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := runWithHistory(t, run, 137)
+	entry.Cancelled = true
+	writeWatchedTask(t, cfg.Mailbox.Blocked, watchTestID, task.Header{
+		ID:      watchTestID,
+		Agent:   "human",
+		History: []task.HistoryEntry{entry},
+	})
+
+	var out safeBuffer
+	code, err := watchTask(context.Background(), cfg, watchTestID, watchOptions{RunState: noDaemon}, &out)
+	if err != nil {
+		t.Fatalf("watchTask: %v", err)
+	}
+	if code != watchExitFailed {
+		t.Errorf("exit code = %d, want 1: the run was stopped, not finished\noutput:\n%s", code, out.String())
+	}
+	s := out.String()
+	if !strings.Contains(s, "run "+run+" cancelled with SIGTERM: exit 137 in 2m0s") {
+		t.Errorf("the state line does not say the run was cancelled with the signal:\n%s", s)
+	}
+	if strings.Contains(s, "finished:") {
+		t.Errorf("a cancelled run is not reported as finished:\n%s", s)
+	}
+}
+
 // A queued task - plain in active, no run yet - says so and keeps waiting
 // until the watch is interrupted.
 func TestWatchWaitsOnAQueuedTask(t *testing.T) {

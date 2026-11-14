@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -63,6 +64,16 @@ var errCrossDevice = syscall.EXDEV
 // being worked on, not running; the .wip suffix appears at the publish and
 // nowhere else.
 //
+// A task whose frontmatter names a depends-on is held by it: while any of
+// the ids its references resolve to is not in the complete directory, it is
+// not claimed - it stays in the active directory bare, holds no slot, blocks
+// nothing and costs no container, and the log says which dependencies it is
+// waiting on, once for each change of the set rather than on every scan. A
+// reference that matches nothing holds it to no one. A self-dependency, or a
+// cycle in the graph a walk of the references reaches, is refused - the
+// whole loop named, and the ticket moved to the blocked directory for a
+// person to break, the way an agent the config does not have is.
+//
 // The run itself runs on its own goroutine, because the poll has to keep
 // ticking while it takes minutes; that goroutine is the run, not a waiter - it
 // holds its slot from the moment the file is published until the run is over,
@@ -82,6 +93,7 @@ func serveMailbox(ctx context.Context, cfg *OrcAiConfig, root string, submission
 	for name, spec := range cfg.Agents {
 		perAgent[name] = make(chan struct{}, max(spec.Max, 1))
 	}
+	waits := newWaitLog()
 
 	tick := time.NewTicker(cfg.Mailbox.Poll)
 	defer tick.Stop()
@@ -96,7 +108,7 @@ func serveMailbox(ctx context.Context, cfg *OrcAiConfig, root string, submission
 			if !slotFree(perAgent) {
 				continue
 			}
-			nextTick(ctx, cfg, root, perAgent, submissions)
+			nextTick(ctx, cfg, root, perAgent, submissions, waits)
 		}
 	}
 }
@@ -209,11 +221,14 @@ func settledPriority(p int) int {
 }
 
 // nextTick does one pass over the active directory: it walks the eligible
-// tasks in order and starts the first whose agent has a slot free, leaving
-// the rest where they are. A task whose agent is at its max is read to learn
-// that, and touched for nothing else; a task that cannot be resolved at all is
-// refused, because nothing else will ever decide it.
-func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, perAgent map[string]chan struct{}, submissions *submissions) {
+// tasks in order and starts the first whose agent has a slot free and whose
+// depends-on are all finished, leaving the rest where they are. A task whose
+// agent is at its max is read to learn that, and touched for nothing else; a
+// task whose dependencies are not finished waits, bare and logged once per
+// change of the set it waits on; a task that cannot be resolved at all, or
+// that depends on itself or on a cycle, is refused, because nothing else will
+// ever decide it.
+func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, perAgent map[string]chan struct{}, submissions *submissions, waits *waitLog) {
 	for _, path := range eligibleTasks(root, cfg.Mailbox.TaskExt, cfg.Mailbox.Poll) {
 		agent, ok := taskAgent(cfg, path)
 		if !ok {
@@ -225,6 +240,28 @@ func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, perAgent map[s
 			}
 			continue
 		}
+
+		unmet, err := dependencyGate(cfg, path)
+		if err != nil {
+			// A self-dependency or a cycle is a task the graph will never let
+			// run, refused like an unnamed agent: the whole loop is named, and
+			// nothing ran, so the ticket goes back under the name it arrived
+			// with.
+			log.Printf("mailbox: %v", err)
+			if _, merr := moveTask(path, cfg.Mailbox.Blocked, cfg.Mailbox.TaskExt); merr != nil && !errors.Is(merr, fs.ErrNotExist) {
+				log.Printf("mailbox: %v", merr)
+			}
+			waits.forget(path)
+			continue
+		}
+		if len(unmet) > 0 {
+			// Not all of the dependencies are finished: the task waits, bare,
+			// holding no slot and blocking nothing, and the line says which
+			// dependencies it is waiting on.
+			waits.note(path, unmet)
+			continue
+		}
+
 		if len(perAgent[agent.Name]) == cap(perAgent[agent.Name]) {
 			// The agent is at its max: the task stays where it is, bare, and is
 			// looked at again when a later tick finds its agent free.
@@ -233,6 +270,208 @@ func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, perAgent map[s
 		claimAndStart(ctx, cfg, root, perAgent, submissions, path, agent)
 		return
 	}
+}
+
+// mailboxDirs is where a depends-on reference can point: the whole mailbox,
+// active, blocked and complete. A reference is resolved the same way in every
+// command, and the gate must see a task wherever it sits, because the wait
+// ends only when the ticket is in complete/.
+func mailboxDirs(cfg *OrcAiConfig) []string {
+	return []string{cfg.Mailbox.Active, cfg.Mailbox.Blocked, cfg.Mailbox.Complete}
+}
+
+// finished says what done means, written once here: the ticket is in the
+// complete directory. A ticket that ran and went back to blocked is not
+// finished, because its work is not in main yet, and a ticket in active is not
+// finished either, bare or running. It is the same end the complete command's
+// last step produces, so the gate and the completion agree about where
+// finished work lands.
+func finished(m task.Match, complete string) bool {
+	return filepath.Clean(m.Dir) == filepath.Clean(complete)
+}
+
+// dependencyMatches resolves every reference in refs - task.Resolve across the
+// whole mailbox, the resolver every command uses - and answers, per task id a
+// reference matched, whether that ticket is finished. A reference that
+// matches nothing names work that does not exist yet: it contributes no id,
+// holds the waiting task to no one, and nothing is refused or logged for it.
+// A reference that matches several tasks contributes all of them, so a
+// pattern waits for everything it touches.
+func dependencyMatches(cfg *OrcAiConfig, refs []string) map[string]bool {
+	done := map[string]bool{}
+	for _, ref := range refs {
+		matches, err := task.Resolve(mailboxDirs(cfg), ref, cfg.Mailbox.TaskExt)
+		if err != nil {
+			continue // a ref the resolver refuses cannot name a ticket: nothing to hold on to
+		}
+		for _, m := range matches {
+			done[m.ID] = done[m.ID] || finished(m, cfg.Mailbox.Complete)
+		}
+	}
+	return done
+}
+
+// unmetIDs is the ids a task's dependencies have resolved to that are not
+// finished, in sorted order for the log line: the wait is over when the set
+// is empty.
+func unmetIDs(done map[string]bool) []string {
+	var unmet []string
+	for id, isDone := range done {
+		if !isDone {
+			unmet = append(unmet, id)
+		}
+	}
+	sort.Strings(unmet)
+	return unmet
+}
+
+// dependencyGate is the depends-on check for a task the claim is about to
+// make, before the run gets a slot: it answers what the ticket waits on -
+// the ids its references resolve to that are not yet finished - or an error
+// when the ticket will never become claimable: a self-dependency or a cycle
+// in the graph. A ticket with no depends-on waits on nothing, and the check
+// reads the mailbox only: it moves no file and starts no run.
+func dependencyGate(cfg *OrcAiConfig, path string) (unmet []string, err error) {
+	data, rerr := os.ReadFile(path)
+	if rerr != nil {
+		return nil, rerr
+	}
+	header, _, perr := task.Parse(data)
+	if perr != nil {
+		return nil, perr
+	}
+	if len(header.DependsOn) == 0 {
+		return nil, nil
+	}
+	if loop := dependencyLoop(cfg, task.Stem(path, cfg.Mailbox.TaskExt)); loop != nil {
+		return nil, loopError(loop)
+	}
+	return unmetIDs(dependencyMatches(cfg, header.DependsOn)), nil
+}
+
+// dependencyLoop reports the loop the expanded depends-on graph holds that
+// keeps self from ever becoming claimable - self depending on itself, or a
+// chain that comes back on itself somewhere among its dependencies - naming
+// the whole loop, starting where it is and closed on it. It is nil when the
+// graph lets self run once its dependencies are finished.
+//
+// The walk is transitive, over the graph with the references expanded to ids,
+// with a visited set rather than a depth limit: a limit would turn a
+// legitimate chain of six into a false cycle and stop it, and the graph is
+// bounded by the number of task files anyway.
+func dependencyLoop(cfg *OrcAiConfig, self string) []string {
+	g := &depGraph{cfg: cfg, edges: map[string][]string{}}
+
+	const (
+		unseen = 0
+		open   = 1
+		closed = 2
+	)
+	state := map[string]int{self: open}
+	var stack []string
+	var loop []string
+
+	var walk func(id string) bool
+	walk = func(id string) bool {
+		stack = append(stack, id)
+		for _, next := range g.out(id) {
+			switch state[next] {
+			case open:
+				// A back edge onto the path here: the loop is the stack from
+				// next, and it closes on next.
+				from := slices.Index(stack, next)
+				loop = append(append([]string{}, stack[from:]...), next)
+				return true
+			case unseen:
+				state[next] = open
+				if walk(next) {
+					return true
+				}
+			}
+		}
+		state[id] = closed
+		stack = stack[:len(stack)-1]
+		return false
+	}
+	walk(self)
+	return loop
+}
+
+// loopError is how a loop a dependency holds is refused: the whole loop
+// named, the way it is walked.
+func loopError(loop []string) error {
+	if len(loop) == 2 && loop[0] == loop[1] {
+		return fmt.Errorf("task %s depends on itself", loop[0])
+	}
+	return fmt.Errorf("dependency cycle: %s", strings.Join(loop, " -> "))
+}
+
+// depGraph is the depends-on graph read off the mailbox: a task id to the set
+// of ids its own ticket's depends-on resolves to. Edges are read on demand as
+// the walk reaches a node; a ticket that is gone or will not parse has no
+// edges, which is all its file says.
+type depGraph struct {
+	cfg   *OrcAiConfig
+	edges map[string][]string
+}
+
+// out is the graph's edges for one id: every id the ticket's own depends-on
+// references resolve to, in sorted order so the walk sees a stable one.
+func (g *depGraph) out(id string) []string {
+	if es, ok := g.edges[id]; ok {
+		return es
+	}
+	var refs []string
+	matches, err := task.Resolve(mailboxDirs(g.cfg), id, g.cfg.Mailbox.TaskExt)
+	if err == nil {
+		for _, m := range matches {
+			data, rerr := os.ReadFile(m.Path)
+			if rerr != nil {
+				continue
+			}
+			header, _, perr := task.Parse(data)
+			if perr != nil {
+				continue
+			}
+			refs = append(refs, header.DependsOn...)
+		}
+	}
+	var es []string
+	for id := range dependencyMatches(g.cfg, refs) {
+		es = append(es, id)
+	}
+	sort.Strings(es)
+	g.edges[id] = es
+	return es
+}
+
+// waitLog is what the poll remembers about the tasks it is holding back on
+// unmet depends-on: per task, the dependencies it last said it was waiting
+// on, so the log line appears when the answer changes - a dependency found,
+// one finishing - rather than on every scan. Only the polling goroutine
+// writes it, so it takes no lock.
+type waitLog struct {
+	waiting map[string][]string
+}
+
+func newWaitLog() *waitLog {
+	return &waitLog{waiting: map[string][]string{}}
+}
+
+// note says what a task is waiting on now: the line is logged when the set
+// has changed and not at all when it has not.
+func (w *waitLog) note(path string, unmet []string) {
+	if prev, seen := w.waiting[path]; seen && slices.Equal(prev, unmet) {
+		return // the line already says this
+	}
+	w.waiting[path] = unmet
+	log.Printf("mailbox: %s is waiting on %s", filepath.Base(path), strings.Join(unmet, ", "))
+}
+
+// forget drops a task whose waiting is over: it was claimed, refused or
+// moved, and the note no longer applies to it.
+func (w *waitLog) forget(path string) {
+	delete(w.waiting, path)
 }
 
 // claimAndStart does the rest of the job for one task whose agent has a slot

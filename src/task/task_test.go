@@ -1,6 +1,7 @@
 package task
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +39,69 @@ func TestEncodeRoundTrip(t *testing.T) {
 	}
 	if got.ID != in.ID || got.Agent != in.Agent || got.Priority != in.Priority {
 		t.Errorf("header = %+v, want %+v", got, in)
+	}
+}
+
+func TestEncodeRoundTripDependsOn(t *testing.T) {
+	in := Header{
+		ID: "build-9f2c1a7b", Agent: "coder", Priority: 2,
+		DependsOn: []string{"*d2e11bf5*", "complete-a-task*"},
+	}
+	body := []byte("body\n")
+
+	data, err := Encode(in, body)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+
+	// The header is what a person edits: the key is in the file, and the
+	// pattern is written the way YAML reads it back rather than as an alias.
+	s := string(data)
+	if !strings.Contains(s, "depends-on:") {
+		t.Errorf("encoded header should carry depends-on:\n%s", s)
+	}
+
+	got, gotBody := decodeForTest(t, data)
+	if string(gotBody) != string(body) {
+		t.Errorf("body = %q, want %q", gotBody, body)
+	}
+	if got.ID != in.ID || got.Agent != in.Agent || got.Priority != in.Priority {
+		t.Errorf("header = %+v, want %+v", got, in)
+	}
+	if !reflect.DeepEqual(got.DependsOn, in.DependsOn) {
+		t.Errorf("depends-on = %v, want %v", got.DependsOn, in.DependsOn)
+	}
+}
+
+func TestParseDependsOn(t *testing.T) {
+	in := []byte("---\n" +
+		"id: waiter-1\n" +
+		"agent: coder\n" +
+		"priority: 1\n" +
+		"depends-on:\n" +
+		"  - \"*d2e11bf5*\"\n" +
+		"  - complete-a-task*\n" +
+		"---\nbody\n")
+	h, body, err := Parse(in)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if string(body) != "body\n" {
+		t.Errorf("body = %q", body)
+	}
+	want := []string{"*d2e11bf5*", "complete-a-task*"}
+	if !reflect.DeepEqual(h.DependsOn, want) {
+		t.Errorf("depends-on = %v, want %v", h.DependsOn, want)
+	}
+}
+
+func TestEncodeOmitsEmptyDependsOn(t *testing.T) {
+	data, err := Encode(Header{ID: "t-4", Agent: "human"}, []byte("b\n"))
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if strings.Contains(string(data), "depends-on") {
+		t.Errorf("no dependencies means no depends-on key:\n%s", data)
 	}
 }
 

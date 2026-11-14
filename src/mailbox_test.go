@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -1161,4 +1162,480 @@ func TestEligibleTasksOrdersByPriorityThenArrival(t *testing.T) {
 			t.Fatalf("the untrusted file should be left untouched: %v", err)
 		}
 	})
+}
+
+// depsCfg is a mailbox config pointed at fresh directories under one temp
+// root, for the dependency checks straight off the filesystem without a poll.
+func depsCfg(t *testing.T) *OrcAiConfig {
+	t.Helper()
+	root := t.TempDir()
+	cfg := &OrcAiConfig{}
+	cfg.Mailbox.Active = filepath.Join(root, "active")
+	cfg.Mailbox.Blocked = filepath.Join(root, "blocked")
+	cfg.Mailbox.Complete = filepath.Join(root, "complete")
+	cfg.Mailbox.TaskExt = []string{".md"}
+	for _, d := range []string{cfg.Mailbox.Active, cfg.Mailbox.Blocked, cfg.Mailbox.Complete} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	return cfg
+}
+
+// depTicket writes a plain ticket for id into dir, with depends-on naming
+// deps: parked work a depends-on reference can point at, whatever state the
+// directory it sits in means.
+func depTicket(t *testing.T, dir, id string, deps ...string) string {
+	t.Helper()
+	path := filepath.Join(dir, id+".md")
+	body := "---\nid: " + id + "\nagent: coder\npriority: 5\n"
+	if len(deps) > 0 {
+		body += "depends-on:\n"
+		for _, d := range deps {
+			body += "  - " + strconv.Quote(d) + "\n"
+		}
+	}
+	body += "---\n\n## " + id + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	return path
+}
+
+// queuedTaskDeps is queuedTask with a depends-on list and an old mtime, so the
+// poll sees it on its first tick. References are written quoted, the form a
+// pattern needs to stay a string rather than a YAML alias.
+func queuedTaskDeps(t *testing.T, active, id, agent string, deps []string, mod time.Time) string {
+	t.Helper()
+	path := filepath.Join(active, id+".md")
+	body := "---\nid: " + id + "\nagent: " + agent + "\npriority: 5\n"
+	if len(deps) > 0 {
+		body += "depends-on:\n"
+		for _, d := range deps {
+			body += "  - " + strconv.Quote(d) + "\n"
+		}
+	}
+	body += "---\n\n## " + id + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	if err := os.Chtimes(path, mod, mod); err != nil {
+		t.Fatalf("chtimes %s: %v", path, err)
+	}
+	return path
+}
+
+// TestDependencyMatchesResolvesLikeEveryCommand is the resolver contract
+// straight off the filesystem: every reference goes through the same list-
+// shaped resolver, across the whole mailbox, and finished is one thing.
+func TestDependencyMatchesResolvesLikeEveryCommand(t *testing.T) {
+	cfg := depsCfg(t)
+	depTicket(t, cfg.Mailbox.Blocked, "dep-alpha-11112222")  // parked: not finished
+	depTicket(t, cfg.Mailbox.Active, "dep-beta-33334444")    // queued: not finished
+	depTicket(t, cfg.Mailbox.Complete, "dep-gamma-55556666") // in complete/: finished
+
+	done := dependencyMatches(cfg, []string{"dep-alpha-11112222", "dep-beta-33334444", "dep-gamma-55556666"})
+	if len(done) != 3 {
+		t.Fatalf("dependencyMatches = %v, want all three ids", done)
+	}
+	// A ticket back in blocked is not finished, because its work is not in
+	// main yet; a ticket in active is not finished either. Only complete is.
+	if done["dep-gamma-55556666"] != true || done["dep-alpha-11112222"] || done["dep-beta-33334444"] {
+		t.Errorf("finished = %v, want only the ticket in complete/", done)
+	}
+	if got := unmetIDs(done); !slices.Equal(got, []string{"dep-alpha-11112222", "dep-beta-33334444"}) {
+		t.Errorf("unmet = %v, want the blocked and the active one", got)
+	}
+
+	// A reference matching nothing names work that does not exist yet: it
+	// holds nothing, and nothing is refused for it.
+	if got := dependencyMatches(cfg, []string{"never-written-99998888"}); len(got) != 0 {
+		t.Errorf("a no-match reference holds nothing: %v", got)
+	}
+}
+
+// TestDependencyPatternWaitsForEveryMatch is the "everything this touches"
+// reading: a pattern contributes all of its matches, and the wait is over
+// only when every one of them is in complete/.
+func TestDependencyPatternWaitsForEveryMatch(t *testing.T) {
+	cfg := depsCfg(t)
+	depTicket(t, cfg.Mailbox.Blocked, "p-one-11111111")
+	depTicket(t, cfg.Mailbox.Blocked, "p-two-22222222")
+	depTicket(t, cfg.Mailbox.Blocked, "other-33333333")
+
+	done := dependencyMatches(cfg, []string{"p-*"})
+	if got := unmetIDs(done); !slices.Equal(got, []string{"p-one-11111111", "p-two-22222222"}) {
+		t.Fatalf("unmet = %v, want both matches of the pattern", got)
+	}
+
+	// One match landing is not the wait being over.
+	if _, err := moveTask(filepath.Join(cfg.Mailbox.Blocked, "p-one-11111111.md"), cfg.Mailbox.Complete, cfg.Mailbox.TaskExt); err != nil {
+		t.Fatalf("moveTask: %v", err)
+	}
+	if got := unmetIDs(dependencyMatches(cfg, []string{"p-*"})); !slices.Equal(got, []string{"p-two-22222222"}) {
+		t.Errorf("unmet = %v, want the last match", got)
+	}
+}
+
+// TestDependencySelfIsRefused: a task whose references resolve to itself is a
+// loop of one, named as one.
+func TestDependencySelfIsRefused(t *testing.T) {
+	cfg := depsCfg(t)
+	const self = "self-dep-42424242"
+	depTicket(t, cfg.Mailbox.Active, self, self)
+
+	loop := dependencyLoop(cfg, self)
+	if !slices.Equal(loop, []string{self, self}) {
+		t.Fatalf("dependencyLoop = %v, want the task closed on itself", loop)
+	}
+	if err := loopError(loop); err == nil || !strings.Contains(err.Error(), "depends on itself") {
+		t.Errorf("loopError = %v, want the self-dependency named", err)
+	}
+}
+
+// TestDependencyCycleIsNamedWhole: A waits on B, B waits on C, C waits on A,
+// and the answer names the whole loop rather than one edge of it.
+func TestDependencyCycleIsNamedWhole(t *testing.T) {
+	cfg := depsCfg(t)
+	const a, b, c = "loop-a-11111111", "loop-b-22222222", "loop-c-33333333"
+	depTicket(t, cfg.Mailbox.Active, a, b)
+	depTicket(t, cfg.Mailbox.Active, b, c)
+	depTicket(t, cfg.Mailbox.Active, c, a)
+
+	if got := dependencyLoop(cfg, a); !slices.Equal(got, []string{a, b, c, a}) {
+		t.Fatalf("dependencyLoop = %v, want the whole loop from a", got)
+	}
+	if err := loopError([]string{a, b, c, a}); err == nil || !strings.Contains(err.Error(), "dependency cycle") {
+		t.Errorf("loopError = %v, want the cycle named", err)
+	}
+
+	// The loop a dependency sits inside is held by it too, and is named: D
+	// waits on A, and A's loop lets D run never.
+	depTicket(t, cfg.Mailbox.Active, "loop-d-44444444", a)
+	if got := dependencyLoop(cfg, "loop-d-44444444"); !slices.Equal(got, []string{a, b, c, a}) {
+		t.Errorf("dependencyLoop for the waiter on the loop = %v, want the loop it sits in", got)
+	}
+}
+
+// TestDependencyChainIsNotACycle: a legitimate chain has no depth limit - six
+// deep is not a loop, and the walk reads it to the end.
+func TestDependencyChainIsNotACycle(t *testing.T) {
+	cfg := depsCfg(t)
+	ids := []string{
+		"chain-one-11111111", "chain-two-22222222", "chain-three-33333333",
+		"chain-four-44444444", "chain-five-55555555", "chain-six-66666666",
+	}
+	for i := 0; i < len(ids)-1; i++ {
+		depTicket(t, cfg.Mailbox.Active, ids[i], ids[i+1])
+	}
+	depTicket(t, cfg.Mailbox.Active, ids[len(ids)-1])
+
+	if loop := dependencyLoop(cfg, ids[0]); loop != nil {
+		t.Fatalf("a chain of six is not a cycle: %v", loop)
+	}
+	// The head waits on the next link only: the walk is transitive, the wait
+	// is one step, and neither is a refusal.
+	if got := unmetIDs(dependencyMatches(cfg, []string{ids[1]})); !slices.Equal(got, []string{ids[1]}) {
+		t.Errorf("unmet = %v, want the next link", got)
+	}
+}
+
+// TestDependsOnHeldUntilEveryDependencyIsComplete is the full path: a task
+// with two dependencies is not claimed while either is out of complete/ -
+// bare, holding no slot, blocking nothing, and written for nothing - and
+// becomes claimable the moment the last one lands there, without anyone
+// touching it, the usual order applying from there.
+func TestDependsOnHeldUntilEveryDependencyIsComplete(t *testing.T) {
+	delayedDocker(t, 400*time.Millisecond)
+	cfg, active, blocked := queuedCfg(t, map[string]AgentSpec{
+		"coder": {Provider: "p", Model: "m", Max: 1},
+	})
+	complete := filepath.Join(t.TempDir(), "complete")
+	if err := os.MkdirAll(complete, 0o755); err != nil {
+		t.Fatalf("mkdir complete: %v", err)
+	}
+	cfg.Mailbox.Complete = complete
+
+	const waiter, side = "waiter-55556666", "side-run-66667777"
+	const depA, depB = "dep-alpha-11112222", "dep-beta-33334444"
+	// The dependencies are parked in blocked: nowhere the poll touches, so
+	// they stay unmet until a move lands them in complete/.
+	depATicket := depTicket(t, blocked, depA)
+	depBTicket := depTicket(t, blocked, depB)
+	queuedTaskDeps(t, active, waiter, "coder", []string{depA, depB}, time.Now().Add(-10*time.Second))
+
+	// Capture the log, so "once, not once per scan" is an assertion.
+	oldLog := log.Writer()
+	var logBuf safeBuffer // safeBuffer: the poll goroutine writes, the test reads
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(oldLog) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go serveMailbox(ctx, cfg, active, newSubmissions())
+
+	assertBare := func(what string) {
+		t.Helper()
+		if names := taskNames(active, waiter); len(names) != 1 || names[0] != filepath.Join(active, waiter+".md") {
+			t.Fatalf("%s: the waiter is not its bare name: %v", what, names)
+		}
+		if _, err := os.Stat(filepath.Join(blocked, waiter+".md")); !os.IsNotExist(err) {
+			t.Fatalf("%s: the waiting task must not be refused: %v", what, err)
+		}
+	}
+
+	// Both dependencies unmet: bare, and the log says which dependency it is
+	// waiting on - once, across several ticks with the slot free.
+	time.Sleep(250 * time.Millisecond) // ~25 ticks at the 10ms poll
+	assertBare("while both dependencies are unmet")
+	if n := waitingLines(&logBuf, waiter); n != 1 {
+		t.Errorf("waiting lines = %d, want one while the set is unchanged:\n%s", n, logBuf.String())
+	}
+
+	// The waiter holds no slot and blocks nothing: the next task for the same
+	// agent, at its one slot, starts while the waiter waits.
+	queuedTask(t, active, side, "coder")
+	eventually(t, 10*time.Second, "the side task to be claimed while the waiter waits", func() bool {
+		return len(wipOf(active, side)) == 1
+	})
+	eventually(t, 10*time.Second, "the side task to come back to blocked", func() bool {
+		_, err := os.Stat(filepath.Join(blocked, side+".md"))
+		return err == nil
+	})
+
+	// The first dependency finishes: still held, on the other, and the line
+	// says so once, because the set changed.
+	if _, err := moveTask(depATicket, complete, cfg.Mailbox.TaskExt); err != nil {
+		t.Fatalf("move depA: %v", err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	assertBare("while the last dependency is unmet")
+	if n := waitingLines(&logBuf, waiter); n != 2 {
+		t.Errorf("waiting lines = %d, want one per change of the set:\n%s", n, logBuf.String())
+	}
+
+	// The last one lands: the waiter is claimable without anyone touching it.
+	if _, err := moveTask(depBTicket, complete, cfg.Mailbox.TaskExt); err != nil {
+		t.Fatalf("move depB: %v", err)
+	}
+	eventually(t, 10*time.Second, "the waiter to be claimed", func() bool {
+		return len(wipOf(active, waiter)) == 1
+	})
+	for _, id := range []string{side, waiter} {
+		eventually(t, 10*time.Second, id+" to come back to blocked", func() bool {
+			_, err := os.Stat(filepath.Join(blocked, id+".md"))
+			return err == nil
+		})
+	}
+
+	// Waiting wrote nothing: the one history entry each is its run's, and
+	// nothing is left in active.
+	for _, id := range []string{side, waiter} {
+		if h := historyOf(t, filepath.Join(blocked, id+".md")); len(h) != 1 {
+			t.Errorf("%s's history = %d entries, want one: a wait is not a run", id, len(h))
+		}
+		if names := taskNames(active, id); len(names) != 0 {
+			t.Errorf("nothing of %s may be left in active: %v", id, names)
+		}
+	}
+}
+
+// waitingLines counts the log lines that name what a task is waiting on.
+func waitingLines(buf *safeBuffer, id string) int {
+	n := 0
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(line, id) && strings.Contains(line, "waiting on") {
+			n++
+		}
+	}
+	return n
+}
+
+// TestDependsOnMetIsClaimed: dependencies already in complete/ hold nothing -
+// the ticket is claimed on its merits, the usual order applying.
+func TestDependsOnMetIsClaimed(t *testing.T) {
+	deadDocker(t)
+	cfg, active, blocked := queuedCfg(t, map[string]AgentSpec{
+		"coder": {Provider: "p", Model: "m", Max: 1},
+	})
+	complete := filepath.Join(t.TempDir(), "complete")
+	if err := os.MkdirAll(complete, 0o755); err != nil {
+		t.Fatalf("mkdir complete: %v", err)
+	}
+	cfg.Mailbox.Complete = complete
+
+	const waiter, dep = "met-dep-61616161", "met-on-71717171"
+	depTicket(t, complete, dep)
+	queuedTaskDeps(t, active, waiter, "coder", []string{dep}, time.Now().Add(-10*time.Second))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go serveMailbox(ctx, cfg, active, newSubmissions())
+
+	eventually(t, 10*time.Second, "the waiter to be claimed", func() bool {
+		return len(wipOf(active, waiter)) == 1
+	})
+
+	// Let the run land before the directories go away.
+	cancel()
+	eventually(t, 10*time.Second, "the waiter to come back to blocked", func() bool {
+		_, err := os.Stat(filepath.Join(blocked, waiter+".md"))
+		return err == nil
+	})
+}
+
+// TestDependsOnNothingMatchedIsClaimed: a reference that resolves to nothing
+// names work that does not exist yet, so it holds nothing - the ticket may
+// carry a dependency on a task nobody has written without being stuck by its
+// absence, and nothing is refused or logged for the reference.
+func TestDependsOnNothingMatchedIsClaimed(t *testing.T) {
+	deadDocker(t)
+	cfg, active, blocked := queuedCfg(t, map[string]AgentSpec{
+		"coder": {Provider: "p", Model: "m", Max: 1},
+	})
+	complete := filepath.Join(t.TempDir(), "complete")
+	if err := os.MkdirAll(complete, 0o755); err != nil {
+		t.Fatalf("mkdir complete: %v", err)
+	}
+	cfg.Mailbox.Complete = complete
+
+	const waiter = "future-dep-82828282"
+	queuedTaskDeps(t, active, waiter, "coder", []string{"never-written-99998888"}, time.Now().Add(-10*time.Second))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go serveMailbox(ctx, cfg, active, newSubmissions())
+
+	eventually(t, 10*time.Second, "the task to be claimed despite its unwritten dependency", func() bool {
+		return len(wipOf(active, waiter)) == 1
+	})
+
+	// Let the run land before the directories go away.
+	cancel()
+	eventually(t, 10*time.Second, "the task to come back to blocked", func() bool {
+		_, err := os.Stat(filepath.Join(blocked, waiter+".md"))
+		return err == nil
+	})
+}
+
+// TestDependsOnPatternHeldForEveryMatch, driven through the poll: a pattern
+// says "everything this touches", so the ticket starts only when every match
+// is in complete/, one landing at a time.
+func TestDependsOnPatternHeldForEveryMatch(t *testing.T) {
+	delayedDocker(t, 400*time.Millisecond)
+	cfg, active, blocked := queuedCfg(t, map[string]AgentSpec{
+		"coder": {Provider: "p", Model: "m", Max: 1},
+	})
+	complete := filepath.Join(t.TempDir(), "complete")
+	if err := os.MkdirAll(complete, 0o755); err != nil {
+		t.Fatalf("mkdir complete: %v", err)
+	}
+	cfg.Mailbox.Complete = complete
+
+	// The waiter's id does not start with "pat-": the pattern must match its
+	// dependencies, not it, or it would be a self-dependency.
+	const waiter = "wait-pat-93939393"
+	const one, two = "pat-one-12121212", "pat-two-34343434"
+	oneTicket := depTicket(t, blocked, one)
+	twoTicket := depTicket(t, blocked, two)
+	queuedTaskDeps(t, active, waiter, "coder", []string{"pat-*"}, time.Now().Add(-10*time.Second))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go serveMailbox(ctx, cfg, active, newSubmissions())
+
+	// Both matches unmet: held.
+	time.Sleep(250 * time.Millisecond)
+	if names := taskNames(active, waiter); len(names) != 1 || names[0] != filepath.Join(active, waiter+".md") {
+		t.Fatalf("the waiter is not bare while both matches are unmet: %v", names)
+	}
+
+	// The first match lands: still held on the second.
+	if _, err := moveTask(oneTicket, complete, cfg.Mailbox.TaskExt); err != nil {
+		t.Fatalf("move one: %v", err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	if names := taskNames(active, waiter); len(names) != 1 || names[0] != filepath.Join(active, waiter+".md") {
+		t.Fatalf("the waiter is not bare while the last match is unmet: %v", names)
+	}
+
+	// The last match lands: claimable.
+	if _, err := moveTask(twoTicket, complete, cfg.Mailbox.TaskExt); err != nil {
+		t.Fatalf("move two: %v", err)
+	}
+	eventually(t, 10*time.Second, "the waiter to be claimed", func() bool {
+		return len(wipOf(active, waiter)) == 1
+	})
+
+	// Let the run land before the directories go away.
+	cancel()
+	eventually(t, 10*time.Second, "the waiter to come back to blocked", func() bool {
+		_, err := os.Stat(filepath.Join(blocked, waiter+".md"))
+		return err == nil
+	})
+}
+
+// TestDependsOnSelfIsRefusedInMailbox: a self-dependency is refused like an
+// unnamed agent - the ticket goes back to blocked under the name it arrived
+// with, nothing ran, and nothing of it is left in active.
+func TestDependsOnSelfIsRefusedInMailbox(t *testing.T) {
+	cfg, active, blocked := queuedCfg(t, map[string]AgentSpec{
+		"coder": {Provider: "p", Model: "m", Max: 1},
+	})
+	cfg.Mailbox.Complete = filepath.Join(t.TempDir(), "complete")
+
+	const self = "self-dep-42424242"
+	queuedTaskDeps(t, active, self, "coder", []string{self}, time.Now().Add(-10*time.Second))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go serveMailbox(ctx, cfg, active, newSubmissions())
+
+	back := filepath.Join(blocked, self+".md")
+	eventually(t, 5*time.Second, "the self-dependent task to be refused to blocked", func() bool {
+		_, err := os.Stat(back)
+		return err == nil
+	})
+	if names := taskNames(active, self); len(names) != 0 {
+		t.Errorf("nothing of the self-dependent task may be left in active: %v", names)
+	}
+	if h := historyOf(t, back); len(h) != 0 {
+		t.Errorf("nothing ran for the refused task, so its history = %d entries, want none", len(h))
+	}
+}
+
+// TestDependsOnCycleIsRefusedInMailbox: a cycle is refused with the whole loop
+// named, not left as tickets that look queued and never move: each of the
+// three comes back to blocked, none is ever claimed.
+func TestDependsOnCycleIsRefusedInMailbox(t *testing.T) {
+	deadDocker(t)
+	cfg, active, blocked := queuedCfg(t, map[string]AgentSpec{
+		"coder": {Provider: "p", Model: "m", Max: 1},
+	})
+	cfg.Mailbox.Complete = filepath.Join(t.TempDir(), "complete")
+
+	const a, b, c = "cyc-a-11111111", "cyc-b-22222222", "cyc-c-33333333"
+	mod := time.Now().Add(-10 * time.Second)
+	queuedTaskDeps(t, active, a, "coder", []string{b}, mod)
+	queuedTaskDeps(t, active, b, "coder", []string{c}, mod)
+	queuedTaskDeps(t, active, c, "coder", []string{a}, mod)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go serveMailbox(ctx, cfg, active, newSubmissions())
+
+	for _, id := range []string{a, b, c} {
+		eventually(t, 5*time.Second, id+" to be refused to blocked", func() bool {
+			_, err := os.Stat(filepath.Join(blocked, id+".md"))
+			return err == nil
+		})
+	}
+	for _, id := range []string{a, b, c} {
+		if names := taskNames(active, id); len(names) != 0 {
+			t.Errorf("nothing of %s may be left in active: %v", id, names)
+		}
+		if h := historyOf(t, filepath.Join(blocked, id+".md")); len(h) != 0 {
+			t.Errorf("nothing ran for %s, so its history = %d entries, want none", id, len(h))
+		}
+	}
 }

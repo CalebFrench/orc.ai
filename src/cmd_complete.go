@@ -108,11 +108,11 @@ func runComplete(args []string) {
 // over in silence.
 func completeTask(cfg *OrcAiConfig, ref string, out io.Writer) (int, error) {
 	exts := cfg.Mailbox.TaskExt
-	from, err := task.Resolve(cfg.Mailbox.Blocked, ref, exts)
+	match, err := resolveOne([]string{cfg.Mailbox.Blocked}, ref, exts)
 	if err != nil {
 		return 1, err
 	}
-	id := task.Stem(from, exts)
+	from, id := match.Path, match.ID
 	switch {
 	case strings.HasSuffix(from, task.DraftSuffix):
 		return 1, fmt.Errorf("%s is still a draft; nothing has run, so there is nothing to complete", filepath.Base(from))

@@ -33,6 +33,15 @@ type Header struct {
 	// Authors set it, and it can be edited while a file is still queued.
 	Priority int `yaml:"priority"`
 
+	// DependsOn names what this ticket builds on: a list of task references,
+	// each one a full id or a pattern with *, resolved the same way every
+	// command resolves a reference. The mailbox holds the ticket until every
+	// task a reference matches is finished, and a reference that matches
+	// nothing holds it to no one, so a ticket may name work that is not
+	// written yet. Written by hand, like the rest of the header: task new
+	// takes no flag for it.
+	DependsOn []string `yaml:"depends-on,omitempty"`
+
 	// History holds one entry per attempt, oldest first, and is written by the
 	// server rather than by an agent. It is also the only retry counter: an
 	// agent's attempt count is how often it appears here, and its last entry

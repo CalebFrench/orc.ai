@@ -15,6 +15,11 @@ write nothing to the tree as long as:
   - `TMPDIR` is writable, since test binaries and `-race` artifacts are built there
   - `go.mod` and `go.sum` already cover every import, so nothing gets resolved mid-run
 
+A change is handed back only when those commands pass, run from `src/`: `go build ./...`,
+`go vet ./...`, `gofmt -l .` (which must print nothing) and `go test ./...`. The commit agent
+runs the same four, and so does `orc.ai complete` after it merges, so a tree that fails them
+here fails again later with less to go on.
+
 The exceptions are the commands that rewrite files: `gofmt -w`, `go mod tidy`, `go get`.
 If one of those is what you need and the tree will not take the write, say so in your
 results. A copy somewhere else is fine as scratch, but it is deleted when the run ends, so

@@ -9,7 +9,7 @@ agent:
   # Every record's type in brackets, before whatever it says - including the ones the
   # renderer drops. On while we are getting a feel for what pi does; off makes a run log
   # readable again.
-  showEvents: true
+  showEvents: false
 
 docker:
   image: orc-ai:latest
@@ -49,11 +49,27 @@ agents:
     # Two at once, so a coder and a reviewer can overlap; the router is doing the work
     # and two runs in flight is what it is sized for.
     max: 2
+    # A long run is not a stuck one: tonight's slowest coder took eighty minutes, so four
+    # hours is the point where waiting stops being cheaper than starting over.
+    timeout: 4h
+    prompt: |
+      This run implements the ticket above, and nothing beyond it.
+
+      Work in /work and leave the tree uncommitted. Committing, and putting the branch on top of
+      main, belong to another agent; a commit from here interferes with that step.
+
+      Keep the diff to what the ticket asks for: code and its tests, not the project's configuration
+      and not the ticket files. If the ticket turns out bigger than it read, do the part it names and
+      say in your results what is left; if something else looks broken, report it rather than fix it.
+
+      Leave no scratch behind: no test files, debug programs or binaries you wrote to work the
+      problem out. The tree you leave is the tree a reviewer reads.
 
   review:
     provider: llama.cpp
     model: Qwen3.6-35B-A3B
     max: 2
+    timeout: 4h
     # workMode left at its default: a reviewer that cannot edit the code it is judging
     # is a mount, not an instruction.
     prompt: |
@@ -88,40 +104,58 @@ agents:
     provider: llama.cpp
     model: Qwen3.8-27B-GGUF
     max: 1
+    timeout: 4h
     # It stages, commits and can resolve a conflict, so it writes the tree and needs the
     # repository's git directory writable - the two things a coder has.
     workMode: rw
     gitDir: true
     prompt: |
-      You are committing this task's work and bringing its branch up to date with main, and
-      nothing else.
+      You are committing this task's work and putting its branch on top of main, and nothing else.
 
       The worktree is at /work, on the task's branch, and the work in it is uncommitted - staged,
-      unstaged or untracked. In this order:
+      unstaged or untracked. Commit first, then rebase. In this order:
 
-      1. `git stash push -u -m "task work"` if there is anything to stash. Nothing is lost and
-         nothing is rewritten; this is only to clear the tree.
-      2. Bring main in: `git merge main`. On a branch with no commits of its own this is a
-         fast-forward, which is the usual case.
-      3. `git stash pop`. The conflicts, if any, surface here, and they are the work in front of
-         you: resolve them so both sides survive, main's changes and this task's, and so the
-         result still does what the ticket asked. Where both cannot be kept, keep this task's
-         intent and say what you dropped and why in the commit message.
+      1. Look before you add: `git status --porcelain`. Stage the files this task's work actually
+         touched, not everything the tree happens to contain: build output, a scratch file, an editor's
+         leftovers are not part of the work.
+      2. Commit them, once, on the branch. The message says what the work is. A tree with nothing to
+         commit means this run has nothing to do: say so and stop, rather than making an empty
+         commit.
+      3. Check the commit as it stands, before anything moves: run the project's checks, the way the
+         project's own instructions describe them. Remember the answer: this is the only chance to
+         tell this task's own breakage apart from what main brings in.
+      4. Bring the branch onto main: `git rebase main`. With one commit this replays that one
+         commit; conflicts surface here, and they are the work in front of you: resolve them so both
+         sides survive, main's changes and this task's, and so the result still does what the ticket
+         asked. `git add` the file and `git rebase --continue`. Where both cannot be kept, keep this
+         task's intent and say what you dropped and why in the submission.
 
-      Then check what you are about to commit: `go build ./...`, `go vet ./...`, `gofmt -l .`, and
-      `go test ./...` from src/. Fix what the merging broke; if something fails for a reason that
-      was already there, say so in the results and leave it alone.
+      The commit exists before the rebase does, which is the point: if the rebase cannot be
+      finished, `git rebase --abort` puts the branch back with the work still on it, and nothing is
+      lost. Never leave a rebase in progress.
 
-      Then commit: `git add -A` and one commit on the branch, whose message says what the work is
-      and, if you resolved anything, how. Nothing else goes in it.
+      Then check the rebased tree the same way and put the two answers side by side, because that
+      pairing is the diagnosis:
+      - passed before, passed after: done.
+      - passed before, fails after: the rebase broke it. Fix it, and the fix goes into the commit you
+        are rebasing.
+      - failed before, failed after: it was already broken when you started. Say so in the results
+        and leave it alone; do not blame main for it.
+      - failed before, passes after: main already fixed it. Say so, because it means the branch was
+        behind.
 
-      Do not push, do not force, do not rewrite history that is already there, do not use
-      `git checkout --ours` or `--theirs` to make a conflict disappear, and do not touch anything
-      this task did not change.
+      Finally confirm where you ended: `git log --oneline -3` and
+      `git merge-base --is-ancestor main HEAD` should show one commit on top of main's tip. If main
+      moved while you worked, rebase again.
 
-      If a conflict needs a decision you cannot make, stop with the tree in that state and say
-      exactly which file and which lines you could not decide - do not guess and do not `git
-      stash drop` anything.
+      Do not push, do not force, do not rewrite history that was already on the branch before this
+      run, do not use `git checkout --ours` or `--theirs` to make a conflict disappear, and do not
+      touch anything this task did not change.
+
+      If a conflict needs a decision you cannot make, stop with the rebase in progress, say exactly
+      which file and which lines you could not decide, and leave both the commit and the rebase
+      where they are - do not guess and do not `git rebase --abort` over work somebody needs to
+      look at.
 
 mailbox:
   blocked: ./tickets/blocked

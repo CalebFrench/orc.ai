@@ -46,9 +46,9 @@ agents:
     model: Qwen3.8-Flash-Next
     # The one agent here that changes the tree. Anything else gets /work read-only.
     workMode: rw
-    # Two at once, so a coder and a reviewer can overlap; the router is doing the work
-    # and two runs in flight is what it is sized for.
-    max: 2
+    # One at a time: a coder run is the expensive thing on this router, and the second slot
+    # only competed with the first for the same model.
+    max: 1
     # A long run is not a stuck one: tonight's slowest coder took eighty minutes, so four
     # hours is the point where waiting stops being cheaper than starting over.
     timeout: 4h

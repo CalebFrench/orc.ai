@@ -43,7 +43,7 @@ docker:
 agents:
   coder:
     provider: llama.cpp
-    model: Qwen3.8-27B-GGUF
+    model: Qwen3.6-35B-A3B
     # The one agent here that changes the tree. Anything else gets /work read-only.
     workMode: rw
     # Two at once, so a coder and a reviewer can overlap; the router is doing the work
@@ -57,8 +57,6 @@ agents:
 
       Do not let the scope creep: implement what the task asks for and nothing else. If something it
       does not ask for is necessary for the task to work, do that too, and say why in your results.
-
-      Bring main in before you start, with `git merge main`.
 
       Focus on the implementation and its automated tests. Leave the tree uncommitted - committing is
       another agent's job.

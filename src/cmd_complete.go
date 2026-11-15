@@ -14,6 +14,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/CalebFrench/task"
 )
@@ -49,6 +51,17 @@ A branch that is already in main moves the ticket without a second merge
 commit and says so; a ticket with no branch - work that was never committed
 - is refused and named. Only the cleanup can fail after the ticket has
 moved, and when it does the command names what it left behind.
+
+Completions are serialized. The whole sequence - resolving, the dirty checks,
+the merge, the checks after it, the reset when they fail, the move and the
+cleanup - runs under one lock, held on <repo>/.git/orc-main.lock, and a
+completion that arrives while another holds it waits its turn instead of
+refusing; the wait is logged, with who holds the lock. The lock is an flock,
+so it goes away with the process that held it - a completion that is killed
+blocks nothing, and no stale lock file is ever anyone's to delete. It orders
+what orc.ai does to main. A person merging by hand in the same checkout is
+outside it, and nothing here could stop them; they are doing their own
+completion, and the checks for that are the ones they type.
 
 Exit codes:
   0  the ticket is complete: merged, checked, moved, cleaned up
@@ -106,7 +119,37 @@ func runComplete(args []string) {
 // changes. Only the cleanup runs after the move, so only it can fail with the
 // ticket already gone; then it names what it left behind rather than pass it
 // over in silence.
+//
+// All of it happens with the lock on main held, so that two completions - a
+// workflow and a person, or two tickets ready at once - run one after the
+// other rather than one over the other. Which repository to lock is the one
+// thing worked out beforehand: it comes from the config, not from the ticket,
+// and reading it touches nothing.
 func completeTask(cfg *OrcAiConfig, ref string, out io.Writer) (int, error) {
+	repo, err := repoRoot(cfg.Docker.WorkDir)
+	if err != nil {
+		return 1, err
+	}
+
+	var code int
+	if err := withMainLock(repo, func() error {
+		var lerr error
+		code, lerr = completeTaskLocked(cfg, repo, ref, out)
+		return lerr
+	}); err != nil {
+		return 1, err
+	}
+	return code, nil
+}
+
+// completeTaskLocked is the completion itself, run by completeTask with the
+// lock on main held. Nothing in it may run outside that lock: read on its
+// own, the dirty check, the merge, the checks, the reset, the move and the
+// cleanup are each safe, and a second caller interleaved between two of them
+// makes a race of the whole - it reads a main that is merged but a ticket
+// that has not moved, or it runs its own merge into the middle of someone
+// else's.
+func completeTaskLocked(cfg *OrcAiConfig, repo, ref string, out io.Writer) (int, error) {
 	exts := cfg.Mailbox.TaskExt
 	match, err := resolveOne([]string{cfg.Mailbox.Blocked}, ref, exts)
 	if err != nil {
@@ -118,11 +161,6 @@ func completeTask(cfg *OrcAiConfig, ref string, out io.Writer) (int, error) {
 		return 1, fmt.Errorf("%s is still a draft; nothing has run, so there is nothing to complete", filepath.Base(from))
 	case strings.HasSuffix(from, task.WIPSuffix):
 		return 1, fmt.Errorf("%s is running; stop it first", id)
-	}
-
-	repo, err := repoRoot(cfg.Docker.WorkDir)
-	if err != nil {
-		return 1, err
 	}
 
 	// The branch is the work. A ticket with no branch had no run that
@@ -235,6 +273,179 @@ func completeTask(cfg *OrcAiConfig, ref string, out io.Writer) (int, error) {
 		fmt.Fprintf(out, "orc.ai complete: branch %s deleted\n", id)
 	}
 	return code, nil
+}
+
+// The lock on main. Everything that writes main - the merge and the checks
+// around it, the reset a failed check performs, the ticket move and the
+// cleanup - takes this one lock, and it waits rather than refusing: two
+// completions colliding is routine, not an error. A workflow can finish a
+// ticket and complete it without a person, and two reviews of one ticket can
+// both approve and hand it to commit, whose next is complete; meanwhile a
+// person runs `orc.ai complete` in a terminal, or two tickets are ready at
+// the same moment.
+//
+// Git does not queue those. `git merge` takes .git/index.lock and the refs it
+// writes, and when it cannot it fails with "Unable to create
+// '.git/index.lock': File exists" - a refusal, not a wait - and those locks
+// are per checkout and per ref, so they do not span the sequence that matters
+// here. A second completion either lost the race and parked its ticket or,
+// worse, read a state between two steps: main merged and the ticket not yet
+// moved. One lock, held for the whole sequence, is what makes the second
+// completion wait instead.
+//
+// The lock is an flock on an open descriptor, not a file whose existence means
+// locked. The kernel drops an flock when the process holding it ends - by
+// return, by a failure inside the sequence, by SIGINT, by anything - so a
+// killed completion never leaves a lock that someone has to delete by hand.
+// The file stays behind; that is not what holds the lock, and the next caller
+// takes it the moment the previous holder is gone.
+//
+// The limitation, stated where a reader will look for it: this orders orc.ai's
+// own operations against each other. It cannot stop a person running
+// `git merge` by hand in the same checkout while one of these sequences is
+// running, and it does not try to - a hand merge is the person doing their own
+// completion, and the checks they would want are the ones they type. Nor does
+// it travel: a second machine, or a CI that merges into the same repository,
+// would need a lock in the remote rather than in the .git directory.
+
+// mainLockName is the lock's file, and it lives inside the repository's .git
+// directory for two reasons: git never reports its own directory as a dirty
+// file, so a completion in progress cannot make main look dirty, and nothing
+// in .git can be committed.
+const mainLockName = "orc-main.lock"
+
+// mainLockPath is where the lock on repo's main lives.
+func mainLockPath(repo string) string {
+	return filepath.Join(repo, ".git", mainLockName)
+}
+
+// withMainLock runs do with the repository's lock on main held exclusively,
+// and releases it when do returns - whatever do answers, so a refusal inside
+// the sequence never leaves the lock behind.
+//
+// Taking it blocks while someone else holds it, which is the behaviour rather
+// than an error path: these merges take seconds, and a caller that waited for
+// them is a completion that finished. While it waits, it says so in the log,
+// naming who holds the lock; the holder wrote its own pid and command into the
+// file when it took the lock, and empties it when it lets go.
+func withMainLock(repo string, do func() error) error {
+	path := mainLockPath(repo)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return fmt.Errorf("opening the lock on main at %s: %w", path, err)
+	}
+	defer f.Close()
+
+	if err := flockMain(f, path); err != nil {
+		return err
+	}
+	// Held now. The identity is a courtesy to whoever waits next, so a file that
+	// will not take it is worth a log line and nothing more: refusing a
+	// completion because a note could not be written would be the worse trade.
+	if err := writeMainLockHolder(f); err != nil {
+		log.Printf("complete: could not record the holder of %s: %v", path, err)
+	}
+	defer releaseMainLock(f)
+
+	return do()
+}
+
+// flockMain takes the lock held on f exclusively, waiting for it. The try is
+// non-blocking so that the ordinary case - nobody else completing - costs no
+// log line, and only a real collision says anything. Once it has to wait, it
+// blocks in flock and nothing else: no deadline, no retry, no refusal.
+func flockMain(f *os.File, path string) error {
+	err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, syscall.EWOULDBLOCK) {
+		return fmt.Errorf("locking main at %s: %w", path, err)
+	}
+
+	log.Printf("complete: waiting for main's lock at %s for the merge, the checks, the ticket move and the cleanup: %s",
+		path, mainLockHolderWords(f))
+	waited := time.Now()
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		if err == nil {
+			break
+		}
+		// EINTR is a signal arriving mid-wait; the lock is not taken yet, so the
+		// wait simply goes on. Anything else is a broken descriptor.
+		if !errors.Is(err, syscall.EINTR) {
+			return fmt.Errorf("locking main at %s: %w", path, err)
+		}
+	}
+	log.Printf("complete: have main's lock at %s after waiting %s", path, time.Since(waited).Round(time.Millisecond))
+	return nil
+}
+
+// writeMainLockHolder records who took the lock, so the next caller's waiting
+// line can name them. Truncated first: the file outlives every holder, and a
+// stale name in it is worse than none.
+func writeMainLockHolder(f *os.File) error {
+	if err := f.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintf(f, "pid=%d\ncmd=%s\n", os.Getpid(), strings.Join(os.Args, " "))
+	return err
+}
+
+// releaseMainLock lets the lock go: the file is emptied of the holder first,
+// then the flock is dropped, then the descriptor closes on the deferred Close.
+// Emptying before unlocking is the order that matters - after it, whoever
+// took the lock has already written themselves into the file.
+func releaseMainLock(f *os.File) {
+	if err := f.Truncate(0); err != nil {
+		log.Printf("complete: could not clear the holder of %s: %v", f.Name(), err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+		log.Printf("complete: could not unlock main at %s: %v", f.Name(), err)
+	}
+}
+
+// mainLockHolderWords is who the lock file names, for the log line of whoever
+// is waiting. The file says nothing about whether that process still lives - it
+// does not have to, since the lock is the flock and not the file - so the words
+// report what was written and no more, and an empty file says only that the
+// holder has not named itself.
+func mainLockHolderWords(f *os.File) string {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "held by a completion that has not named itself"
+	}
+	contents, err := io.ReadAll(f)
+	if err != nil {
+		return "held by a completion that has not named itself"
+	}
+	pid, cmd := parseMainLockHolder(string(contents))
+	switch {
+	case pid == "" && cmd == "":
+		return "held by a completion that has not named itself"
+	case cmd == "":
+		return fmt.Sprintf("held by pid %s", pid)
+	case pid == "":
+		return fmt.Sprintf("held by %s", cmd)
+	}
+	return fmt.Sprintf("held by pid %s running %s", pid, cmd)
+}
+
+// parseMainLockHolder reads back what writeMainLockHolder wrote. Anything it
+// does not recognize is left out rather than guessed at: this is a log line,
+// not a check.
+func parseMainLockHolder(contents string) (pid, cmd string) {
+	for _, line := range strings.Split(contents, "\n") {
+		if v, ok := strings.CutPrefix(line, "pid="); ok {
+			pid = strings.TrimSpace(v)
+		}
+		if v, ok := strings.CutPrefix(line, "cmd="); ok {
+			cmd = strings.TrimSpace(v)
+		}
+	}
+	return pid, cmd
 }
 
 // mergeBranchIntoMain merges branch into main in the repository's main worktree

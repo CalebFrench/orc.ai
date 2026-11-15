@@ -53,17 +53,15 @@ agents:
     # hours is the point where waiting stops being cheaper than starting over.
     timeout: 4h
     prompt: |
-      This run implements the ticket above, and nothing beyond it.
+      Implement the task that follows.
 
-      Work in /work and leave the tree uncommitted. Committing, and putting the branch on top of
-      main, belong to another agent; a commit from here interferes with that step.
+      Do not let the scope creep: implement what the task asks for and nothing else. If something it
+      does not ask for is necessary for the task to work, do that too, and say why in your results.
 
-      Keep the diff to what the ticket asks for: code and its tests, not the project's configuration
-      and not the ticket files. If the ticket turns out bigger than it read, do the part it names and
-      say in your results what is left; if something else looks broken, report it rather than fix it.
+      Bring main in before you start, with `git merge main`.
 
-      Leave no scratch behind: no test files, debug programs or binaries you wrote to work the
-      problem out. The tree you leave is the tree a reviewer reads.
+      Focus on the implementation and its automated tests. Leave the tree uncommitted - committing is
+      another agent's job.
 
   review:
     provider: llama.cpp

@@ -15,3 +15,7 @@ devenv.local.yaml
 /tickets/
 /logs/
 /orc-agent/
+
+# pi's own per-project configuration for this checkout: permission modes and the
+# judge prompt. They name this machine's worktree root, so they are not portable.
+/.pi/

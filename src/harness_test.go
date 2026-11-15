@@ -36,6 +36,14 @@ func newMailbox(t *testing.T) (cfg *OrcAiConfig, active, blocked, complete strin
 	return cfg, active, blocked, complete
 }
 
+// holderOf publishes cfg as the live config of a test that never reloads. The empty
+// path is the point: there is no project file for it to re-read, so a reload of this
+// holder would read the defaults, which no such test asks of it. A test that does
+// reload writes a config file and calls newConfigHolder with its path.
+func holderOf(cfg *OrcAiConfig) *configHolder {
+	return newConfigHolder("", cfg)
+}
+
 // writeTask leaves one encoded task file at <dir>/<id>.md for the header's id
 // and answers its path, making dir if it is missing; it touches nothing that
 // is already there and writes no other file.

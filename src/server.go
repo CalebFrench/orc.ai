@@ -10,17 +10,24 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// newMCPServer builds the MCP server for cfg's port, exposing the tools in
+// newMCPServer builds the MCP server for the live config's port, exposing the tools in
 // tools.go. Every session gets an mcp.Server built from the run id in its request
 // header, so a tool call reaches a handler that already knows which task the caller
 // is working on. It does not start serving; see serve.
-func newMCPServer(cfg *OrcAiConfig, submissions *submissions) *http.Server {
+//
+// The config is read per request from the holder, which is what lets a reload change
+// what the next request sees; the port and the bind address come from the config the
+// server started on, since a socket is bound once. POST /reload rides the same
+// listener for that reason, and inherits the address - so it checks for loopback
+// itself rather than relying on where the server happens to be bound.
+func newMCPServer(holder *configHolder, submissions *submissions) *http.Server {
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
-		return newAgentServer(cfg, r.Header.Get(runHeader), submissions)
+		return newAgentServer(holder.current(), r.Header.Get(runHeader), submissions)
 	}, nil))
+	mux.HandleFunc("POST /reload", reloadHandler(holder))
 
-	return &http.Server{Addr: fmt.Sprintf(":%d", cfg.Server.Port), Handler: mux}
+	return &http.Server{Addr: fmt.Sprintf(":%d", holder.current().Server.Port), Handler: mux}
 }
 
 // newAgentServer is the tool set one agent run sees, with that run bound into the

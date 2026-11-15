@@ -1,0 +1,515 @@
+package main
+
+// Reloading the config without restarting the server.
+//
+// The config is read once at startup and published from then on: the server runs on
+// whatever configHolder holds, a run keeps the snapshot it claimed with, and every
+// tick takes one at the top of the tick. A reload re-reads the same layers, validates
+// the result the same way startup does, and swaps the pointer - so a prompt, a model,
+// a next map, a timeout or an agent's max can be changed while the queue is running,
+// which is exactly when a person wants to change them and exactly what a restart
+// would destroy.
+//
+// Five settings are not reloadable, because they are not a value the loop reads but a
+// fact the process is committed to: server.port (a bound socket), docker.workDir (the
+// repository every worktree is cut from) and the three mailbox directories (where the
+// ticket files already are). A reload that moves one is refused with every one of them
+// named and the reason given, and the live config keeps serving. The reasons live in
+// restartOnly below, which is the list the doc of OrcAiConfig carries as well.
+//
+// A reload that is refused costs the running server nothing: the diff, the mount check
+// and the rewriting of the files the containers read all happen before the swap, so a
+// config that fails any of them is never the config anything runs on.
+//
+// The two entry points are the same call: SIGHUP, and POST /reload on the MCP
+// listener, which answers with the config paths that differ.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"os/signal"
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+)
+
+// configHolder is the config the server is running on: one pointer behind a mutex, so
+// a reload can publish a new one while the runs already going keep the snapshot they
+// claimed with.
+//
+// A published config is never written to. Every reader - the poll, a run, a request -
+// takes the pointer it wants and holds it for its own duration, which is what makes a
+// swap safe without stopping anything.
+type configHolder struct {
+	// path is the project layer reloads read, the -config argument exactly as
+	// startup took it. The machine's own layer is found the same way every time, so
+	// a reload reads the same two files the process started from.
+	path string
+
+	mu   sync.RWMutex
+	cur  *OrcAiConfig
+	hold *agentGateSet
+
+	// wake is closed and replaced whenever a config is published. The poll waits on
+	// it beside its timer, so a reload that made mailbox.poll shorter is felt at
+	// once rather than when the interval it replaced runs out. A waiter takes the
+	// channel before it reads the config, so a publish between the two is one the
+	// wait sees as already over, and a wake nobody is waiting on costs nothing.
+	wake chan struct{}
+
+	// reloadMu serialises reloads, so a SIGHUP that lands beside a POST cannot have
+	// either diff against a config the other has already replaced.
+	reloadMu sync.Mutex
+}
+
+// newConfigHolder publishes cfg and opens a gate per agent it configures.
+func newConfigHolder(path string, cfg *OrcAiConfig) *configHolder {
+	return &configHolder{path: path, cur: cfg, hold: newAgentGateSet(cfg), wake: make(chan struct{})}
+}
+
+// published is the current wait-for-the-next-config channel. See configHolder.wake.
+func (h *configHolder) published() <-chan struct{} {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.wake
+}
+
+// current is the caller's snapshot of the live config. Nothing that takes one sees it
+// change under it.
+func (h *configHolder) current() *OrcAiConfig {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.cur
+}
+
+// gates are the per-agent limits that go with the live config. The set outlives every
+// config in it: a run holds a slot through the gate its agent had at claim time, and
+// a reload moves limits, not gates.
+func (h *configHolder) gates() *agentGateSet { return h.hold }
+
+// reloadResult is what a reload says it did: the config paths that differ, which is
+// the record a reload leaves of itself.
+type reloadResult struct {
+	Changed []string
+}
+
+// reload re-reads the config layers, validates the result, refuses anything the
+// running process cannot change, and publishes. On any refusal the live config keeps
+// serving and the error says why.
+func (h *configHolder) reload() (reloadResult, error) {
+	h.reloadMu.Lock()
+	defer h.reloadMu.Unlock()
+
+	next, err := loadConfig(h.path)
+	if err != nil {
+		return reloadResult{}, fmt.Errorf("the config does not load: %w", err)
+	}
+
+	live := h.current()
+	changed := configDiff(live, next)
+
+	if refusal := structuralRefusal(live, next, changed); refusal != nil {
+		return reloadResult{}, refusal
+	}
+
+	// Everything a published config has to be able to do, done before it is
+	// published: a mount whose source is missing and a model catalog that cannot be
+	// written are refused here rather than met by a run that starts on the new
+	// config and cannot be built.
+	if err := next.checkMountSources(); err != nil {
+		return reloadResult{}, err
+	}
+	if err := rewriteAgentFiles(live, next, changed); err != nil {
+		return reloadResult{}, fmt.Errorf("the agent files could not be rewritten: %w", err)
+	}
+
+	h.mu.Lock()
+	h.cur = next
+	close(h.wake)
+	h.wake = make(chan struct{})
+	h.mu.Unlock()
+	// The gates follow the config: an agent added gets one, an agent removed is
+	// retired, and every max that moved takes effect for the next claim.
+	h.hold.applyLimits(next)
+
+	return reloadResult{Changed: changed}, nil
+}
+
+// structuralChange refuses a reload that moves a setting the process is committed to.
+// It names each one and says a restart is what moves it.
+type structuralChange struct {
+	paths   []string
+	reasons []string
+}
+
+func (e *structuralChange) Error() string {
+	return strings.Join(e.reasons, "; ")
+}
+
+// restartOnly is the set a reload cannot move, with the reason for each. It is the
+// same set the doc comment of OrcAiConfig lists and each restart field repeats.
+var restartOnly = map[string]string{
+	"server.port":      "it is a bound socket",
+	"docker.workDir":   "it is the repository every worktree is cut from",
+	"mailbox.blocked":  "the ticket files are already there",
+	"mailbox.active":   "the ticket files are already there",
+	"mailbox.complete": "the ticket files are already there",
+}
+
+// structuralRefusal compares the changed paths with the set a running server cannot
+// move, and answers nil when none of them is in it.
+func structuralRefusal(live, next *OrcAiConfig, changed []string) error {
+	var paths, reasons []string
+	for _, path := range changed {
+		why, structural := restartOnly[path]
+		if !structural {
+			continue
+		}
+		paths = append(paths, path)
+		reasons = append(reasons, fmt.Sprintf("%s changes from %s to %s: %s, so a reload cannot move it - restart orc.ai",
+			path, configValueAt(live, path), configValueAt(next, path), why))
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	return &structuralChange{paths: paths, reasons: reasons}
+}
+
+// reloadStatus is the answer POST /reload gives a refused reload: 409 for a setting
+// that needs a new process, 400 for a config that would not have loaded at all.
+func reloadStatus(err error) int {
+	var structural *structuralChange
+	if errors.As(err, &structural) {
+		return http.StatusConflict
+	}
+	return http.StatusBadRequest
+}
+
+// rewriteAgentFiles rewrites the two files the server generates for the containers,
+// when what they are built from changed. Runs read the catalog and the way back to
+// this server out of those files, so a reload that moved docker.modelBaseURL or the
+// model an agent points at has to rewrite them or the change never reaches a run.
+//
+// It is called before the new config is published, so a router that will not answer
+// refuses the reload instead of leaving the next run with a catalog for a model that
+// is not there.
+func rewriteAgentFiles(live, next *OrcAiConfig, changed []string) error {
+	if changedAny(changed, "docker.agentDir") {
+		// The URL inside it is built from server.port, which a reload cannot move, so
+		// this only differs when the directory did.
+		if err := writeMCPConfig(next); err != nil {
+			return err
+		}
+	}
+	if changedAny(changed, "docker.modelBaseURL", "agent.decision.model") || changedAnyPrefix(changed, "agents.", "model", "provider") {
+		if err := writeModelsConfig(next); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// changedAny reports whether any changed path is one of these.
+func changedAny(changed []string, paths ...string) bool {
+	for _, got := range changed {
+		for _, want := range paths {
+			if got == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// changedAnyPrefix reports whether a changed path is one of these fields of any agent:
+// agents.<name>.model and agents.<name>.provider are what the model catalog is built
+// from, and so is an agent appearing or going, which is reported as agents.<name>.
+func changedAnyPrefix(changed []string, prefix string, fields ...string) bool {
+	for _, got := range changed {
+		rest, ok := strings.CutPrefix(got, prefix)
+		if !ok {
+			continue
+		}
+		parts := strings.Split(rest, ".")
+		if len(parts) == 1 || changedAny(parts[1:], fields...) {
+			return true
+		}
+	}
+	return false
+}
+
+// reloadHandler is POST /reload: what SIGHUP does, answered with the paths that
+// changed. It rides the same listener as /mcp, so it inherits the port and the bind
+// address, and it is the reason the reload is checked for coming from the loopback
+// interface: this endpoint rewrites what every future run will do, and a server bound
+// to a routable address must not have that open to the network.
+func reloadHandler(h *configHolder) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !fromLoopback(r) {
+			log.Printf("reload: refused a request from %s: only the loopback interface may reload", r.RemoteAddr)
+			writeReloadJSON(w, http.StatusForbidden, reloadBody{
+				Error: "reload is only allowed from the loopback interface",
+			})
+			return
+		}
+
+		res, err := h.reload()
+		if err != nil {
+			log.Printf("reload: refused: %v", err)
+			body := reloadBody{Error: err.Error()}
+			var structural *structuralChange
+			if errors.As(err, &structural) {
+				body.Structural = structural.paths
+			}
+			writeReloadJSON(w, reloadStatus(err), body)
+			return
+		}
+
+		log.Printf("reload: %s", describeChange(res.Changed))
+		writeReloadJSON(w, http.StatusOK, reloadBody{Reloaded: true, Changed: res.Changed})
+	}
+}
+
+// reloadBody is POST /reload's answer: whether it happened, what changed when it did,
+// and why not when it did not - with the settings named that need a restart.
+type reloadBody struct {
+	Reloaded   bool     `json:"reloaded"`
+	Changed    []string `json:"changed,omitempty"`
+	Structural []string `json:"structural,omitempty"`
+	Error      string   `json:"error,omitempty"`
+}
+
+func writeReloadJSON(w http.ResponseWriter, code int, body reloadBody) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+// describeChange is the log line a reload leaves: what moved, or that nothing did.
+func describeChange(changed []string) string {
+	if len(changed) == 0 {
+		return "nothing changed"
+	}
+	return fmt.Sprintf("%d setting(s) changed: %s", len(changed), strings.Join(changed, ", "))
+}
+
+// fromLoopback reports whether the request reached us from the machine the server is
+// on. A listener reports its peer as an IP:port, so that is what is read: loopback in
+// either family, the v4-in-v6 form a dual-stack listener hands out, and localhost
+// spelled out. An address that cannot be read is not an address to reload for,
+// whatever wrote those bytes into the request.
+func fromLoopback(r *http.Request) bool {
+	host := strings.TrimSpace(r.RemoteAddr)
+	if withoutPort, _, err := net.SplitHostPort(host); err == nil {
+		host = withoutPort
+	}
+	if host == "localhost" {
+		return true // a peer spelled rather than numbered
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false // an address we cannot read is not one we will reload for
+	}
+	return addr.Unmap().IsLoopback()
+}
+
+// reloadOnSIGHUP reloads whenever the process is sent SIGHUP, which is the same call
+// POST /reload makes and the reason a reload works without an HTTP client. What it
+// did, or why it did not, goes to the log, and the process keeps running either way:
+// a bad edit to the config is a log line, not a server that stops.
+func reloadOnSIGHUP(ctx context.Context, h *configHolder) {
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGHUP)
+	defer signal.Stop(sig)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-sig:
+			res, err := h.reload()
+			if err != nil {
+				log.Printf("reload: refused: %v", err)
+				continue
+			}
+			log.Printf("reload: %s", describeChange(res.Changed))
+		}
+	}
+}
+
+// configDiff lists the config paths where two configs disagree, spelled the way the
+// config spells them: agents.coder.prompt, agents.review.next, agent.decision.model,
+// docker.image. An entry of a map that is there on one side only is reported as the
+// entry - agents.intern, added or removed whole - and a list is one path rather than
+// one per element, since a replaced list says nothing element by element.
+//
+// Fields the config file cannot say - Name, Instance, the files that were read - are
+// not paths and are left out.
+func configDiff(live, next *OrcAiConfig) []string {
+	var out []string
+	diffValue(reflect.ValueOf(*live), reflect.ValueOf(*next), "", &out)
+	sort.Strings(out)
+	return out
+}
+
+func diffValue(a, b reflect.Value, path string, out *[]string) {
+	for a.Kind() == reflect.Pointer {
+		if a.IsNil() || b.IsNil() {
+			if a.IsNil() != b.IsNil() {
+				*out = append(*out, path)
+			}
+			return
+		}
+		a, b = a.Elem(), b.Elem()
+	}
+
+	switch a.Kind() {
+	case reflect.Struct:
+		for i := 0; i < a.NumField(); i++ {
+			field := a.Type().Field(i)
+			name, ok := configFieldName(field)
+			if !ok {
+				continue
+			}
+			child := name
+			if path != "" {
+				child = path + "." + name
+			}
+			diffValue(a.Field(i), b.Field(i), child, out)
+		}
+
+	case reflect.Map:
+		if a.Type().Elem().Kind() != reflect.Struct {
+			// A map of values - agents.<name>.next - is one setting: the whole of it
+			// is what changed, and a path per key would read as five.
+			if !sameValue(a, b) {
+				*out = append(*out, path)
+			}
+			return
+		}
+		// A map of entries - the agents - is compared entry by entry, so a reload
+		// names the field rather than the map.
+		for _, key := range unionOfKeys(a, b) {
+			child := path + "." + key
+			av, bv := a.MapIndex(reflect.ValueOf(key)), b.MapIndex(reflect.ValueOf(key))
+			if !av.IsValid() || !bv.IsValid() {
+				*out = append(*out, child)
+				continue
+			}
+			diffValue(av, bv, child, out)
+		}
+
+	default:
+		if !sameValue(a, b) {
+			*out = append(*out, path)
+		}
+	}
+}
+
+// sameValue answers whether two config values say the same thing. A list or map that
+// is unset and one that is set to nothing say the same thing - neither names anything -
+// and everything else is compared by value, which for a pointer means what it points
+// at rather than where.
+func sameValue(a, b reflect.Value) bool {
+	switch a.Kind() {
+	case reflect.Slice, reflect.Map:
+		if a.Len() == 0 && b.Len() == 0 {
+			return true
+		}
+	}
+	return reflect.DeepEqual(a.Interface(), b.Interface())
+}
+
+// configFieldName is what a field is called in the config file: its yaml tag, and not
+// at all when the file cannot say it - an unexported field, or one tagged "-", which
+// is filled in at run time rather than read.
+func configFieldName(field reflect.StructField) (string, bool) {
+	if field.PkgPath != "" {
+		return "", false
+	}
+	name, _, _ := strings.Cut(field.Tag.Get("yaml"), ",")
+	switch name {
+	case "-":
+		return "", false
+	case "":
+		return strings.ToLower(field.Name), true
+	default:
+		return name, true
+	}
+}
+
+// unionOfKeys is the keys of both maps, sorted, so a diff reads the same way twice.
+func unionOfKeys(a, b reflect.Value) []string {
+	seen := map[string]bool{}
+	var keys []string
+	for _, m := range []reflect.Value{a, b} {
+		for _, k := range m.MapKeys() {
+			key := fmt.Sprint(k.Interface())
+			if !seen[key] {
+				seen[key] = true
+				keys = append(keys, key)
+			}
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// configValueAt spells the value a config holds at a dotted path, for the refusal that
+// has to say what changed from what to what. Everything reads as %v, with the two
+// answers a person needs to tell apart: nothing where the config says nothing, and
+// unset where the field has no value at all.
+func configValueAt(cfg *OrcAiConfig, path string) string {
+	v := reflect.ValueOf(cfg)
+	for _, seg := range strings.Split(path, ".") {
+		for v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				return "unset"
+			}
+			v = v.Elem()
+		}
+		switch v.Kind() {
+		case reflect.Struct:
+			found := false
+			for i := 0; i < v.NumField(); i++ {
+				if name, ok := configFieldName(v.Type().Field(i)); ok && name == seg {
+					v, found = v.Field(i), true
+					break
+				}
+			}
+			if !found {
+				return "unset"
+			}
+		case reflect.Map:
+			mv := v.MapIndex(reflect.ValueOf(seg).Convert(v.Type().Key()))
+			if !mv.IsValid() {
+				return "unset"
+			}
+			v = mv
+		default:
+			return "unset"
+		}
+	}
+	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return "unset"
+		}
+		v = v.Elem()
+	}
+	switch v.Kind() {
+	case reflect.Map, reflect.Slice:
+		if v.Len() == 0 {
+			return "nothing"
+		}
+	}
+	return fmt.Sprintf("%v", v.Interface())
+}

@@ -134,7 +134,13 @@ func serve(cfgPath string) {
 	defer stop()
 
 	submissions := newSubmissions()
-	srv := newMCPServer(cfg, submissions)
+
+	// Everything after this point reads the config through the holder, so SIGHUP or
+	// POST /reload can publish a new one while the server runs. The two writes above
+	// and the bind below are the startup-only parts: they belong to the config the
+	// process started on, and a reload that moves one of their settings is refused.
+	holder := newConfigHolder(cfgPath, cfg)
+	srv := newMCPServer(holder, submissions)
 
 	// Bind before the mailbox starts. A task lifted out of the backlog becomes a
 	// container, and the first thing that container wants is this endpoint, so a port
@@ -148,12 +154,19 @@ func serve(cfgPath string) {
 
 	go shutdownOnSignal(ctx, srv)
 
+	// SIGHUP re-reads the same layers and publishes, which is the reload a person at a
+	// terminal has; POST /reload on the listener below does the same thing and answers
+	// with what changed. Neither restarts anything: the runs in flight finish on the
+	// config they claimed with.
+	go reloadOnSIGHUP(ctx, holder)
+	log.Print("Reload the config with SIGHUP or POST /reload")
+
 	// The active directory holds every queued and in-flight task: a bare <task
 	// id>.<ext> there is queued - waiting for its agent's slot, or still inside
 	// the two intervals a save takes to settle - <task id>.<run id>.<ext>.wip
 	// means a container is working on it now, and anything that is not a task
 	// file at all is left where it landed.
-	go serveMailbox(ctx, cfg, cfg.Mailbox.Active, submissions)
+	go serveMailbox(ctx, holder, cfg.Mailbox.Active, submissions)
 
 	log.Printf("Polling %s every %s (max runs at once per agent: %s)",
 		cfg.Mailbox.Active, cfg.Mailbox.Poll, agentSlots(cfg))
@@ -164,8 +177,10 @@ func serve(cfgPath string) {
 }
 
 // agentSlots is the startup log's one statement of concurrency: what each agent
-// may run at once. agent.max is deliberately left out - it is not enforced, so
-// saying it would be advertising a limit the server does not keep.
+// may run at once, spelled from the config the process started on. These are the
+// per-agent limits, agents.<name>.max, which the gates enforce and a reload can move;
+// agent.max, the intended global limit, is deliberately left out - it is not enforced,
+// so saying it would be advertising a limit the server does not keep.
 func agentSlots(cfg *OrcAiConfig) string {
 	if len(cfg.Agents) == 0 {
 		return "none configured"

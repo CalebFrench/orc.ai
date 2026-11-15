@@ -268,6 +268,7 @@ agent:
 		"a negative ticket budget":  "    ticket: -100\n",
 		"a result budget of none":   "    result: 0\n",
 		"a negative result budget":  "    result: -1\n",
+		"two credentials at once":   "    keyFile: /run/secrets/key\n    keyEnv: ROUTER_KEY\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := loadWorkflowConfig(t, head+tail); err == nil {

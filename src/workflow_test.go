@@ -103,6 +103,7 @@ type decisionRouter struct {
 	mu      sync.Mutex
 	n       int
 	gotPath string
+	gotAuth string
 	gotReq  decisionRequest
 	gotRaw  string
 
@@ -123,7 +124,7 @@ func newDecisionRouter(t *testing.T, status int, answer string) *decisionRouter 
 		}
 		r.mu.Lock()
 		r.n++
-		r.gotPath, r.gotReq, r.gotRaw = req.URL.Path, d, string(raw)
+		r.gotPath, r.gotAuth, r.gotReq, r.gotRaw = req.URL.Path, req.Header.Get("Authorization"), d, string(raw)
 		r.mu.Unlock()
 
 		w.WriteHeader(r.status)
@@ -152,6 +153,18 @@ func (r *decisionRouter) request(t *testing.T) (string, decisionRequest) {
 		t.Fatalf("the decision endpoint was never asked")
 	}
 	return r.gotPath, r.gotReq
+}
+
+// authorization is the Authorization header of the last request, which is how a
+// test says the configured key was sent.
+func (r *decisionRouter) authorization(t *testing.T) string {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.n == 0 {
+		t.Fatalf("the decision endpoint was never asked")
+	}
+	return r.gotAuth
 }
 
 // choice is an answer body with one choice and the weights that stand behind it.
@@ -1221,5 +1234,87 @@ func TestHandedOnTicketsWaitBehindTheAgentsMax(t *testing.T) {
 	})
 	if !mailboxHas(active, held+".md") {
 		t.Errorf("the ticket that never ran left the queue: %s", listing(active))
+	}
+}
+
+// twoCandidates is the config and ticket the key tests hand off: a review that
+// offers two stages, and a ticket shaped like a finished run.
+func twoCandidates(t *testing.T) (*OrcAiConfig, string) {
+	t.Helper()
+	cfg := workflowCfg(t, map[string]AgentSpec{
+		"review": {Provider: "p", Model: "m", Next: map[string]string{
+			"commit": "the work stands as it is",
+			"coder":  "there are defects to fix",
+		}},
+		"coder":  {Provider: "p", Model: "m", Next: map[string]string{"review": ""}},
+		"commit": {Provider: "p", Model: "m", Next: map[string]string{"complete": ""}},
+	})
+	path := workflowTicket(t, cfg.Mailbox.Blocked, task.Header{ID: "t-1", Agent: "review"},
+		"## t-1\nbuild the thing", "## Results\n\nEverything builds; two nits left.")
+	return cfg, path
+}
+
+// TestHandOffSendsTheKeyFromAFile: the key file holds the key and nothing else, and
+// what goes on the wire is a bearer token made of it.
+func TestHandOffSendsTheKeyFromAFile(t *testing.T) {
+	cfg, path := twoCandidates(t)
+	keyPath := filepath.Join(t.TempDir(), "api-key")
+	if err := os.WriteFile(keyPath, []byte("s3cret-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Agent.Decision.KeyFile = keyPath
+	router := newDecisionRouter(t, http.StatusOK, choice("commit", map[string]float64{"commit": 0.93, "coder": 0.07}))
+	cfg.Docker.ModelBaseURL = router.url()
+
+	logs := captureLog(t)
+	handOff(context.Background(), cfg, cfg.Agents["review"], path)
+
+	if got, want := router.authorization(t), "Bearer s3cret-key"; got != want {
+		t.Errorf("Authorization = %q, want %q", got, want)
+	}
+	// The source is named and the key is not: a refusal has to say where the key
+	// came from without ever printing it.
+	if !strings.Contains(strings.Join(logs.lines(), "\n"), keyPath) {
+		t.Errorf("the log does not name the key's source %s:\n%s", keyPath, strings.Join(logs.lines(), "\n"))
+	}
+	if strings.Contains(strings.Join(logs.lines(), "\n"), "s3cret-key") {
+		t.Errorf("the log carries the key itself:\n%s", strings.Join(logs.lines(), "\n"))
+	}
+}
+
+// TestHandOffSendsNoKeyWhenNoneIsConfigured: a router that wants no key is the
+// default, so no Authorization header goes out at all.
+func TestHandOffSendsNoKeyWhenNoneIsConfigured(t *testing.T) {
+	cfg, path := twoCandidates(t)
+	router := newDecisionRouter(t, http.StatusOK, choice("commit", map[string]float64{"commit": 0.93, "coder": 0.07}))
+	cfg.Docker.ModelBaseURL = router.url()
+
+	captureLog(t)
+	handOff(context.Background(), cfg, cfg.Agents["review"], path)
+
+	if got := router.authorization(t); got != "" {
+		t.Errorf("Authorization = %q, want no header when no key is configured", got)
+	}
+}
+
+// TestHandOffWithAKeyFileThatIsNotThereStaysBlocked: a key that cannot be read is a
+// refusal before the router is asked anything, not a request without it.
+func TestHandOffWithAKeyFileThatIsNotThereStaysBlocked(t *testing.T) {
+	cfg, path := twoCandidates(t)
+	cfg.Agent.Decision.KeyFile = filepath.Join(t.TempDir(), "absent")
+	router := newDecisionRouter(t, http.StatusOK, choice("commit", map[string]float64{"commit": 0.93, "coder": 0.07}))
+	cfg.Docker.ModelBaseURL = router.url()
+
+	logs := captureLog(t)
+	handOff(context.Background(), cfg, cfg.Agents["review"], path)
+
+	if n := router.asked(); n != 0 {
+		t.Errorf("the router was asked %d times, want none when the key cannot be read", n)
+	}
+	if !strings.Contains(strings.Join(logs.lines(), "\n"), "keyFile") {
+		t.Errorf("the log does not say the key file could not be read:\n%s", strings.Join(logs.lines(), "\n"))
+	}
+	if got := wipOf(cfg.Mailbox.Active, "t-1"); len(got) != 0 {
+		t.Errorf("t-1 is left claimed: %v", got)
 	}
 }

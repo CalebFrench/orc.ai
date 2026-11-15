@@ -194,7 +194,15 @@ func decideStage(ctx context.Context, cfg *OrcAiConfig, id string, next map[stri
 	}
 
 	options := strings.Join(sortedKeys(next), ", ")
-	answer, raw, err := askDecision(ctx, base, model, state.Text, next)
+	key, keySource, err := cfg.Agent.Decision.DecisionKey()
+	if err != nil {
+		log.Printf("workflow[%s]: %v: it stays in %s for a person", id, err, cfg.Mailbox.Blocked)
+		return "", false
+	}
+	if keySource != "" {
+		log.Printf("workflow[%s]: asking %s with the key from %s", id, model, keySource)
+	}
+	answer, raw, err := askDecision(ctx, base, model, state.Text, next, key)
 	if err != nil {
 		log.Printf("workflow[%s]: %s between %s: %v", id, model, options, err)
 		if strings.TrimSpace(raw) != "" {
@@ -227,7 +235,7 @@ func decideStage(ctx context.Context, cfg *OrcAiConfig, id string, next map[stri
 // askDecision posts the one request a multi-candidate hand-off is decided by and
 // reads the answer back. The second result is the router's body as it came, which
 // is what a refusal is reported with; it is empty when nothing was read.
-func askDecision(ctx context.Context, base, model, state string, criteria map[string]string) (decisionAnswer, string, error) {
+func askDecision(ctx context.Context, base, model, state string, criteria map[string]string, key string) (decisionAnswer, string, error) {
 	payload, err := json.Marshal(decisionRequest{
 		Model: model,
 		State: state,
@@ -252,6 +260,9 @@ func askDecision(ctx context.Context, base, model, state string, criteria map[st
 		return decisionAnswer{}, "", fmt.Errorf("%s: %w", url, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
 
 	resp, err := (&http.Client{Timeout: decisionTimeout}).Do(req)
 	if err != nil {

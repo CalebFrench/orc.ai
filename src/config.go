@@ -263,6 +263,13 @@ type DecisionSettings struct {
 	// are positive, and neither is a wall; see DecisionBudget.
 	Ticket *int `yaml:"ticket"`
 	Result *int `yaml:"result"`
+
+	// KeyFile is a file whose whole contents are the key the decision endpoint
+	// wants, trimmed; KeyEnv names an environment variable holding it instead. At
+	// most one of them is set, and the key is never written into this file. A
+	// router that wants no key has neither, which is the default.
+	KeyFile string `yaml:"keyFile"`
+	KeyEnv  string `yaml:"keyEnv"`
 }
 
 // The defaults of the decision block and of the hop cap: a starting point rather
@@ -324,7 +331,44 @@ func (d DecisionSettings) validate() error {
 	if d.Result != nil && *d.Result <= 0 {
 		return fmt.Errorf("config: agent.decision.result is %d: a share of the state budget is a positive count of tokens", *d.Result)
 	}
+	if strings.TrimSpace(d.KeyFile) != "" && strings.TrimSpace(d.KeyEnv) != "" {
+		return fmt.Errorf("config: agent.decision sets both keyFile and keyEnv: name one, since there is no order between two credentials")
+	}
 	return nil
+}
+
+// DecisionKey returns the key to send as a bearer token to the decision endpoint,
+// and where it came from so a refusal can say which source was used. Both empty
+// means no key is configured, which is what a router wanting none looks like.
+//
+// The value is read at the moment it is needed and is never logged: the source is
+// what a person needs to see when a request is refused.
+func (d DecisionSettings) DecisionKey() (key, source string, err error) {
+	if file := strings.TrimSpace(d.KeyFile); file != "" {
+		path, err := resolveMountSource(file)
+		if err != nil {
+			return "", "", fmt.Errorf("config: agent.decision.keyFile %q: %w", file, err)
+		}
+		source = "file " + path
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return "", source, fmt.Errorf("config: agent.decision.keyFile: %w", err)
+		}
+		key = strings.TrimSpace(string(data))
+		if key == "" {
+			return "", source, fmt.Errorf("config: agent.decision.keyFile %s is empty: it holds the key and nothing else", path)
+		}
+		return key, source, nil
+	}
+	if name := strings.TrimSpace(d.KeyEnv); name != "" {
+		source = "env " + name
+		key := strings.TrimSpace(os.Getenv(name))
+		if key == "" {
+			return "", source, fmt.Errorf("config: agent.decision.keyEnv %s is not set in this environment", name)
+		}
+		return key, source, nil
+	}
+	return "", "", nil
 }
 
 type OrcAiConfig struct {

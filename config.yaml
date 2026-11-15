@@ -10,6 +10,13 @@ agent:
   # renderer drops. On while we are getting a feel for what pi does; off makes a run log
   # readable again.
   showEvents: false
+  # The model that picks a stage when an agent offers more than one. One setting for the
+  # server: choosing the next stage is infrastructure, not a stage's own work.
+  decision:
+    model: OpenJev-GGUF
+    # The router wants a key on /v1/systemone and none on /v1/models. The file holds
+    # the key and nothing else; it is read when a decision is made and never logged.
+    keyFile: ~/.config/sops-nix/secrets/local-router/api-key
 
 docker:
   image: orc-ai:latest
@@ -49,6 +56,9 @@ agents:
     # One at a time: a coder run is the expensive thing on this router, and the second slot
     # only competed with the first for the same model.
     max: 1
+    # A coder goes straight to review: there is always something to look at, and the review
+    # is what decides whether it is any good.
+    next: {review: ""}
     # A long run is not a stuck one: tonight's slowest coder took eighty minutes, so four
     # hours is the point where waiting stops being cheaper than starting over.
     timeout: 4h
@@ -66,6 +76,11 @@ agents:
     model: Qwen3.6-35B-A3B
     max: 2
     timeout: 4h
+    # A review either sends the work back to the coder or leaves the ticket for a person. It
+    # never commits: that is the commit agent's job, and it is not in the chain yet.
+    next:
+      coder: there are defects to fix
+      blocked: the work stands as it is, and a person decides what happens next
     # workMode left at its default: a reviewer that cannot edit the code it is judging
     # is a mount, not an instruction.
     prompt: |
@@ -105,6 +120,9 @@ agents:
     # repository's git directory writable - the two things a coder has.
     workMode: rw
     gitDir: true
+    # A commit is the end of the chain: it leaves the branch on main's tip with a clean tree,
+    # which is exactly what the completion needs.
+    next: {complete: ""}
     prompt: |
       You are committing this task's work and putting its branch on top of main, and nothing else.
 

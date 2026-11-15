@@ -561,21 +561,14 @@ func queuedCfg(t *testing.T, agents map[string]AgentSpec) (cfg *OrcAiConfig, act
 	repo := t.TempDir()
 	gitRepo(t, repo)
 
+	mb, _, _, _ := newMailbox(t)
 	cfg = gitCfg(t, repo, filepath.Join(t.TempDir(), "worktrees"))
 	cfg.Docker.Image = "orc.ai"
-	active = filepath.Join(t.TempDir(), "active")
-	blocked = filepath.Join(t.TempDir(), "blocked")
-	for _, dir := range []string{active, blocked} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatalf("mkdir %s: %v", dir, err)
-		}
-	}
-	cfg.Mailbox.Active = active
-	cfg.Mailbox.Blocked = blocked
+	cfg.Mailbox = mb.Mailbox
 	cfg.Mailbox.TaskExt = []string{".md"}
 	cfg.Mailbox.Poll = 10 * time.Millisecond
 	cfg.Agents = agents
-	return cfg, active, blocked
+	return cfg, mb.Mailbox.Active, mb.Mailbox.Blocked
 }
 
 // queuedTask writes one task file into active and answers its path.
@@ -657,19 +650,6 @@ func historyOf(t *testing.T, path string) []task.HistoryEntry {
 		t.Fatalf("parse %s: %v", path, err)
 	}
 	return header.History
-}
-
-// eventually fails the test if pred is not true within timeout.
-func eventually(t *testing.T, timeout time.Duration, what string, pred func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if pred() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %s", what)
 }
 
 // TestQueuedTaskStaysBareUntilItsSlot drives the mailbox with an agent at max
@@ -1165,21 +1145,13 @@ func TestEligibleTasksOrdersByPriorityThenArrival(t *testing.T) {
 }
 
 // depsCfg is a mailbox config pointed at fresh directories under one temp
-// root, for the dependency checks straight off the filesystem without a poll.
+// root, for the dependency checks straight off the filesystem without a poll:
+// the harness mailbox with its task extensions, nothing else.
 func depsCfg(t *testing.T) *OrcAiConfig {
 	t.Helper()
-	root := t.TempDir()
-	cfg := &OrcAiConfig{}
-	cfg.Mailbox.Active = filepath.Join(root, "active")
-	cfg.Mailbox.Blocked = filepath.Join(root, "blocked")
-	cfg.Mailbox.Complete = filepath.Join(root, "complete")
-	cfg.Mailbox.TaskExt = []string{".md"}
-	for _, d := range []string{cfg.Mailbox.Active, cfg.Mailbox.Blocked, cfg.Mailbox.Complete} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatalf("mkdir %s: %v", d, err)
-		}
-	}
-	return cfg
+	mb, _, _, _ := newMailbox(t)
+	mb.Mailbox.TaskExt = []string{".md"}
+	return mb
 }
 
 // depTicket writes a plain ticket for id into dir, with depends-on naming

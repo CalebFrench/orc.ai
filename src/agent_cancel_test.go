@@ -99,19 +99,6 @@ func processExitCode(err error) int64 {
 	return int64(ee.ExitCode())
 }
 
-// waitFor waits for cond, the way these tests wait for a line to appear in a
-// file or log a process is writing.
-func waitFor(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
 // startRunAgent runs runAgent in its own goroutine and answers with the wait:
 // the test signals the process from its own goroutine while the run is in
 // flight, and the wait fails the test if the run does not end - the cancel
@@ -164,7 +151,7 @@ exec sleep 300
 	// The turn is in flight, and it stays in flight: no settled, so no nudge
 	// can have gone out. The cancel arrives as the kill.
 	logPath := filepath.Join(cfg.Agent.LogDir, rpcTestID, agent.Name+"-"+rpcTestRun+task.LogSuffix)
-	waitFor(t, "the run's first output", func() bool {
+	eventually(t, 10*time.Second, "the run's first output", func() bool {
 		data, err := os.ReadFile(logPath)
 		return err == nil && bytes.Contains(data, []byte("mid turn, then nothing"))
 	})
@@ -328,7 +315,7 @@ while :; do sleep 1; done
 
 	// The turn settled without submitting, so the nudge went out: the run is
 	// in the shape a cancel finds - the nudge in flight, the process alive.
-	waitFor(t, "the nudge to reach the process", func() bool {
+	eventually(t, 10*time.Second, "the nudge to reach the process", func() bool {
 		data, err := os.ReadFile(commands)
 		return err == nil && bytes.Contains(data, []byte(rpcTestRun+"-nudge-1"))
 	})

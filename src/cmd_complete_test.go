@@ -25,9 +25,10 @@ func completeFixtures(t *testing.T, id string) *OrcAiConfig {
 	gitRepo(t, repo)
 	goModuleIn(t, repo)
 
+	// The mailbox is the harness's; the rest of the config is the gitCfg's.
+	mb, _, _, _ := newMailbox(t)
 	cfg := gitCfg(t, repo, worktrees)
-	cfg.Mailbox.Blocked = filepath.Join(t.TempDir(), "blocked")
-	cfg.Mailbox.Complete = filepath.Join(t.TempDir(), "complete")
+	cfg.Mailbox = mb.Mailbox
 	cfg.Mailbox.TaskExt = []string{task.MarkdownSuffix}
 
 	for _, kv := range [][2]string{
@@ -37,13 +38,7 @@ func completeFixtures(t *testing.T, id string) *OrcAiConfig {
 		t.Setenv(kv[0], kv[1])
 	}
 
-	if err := os.MkdirAll(cfg.Mailbox.Blocked, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(cfg.Mailbox.Blocked, id+task.MarkdownSuffix)
-	if err := os.WriteFile(path, []byte("---\nid: "+id+"\nagent: coder\n---\n# the work\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeTask(t, cfg.Mailbox.Blocked, task.Header{ID: id, Agent: "coder"}, "# the work\n")
 	return cfg
 }
 

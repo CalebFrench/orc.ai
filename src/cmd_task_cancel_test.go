@@ -3,9 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -44,22 +42,25 @@ func cancelCfg(t *testing.T) *OrcAiConfig {
 	return cfg
 }
 
-// writeCancelTask writes a task file named name into dir.
-func writeCancelTask(t *testing.T, dir, name string) string {
-	t.Helper()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, []byte(cancelTicketBody), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
+// cancelTicketHeader and cancelTicketBody are the ticket a cancel resolves
+// against: the header is what the cancel keys on, and the body is not read.
+var cancelTicketHeader = task.Header{ID: cancelTestID, Agent: "human", Priority: 5}
 
-// cancelTicketBody is a minimal ticket body: the header is what the cancel
-// resolves against, and the body is not read.
-const cancelTicketBody = "---\nid: cancel-me-1a2b3c4d\nagent: human\npriority: 5\n---\n# cancel me\n"
+const cancelTicketBody = "# cancel me\n"
+
+// writeClaimedTask writes the cancel ticket in the name the mailbox leaves
+// while a run is in flight - <id>.<run>.md.wip, the one shape writeTask does
+// not write, because the .wip is what the cancel reads to say "run X has no
+// container". It writes with writeTask and renames the way a claim does.
+func writeClaimedTask(t *testing.T, dir, run string) string {
+	t.Helper()
+	path := writeTask(t, dir, cancelTicketHeader, cancelTicketBody)
+	wip := strings.TrimSuffix(path, task.MarkdownSuffix) + "." + run + task.MarkdownSuffix + task.WIPSuffix
+	if err := os.Rename(path, wip); err != nil {
+		t.Fatal(err)
+	}
+	return wip
+}
 
 // cancelSeams records what the cancel asked of the daemon, with the answers
 // a test decides on.
@@ -101,7 +102,7 @@ func installCancelSeams(t *testing.T, answers map[string][]docker.RunInfo, codes
 func TestTaskCancelStopsTheTaskRun(t *testing.T) {
 	cfg := cancelCfg(t)
 	run := cancelTestRun(t)
-	writeCancelTask(t, cfg.Mailbox.Active, fmt.Sprintf("%s.%s.md.wip", cancelTestID, run))
+	writeClaimedTask(t, cfg.Mailbox.Active, run)
 
 	seams := installCancelSeams(t, map[string][]docker.RunInfo{
 		cancelTestID: {{
@@ -141,7 +142,7 @@ func TestTaskCancelStopsTheTaskRun(t *testing.T) {
 func TestTaskCancelStopsEveryContainerItFinds(t *testing.T) {
 	cfg := cancelCfg(t)
 	run1, run2 := cancelTestRun(t), cancelTestRun(t)
-	writeCancelTask(t, cfg.Mailbox.Active, fmt.Sprintf("%s.%s.md.wip", cancelTestID, run1))
+	writeClaimedTask(t, cfg.Mailbox.Active, run1)
 
 	seams := installCancelSeams(t, map[string][]docker.RunInfo{
 		cancelTestID: {
@@ -169,25 +170,23 @@ func TestTaskCancelStopsEveryContainerItFinds(t *testing.T) {
 func TestTaskCancelSaysSoWhenNothingIsRunning(t *testing.T) {
 	cases := []struct {
 		name     string
-		fileName string
 		dir      func(cfg *OrcAiConfig) string
+		claimed  bool // the <id>.<run>.md.wip the mailbox leaves while a run is in flight
 		wantLine string
 	}{
 		{
 			name:     "queued",
-			fileName: cancelTestID + ".md",
 			dir:      func(cfg *OrcAiConfig) string { return cfg.Mailbox.Active },
 			wantLine: "nothing to cancel: queued, no run yet",
 		},
 		{
 			name:     "run whose container is gone",
-			fileName: fmt.Sprintf("%s.%s.md.wip", cancelTestID, cancelTestRun(t)),
 			dir:      func(cfg *OrcAiConfig) string { return cfg.Mailbox.Active },
+			claimed:  true,
 			wantLine: "has no container",
 		},
 		{
 			name:     "in blocked",
-			fileName: cancelTestID + ".md",
 			dir:      func(cfg *OrcAiConfig) string { return cfg.Mailbox.Blocked },
 			wantLine: "no container carries the task's label",
 		},
@@ -195,7 +194,12 @@ func TestTaskCancelSaysSoWhenNothingIsRunning(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := cancelCfg(t)
-			path := writeCancelTask(t, tc.dir(cfg), tc.fileName)
+			var path string
+			if tc.claimed {
+				path = writeClaimedTask(t, tc.dir(cfg), cancelTestRun(t))
+			} else {
+				path = writeTask(t, tc.dir(cfg), cancelTicketHeader, cancelTicketBody)
+			}
 
 			seams := installCancelSeams(t, nil, nil)
 

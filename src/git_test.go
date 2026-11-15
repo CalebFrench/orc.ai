@@ -8,58 +8,6 @@ import (
 	"testing"
 )
 
-// gitEnv is the environment every test commit is made with: an author and a
-// committer, so git needs no machine identity and reads none. It drops the
-// ambient GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE as well: a test run inside
-// an agent container inherits those variables, and git with them would operate
-// against the container's read-only repository rather than the throwaway one
-// the test is building. TestMain unsets the same three for the whole binary;
-// this is belt and braces for the commands that get an explicit environment.
-func gitEnv() []string {
-	env := make([]string, 0, len(os.Environ()))
-	for _, e := range os.Environ() {
-		if k := e[:strings.IndexByte(e, '=')]; k == "GIT_DIR" || k == "GIT_WORK_TREE" || k == "GIT_INDEX_FILE" {
-			continue
-		}
-		env = append(env, e)
-	}
-	return append(env,
-		"GIT_AUTHOR_NAME=orc", "GIT_AUTHOR_EMAIL=orc@example.com",
-		"GIT_COMMITTER_NAME=orc", "GIT_COMMITTER_EMAIL=orc@example.com")
-}
-
-// gitRepo makes a throwaway repository at dir with one commit, so a test has
-// something to cut a worktree from. It signs its own commits, so no machine
-// identity is needed or read.
-func gitRepo(t *testing.T, dir string) {
-	t.Helper()
-
-	env := gitEnv()
-	commit := func(msg, file, contents string) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(dir, file), []byte(contents), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		for _, args := range [][]string{
-			{"-C", dir, "add", file},
-			{"-C", dir, "commit", "-m", msg, file},
-		} {
-			cmd := exec.Command("git", args...)
-			cmd.Env = env
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, out)
-			}
-		}
-	}
-
-	cmd := exec.Command("git", "-c", "init.defaultBranch=main", "init", dir)
-	cmd.Env = env
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git init: %v: %s", err, out)
-	}
-	commit("first", "README.md", "a project\n")
-}
-
 // gitCfg is a config shaped like a loaded one: a repository at docker.workDir and
 // worktrees under git.workDir.
 func gitCfg(t *testing.T, repo, worktrees string) *OrcAiConfig {

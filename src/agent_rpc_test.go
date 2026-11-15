@@ -54,8 +54,9 @@ exit 0
 `
 
 // rpcFixture is a mailbox and an agent ready to run one task against a fake
-// pi: a config pointed at a real repository, a claimed task file, and the
-// agent it names.
+// pi: a loaded config pointed at a real repository, the harness mailbox, a
+// claimed task file and the agent it names. It leaves nothing running - the
+// run is started by the test that takes the fixture.
 func rpcFixture(t *testing.T) (*OrcAiConfig, AgentSpec, string) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
@@ -71,11 +72,12 @@ func rpcFixture(t *testing.T) (*OrcAiConfig, AgentSpec, string) {
 	cfg.Docker.WorkDir = repo
 	cfg.Git.WorktreeDir = filepath.Join(t.TempDir(), "worktrees")
 	cfg.Agent.LogDir = filepath.Join(t.TempDir(), "logs")
-	for _, dir := range []string{cfg.Mailbox.Active, cfg.Mailbox.Blocked} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
+
+	// The mailbox is the harness's; the config keeps the loaded defaults for
+	// everything else.
+	mb, _, _, _ := newMailbox(t)
+	cfg.Mailbox = mb.Mailbox
+	cfg.Mailbox.TaskExt = []string{task.MarkdownSuffix}
 	cfg.Agents = map[string]AgentSpec{
 		"coder": {Provider: "p", Model: "m", WorkMode: WorkModeReadWrite},
 	}
@@ -87,11 +89,14 @@ func rpcFixture(t *testing.T) (*OrcAiConfig, AgentSpec, string) {
 		t.Fatal("the agent the fixture just set is not configured")
 	}
 
-	wip := filepath.Join(cfg.Mailbox.Active, rpcTestID+"."+rpcTestRun+".md.wip")
-	if err := os.WriteFile(wip, []byte("---\nid: "+rpcTestID+"\nagent: coder\n---\n\n## Fake work\n"), 0o644); err != nil {
+	// The claimed task: writeTask writes the plain file, the rename is the
+	// claim, in the name the ticket carries while a run is in flight.
+	wip := writeTask(t, cfg.Mailbox.Active, task.Header{ID: rpcTestID, Agent: "coder"}, "\n## Fake work\n")
+	claimed := strings.TrimSuffix(wip, task.MarkdownSuffix) + "." + rpcTestRun + task.MarkdownSuffix + task.WIPSuffix
+	if err := os.Rename(wip, claimed); err != nil {
 		t.Fatal(err)
 	}
-	return cfg, agent, wip
+	return cfg, agent, claimed
 }
 
 // runAgainstFakePi drives the fixture's claimed task through one normal run,

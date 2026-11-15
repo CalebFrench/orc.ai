@@ -3,7 +3,6 @@
 package main
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -25,28 +24,12 @@ func resolveTestCfg(t *testing.T) *OrcAiConfig {
 
 const resolveExampleID = "task-names-allow-only-safe-characters-d2e11bf5"
 
-// writePlainTask writes a plain <id>.md into dir with the id in its
-// frontmatter, so name and id say the same thing.
-func writePlainTask(t *testing.T, dir, id string) {
-	t.Helper()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	data, err := task.Encode(task.Header{ID: id, Agent: "human", Priority: 5}, []byte("# "+id+"\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, id+".md"), data, 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // A reference that names no task says where the resolver looked, and names the
 // reference that would have matched when one exists - so the next attempt can
 // type it.
 func TestResolveOneRefusesANoMatchWithTheReferenceThatWouldHaveMatched(t *testing.T) {
 	cfg := resolveTestCfg(t)
-	writePlainTask(t, cfg.Mailbox.Blocked, resolveExampleID)
+	writeTask(t, cfg.Mailbox.Blocked, task.Header{ID: resolveExampleID, Agent: "human", Priority: 5}, "# "+resolveExampleID+"\n")
 
 	_, err := resolveOne([]string{cfg.Mailbox.Blocked}, "d2e11bf5", cfg.Mailbox.TaskExt)
 	if err == nil {
@@ -74,8 +57,8 @@ func TestResolveOneRefusesANoMatchWithTheReferenceThatWouldHaveMatched(t *testin
 // its own line: the refusal lists, it does not choose.
 func TestResolveOneRefusesSeveralMatchesByListingThem(t *testing.T) {
 	cfg := resolveTestCfg(t)
-	writePlainTask(t, cfg.Mailbox.Blocked, "fix-1a4b3c4d")
-	writePlainTask(t, cfg.Mailbox.Blocked, "fix-2b5c6d7e")
+	writeTask(t, cfg.Mailbox.Blocked, task.Header{ID: "fix-1a4b3c4d", Agent: "human", Priority: 5}, "# fix-1a4b3c4d\n")
+	writeTask(t, cfg.Mailbox.Blocked, task.Header{ID: "fix-2b5c6d7e", Agent: "human", Priority: 5}, "# fix-2b5c6d7e\n")
 
 	_, err := resolveOne([]string{cfg.Mailbox.Blocked}, "fix*", cfg.Mailbox.TaskExt)
 	if err == nil {
@@ -105,7 +88,7 @@ func TestResolveOneRefusesSeveralMatchesByListingThem(t *testing.T) {
 // A path separator is refused before any matching, as the old resolver did.
 func TestResolveOneRefusesAPathSeparator(t *testing.T) {
 	cfg := resolveTestCfg(t)
-	writePlainTask(t, cfg.Mailbox.Blocked, resolveExampleID)
+	writeTask(t, cfg.Mailbox.Blocked, task.Header{ID: resolveExampleID, Agent: "human", Priority: 5}, "# "+resolveExampleID+"\n")
 
 	_, err := resolveOne([]string{cfg.Mailbox.Blocked}, "tickets/blocked/"+resolveExampleID, cfg.Mailbox.TaskExt)
 	if err == nil || !strings.Contains(err.Error(), "path separator") {
@@ -117,7 +100,7 @@ func TestResolveOneRefusesAPathSeparator(t *testing.T) {
 // the id the follow keys on.
 func TestResolveOneHandsBackTheMatch(t *testing.T) {
 	cfg := resolveTestCfg(t)
-	writePlainTask(t, cfg.Mailbox.Blocked, resolveExampleID)
+	writeTask(t, cfg.Mailbox.Blocked, task.Header{ID: resolveExampleID, Agent: "human", Priority: 5}, "# "+resolveExampleID+"\n")
 
 	m, err := resolveOne([]string{cfg.Mailbox.Blocked}, "*d2e11bf5*", cfg.Mailbox.TaskExt)
 	if err != nil {

@@ -51,23 +51,6 @@ func watchTestCfg(t *testing.T) *OrcAiConfig {
 	return cfg
 }
 
-// writeWatchedTask writes a plain <id>.md with the given header into dir.
-func writeWatchedTask(t *testing.T, dir, id string, header task.Header) string {
-	t.Helper()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	data, err := task.Encode(header, []byte("# "+id+"\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, id+".md")
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
-
 // noDaemon is the container answer for tests that must not reach a daemon.
 var noDaemon = func(ctx context.Context, run string) (*docker.RunInfo, error) {
 	return nil, fmt.Errorf("no docker daemon in tests")
@@ -95,11 +78,11 @@ func TestWatchReportsAFinishedTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeWatchedTask(t, cfg.Mailbox.Blocked, watchTestID, task.Header{
+	writeTask(t, cfg.Mailbox.Blocked, task.Header{
 		ID:      watchTestID,
 		Agent:   "human",
 		History: []task.HistoryEntry{runWithHistory(t, run, 0)},
-	})
+	}, "# "+watchTestID+"\n")
 
 	var out safeBuffer
 	asked := 0
@@ -133,11 +116,11 @@ func TestWatchExitsNonZeroOnAFailedRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeWatchedTask(t, cfg.Mailbox.Blocked, watchTestID, task.Header{
+	writeTask(t, cfg.Mailbox.Blocked, task.Header{
 		ID:      watchTestID,
 		Agent:   "human",
 		History: []task.HistoryEntry{runWithHistory(t, run, 7)},
-	})
+	}, "# "+watchTestID+"\n")
 
 	var out safeBuffer
 	code, err := watchTask(context.Background(), cfg, watchTestID, watchOptions{RunState: noDaemon}, &out)
@@ -163,11 +146,11 @@ func TestWatchSaysTimedOutRatherThanFinished(t *testing.T) {
 	}
 	entry := runWithHistory(t, run, 137)
 	entry.Timeout = time.Hour
-	writeWatchedTask(t, cfg.Mailbox.Blocked, watchTestID, task.Header{
+	writeTask(t, cfg.Mailbox.Blocked, task.Header{
 		ID:      watchTestID,
 		Agent:   "human",
 		History: []task.HistoryEntry{entry},
-	})
+	}, "# "+watchTestID+"\n")
 
 	var out safeBuffer
 	code, err := watchTask(context.Background(), cfg, watchTestID, watchOptions{RunState: noDaemon}, &out)
@@ -197,11 +180,11 @@ func TestWatchSaysCancelledRatherThanFinished(t *testing.T) {
 	}
 	entry := runWithHistory(t, run, 137)
 	entry.Cancelled = true
-	writeWatchedTask(t, cfg.Mailbox.Blocked, watchTestID, task.Header{
+	writeTask(t, cfg.Mailbox.Blocked, task.Header{
 		ID:      watchTestID,
 		Agent:   "human",
 		History: []task.HistoryEntry{entry},
-	})
+	}, "# "+watchTestID+"\n")
 
 	var out safeBuffer
 	code, err := watchTask(context.Background(), cfg, watchTestID, watchOptions{RunState: noDaemon}, &out)
@@ -224,7 +207,7 @@ func TestWatchSaysCancelledRatherThanFinished(t *testing.T) {
 // until the watch is interrupted.
 func TestWatchWaitsOnAQueuedTask(t *testing.T) {
 	cfg := watchTestCfg(t)
-	writeWatchedTask(t, cfg.Mailbox.Active, watchTestID, task.Header{ID: watchTestID, Agent: "coder"})
+	writeTask(t, cfg.Mailbox.Active, task.Header{ID: watchTestID, Agent: "coder"}, "# "+watchTestID+"\n")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -265,7 +248,7 @@ func TestWatchRefusesAnUnknownRef(t *testing.T) {
 	}
 	// And when a ref that would have matched exists, the refusal names it: the
 	// hex tail by itself matches nothing, and *<hex>* is the reference to try.
-	writeWatchedTask(t, cfg.Mailbox.Blocked, watchTestID, task.Header{ID: watchTestID, Agent: "human"})
+	writeTask(t, cfg.Mailbox.Blocked, task.Header{ID: watchTestID, Agent: "human"}, "# "+watchTestID+"\n")
 	var out2 safeBuffer
 	if _, err := watchTask(context.Background(), cfg, "1a2b3c4d", watchOptions{RunState: noDaemon}, &out2); err == nil {
 		t.Fatal("the hex tail alone matches nothing")
@@ -329,7 +312,7 @@ func TestWatchResolvesByPattern(t *testing.T) {
 // not-found, not a success.
 func TestWatchReportsANeverStartedTask(t *testing.T) {
 	cfg := watchTestCfg(t)
-	writeWatchedTask(t, cfg.Mailbox.Blocked, watchTestID, task.Header{ID: watchTestID, Agent: "human"})
+	writeTask(t, cfg.Mailbox.Blocked, task.Header{ID: watchTestID, Agent: "human"}, "# "+watchTestID+"\n")
 
 	var out safeBuffer
 	code, err := watchTask(context.Background(), cfg, watchTestID, watchOptions{RunState: noDaemon}, &out)
@@ -572,7 +555,7 @@ func TestWatchHeartbeatsOnNewLogLines(t *testing.T) {
 // or deleted - is a not-found: it never started.
 func TestWatchGivesUpOnATaskThatLeavesTheQueue(t *testing.T) {
 	cfg := watchTestCfg(t)
-	activePath := writeWatchedTask(t, cfg.Mailbox.Active, watchTestID, task.Header{ID: watchTestID, Agent: "coder"})
+	activePath := writeTask(t, cfg.Mailbox.Active, task.Header{ID: watchTestID, Agent: "coder"}, "# "+watchTestID+"\n")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -618,7 +601,7 @@ func TestWatchGivesUpOnATaskThatLeavesTheQueue(t *testing.T) {
 // A queued task that is deleted is the same not-found: it never started.
 func TestWatchGivesUpOnADeletedTask(t *testing.T) {
 	cfg := watchTestCfg(t)
-	activePath := writeWatchedTask(t, cfg.Mailbox.Active, watchTestID, task.Header{ID: watchTestID, Agent: "coder"})
+	activePath := writeTask(t, cfg.Mailbox.Active, task.Header{ID: watchTestID, Agent: "coder"}, "# "+watchTestID+"\n")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -663,7 +646,7 @@ func TestWatchGivesUpOnADeletedTask(t *testing.T) {
 func TestWatchWritesNothing(t *testing.T) {
 	cfg := watchTestCfg(t)
 	cfg.Agent.LogDir = filepath.Join(t.TempDir(), "logs")
-	writeWatchedTask(t, cfg.Mailbox.Active, watchTestID, task.Header{ID: watchTestID, Agent: "coder"})
+	writeTask(t, cfg.Mailbox.Active, task.Header{ID: watchTestID, Agent: "coder"}, "# "+watchTestID+"\n")
 
 	snapshot := func() []string {
 		var names []string

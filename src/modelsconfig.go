@@ -87,6 +87,15 @@ func writeModelsConfig(cfg *OrcAiConfig) error {
 		models = append(models, map[string]any{"id": m.ID})
 	}
 
+	// The decision model is the one name the workflow asks of the router that no
+	// agent's entry carries, so it is checked against the same catalog: a stage
+	// that would be decided by a model nothing serves is refused here, rather than
+	// by a run that parks its ticket after a hop or two of it.
+	if m := cfg.Agent.Decision.Model; m != "" && !available[m] {
+		return fmt.Errorf("agent.decision.model %q is not one %s serves: %s",
+			m, url, strings.Join(sortedKeys(available), ", "))
+	}
+
 	file := modelsFile{Providers: map[string]providerModels{}}
 	// The map key is the agent's name; the value does not carry it, because that is
 	// filled in by resolveAgent at claim time.
@@ -121,7 +130,9 @@ func writeModelsConfig(cfg *OrcAiConfig) error {
 	return os.WriteFile(path, data, 0o644)
 }
 
-func sortedKeys(set map[string]bool) []string {
+// sortedKeys lists a map's keys in order, so a generated file and a refusal read
+// the same way every time.
+func sortedKeys[V any](set map[string]V) []string {
 	keys := make([]string, 0, len(set))
 	for k := range set {
 		keys = append(keys, k)

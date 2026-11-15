@@ -282,6 +282,9 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	} else {
 		log.Printf("agent[%s]: container exited with code %d", id, code)
 	}
+	// Held on to because the hand-off at the end reads it, by which time err is the
+	// next statement's own again.
+	runFailed := err != nil
 
 	// A run that never submitted is a failure whatever the exit code says. A run
 	// that talked and never filed exits 0, which is exactly how a lost run comes to
@@ -324,10 +327,10 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 		}
 	}
 
-	// The run is over, so the file goes back to blocked for a person to read and
-	// route - frozen first, because the attempt is about to be written into it.
-	// Handing off straight to another agent isn't implemented, so every finished
-	// task waits there, whether it worked or not.
+	// The run is over, so the file goes back to blocked - frozen first, because the
+	// attempt is about to be written into it. That is where it waits for a person, and
+	// where it stays unless agents.<name>.next says what follows this agent: a
+	// workflow hands it straight on from here, in workflow.go.
 	frozen, err := freeze(taskPath, cfg.Mailbox.Blocked, "", exts)
 	if err != nil {
 		log.Printf("agent[%s]: %v", id, err)
@@ -366,6 +369,15 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 		return
 	}
 	log.Printf("agent[%s]: back to %s", id, to)
+
+	// What follows the run is the workflow's business, and only a run that submitted
+	// and ended on its own terms has any to say: one that failed, ran out of its time
+	// or was cancelled leaves its ticket in blocked for a person, which is what every
+	// run did before there were workflows.
+	if runFailed || code != 0 || !submissions.has(run) {
+		return
+	}
+	handOff(ctx, cfg, agent, to)
 }
 
 // taskAgent resolves the agent a task file names in its header. ok is false when

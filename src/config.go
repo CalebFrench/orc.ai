@@ -68,6 +68,66 @@ type AgentSpec struct {
 	// source and mode alike, rather than field by field - the rule agent entries
 	// already use. See Mount.
 	Mounts []Mount `yaml:"mounts"`
+
+	// Next is what follows this agent's run: a map from the stage that may come
+	// next to the question that picks it.
+	//
+	//   next: {review: ""}          # one candidate, so nothing is asked
+	//   next:                       # several, so one of them is asked for
+	//     commit: the work stands as it is
+	//     coder: there are defects to fix
+	//
+	// A map of one is taken as it stands, and its question may be empty because
+	// nothing reads it. A map of several is decided by one request to the decision
+	// model, named once for the server as agent.decision.model rather than by the
+	// stages, with each entry's question as that stage's criteria. See workflow.go.
+	//
+	// Unset is not a fourth shape but the default written out: an agent with no
+	// next has exactly one stage, blocked, and its ticket waits there for a
+	// person, which is what every run does today.
+	Next map[string]string `yaml:"next"`
+}
+
+// The two stages a next map may name that are nobody's agent: blocked leaves the
+// ticket where the end of a run already put it, waiting for a person, and
+// complete runs the completion instead of handing on to another agent. Either may
+// sit beside agent names in a map, so "let a person decide" can be one option a
+// decision chooses between. Neither may be configured as an agent: a stage is
+// where a ticket goes, not who runs on it.
+const (
+	stageBlocked  = "blocked"
+	stageComplete = "complete"
+)
+
+// isReservedStage reports whether name is one of the two stages that belong to
+// the pipeline rather than to an agent.
+func isReservedStage(name string) bool { return name == stageBlocked || name == stageComplete }
+
+// validateNext rejects a next map that could not be followed: one present but
+// empty, a stage that is neither a configured agent nor one of the two reserved
+// stages, and a map of several whose entry asks nothing - with more than one
+// candidate something has to pick between them, and what picks is the question.
+//
+// A nil map is not under review: it is the default, and it means blocked.
+func validateNext(name string, next map[string]string, agents map[string]AgentSpec) error {
+	if next == nil {
+		return nil
+	}
+	if len(next) == 0 {
+		return fmt.Errorf("config: agents.%s.next is empty: name at least one stage, or leave it out to end the run in %s",
+			name, stageBlocked)
+	}
+	for _, stage := range sortedKeys(next) {
+		if _, ok := agents[stage]; !ok && !isReservedStage(stage) {
+			return fmt.Errorf("config: agents.%s.next names %q, which is no configured agent and neither %q nor %q",
+				name, stage, stageBlocked, stageComplete)
+		}
+		if len(next) > 1 && strings.TrimSpace(next[stage]) == "" {
+			return fmt.Errorf("config: agents.%s.next offers %d stages, so %q needs the question that picks it",
+				name, len(next), stage)
+		}
+	}
+	return nil
 }
 
 // The two work modes an agent can be given. Committing is a decision on its own,
@@ -170,6 +230,101 @@ type AgentSettings struct {
 	// Instance is the agent running the task a prompt is being built for. It
 	// exists only during rendering and is not a config setting.
 	Instance *AgentSpec `yaml:"-"`
+
+	// MaxHops is how many times one ticket may be handed from one stage to the
+	// next on the workflow's say-so before it stops where it is and waits for a
+	// person. It caps a chain that would loop - coder, review, coder, review - and
+	// it is counted from the ticket's own history rather than from anything this
+	// process keeps, so restarting the server does not hand a looping ticket a
+	// fresh run of hops. See workflow.go.
+	MaxHops int `yaml:"maxHops"`
+
+	// Decision is what a stage with more than one candidate is decided by: one
+	// model, named once for the whole server rather than chosen by the stages, the
+	// probability an answer has to reach to count as a choice, and the budget the
+	// state it is given has to fit inside.
+	Decision DecisionSettings `yaml:"decision"`
+}
+
+// DecisionSettings is the agent.decision block.
+type DecisionSettings struct {
+	// Model is the decision model's name as the router's catalog spells it - the
+	// same name as the entries of the models.json the router is started with - and
+	// the one thing a stage may not choose for itself.
+	Model string `yaml:"model"`
+
+	// Threshold is the probability the chosen stage has to reach for the ticket to
+	// move: strictly between zero and one. A pointer is what tells an unset
+	// threshold from one written down; see ChoiceThreshold.
+	Threshold *float64 `yaml:"threshold"`
+
+	// Ticket and Result split the budget the state has to fit in, counted in
+	// tokens: the ticket's own prose, then the submission the run just made. Both
+	// are positive, and neither is a wall; see DecisionBudget.
+	Ticket *int `yaml:"ticket"`
+	Result *int `yaml:"result"`
+}
+
+// The defaults of the decision block and of the hop cap: a starting point rather
+// than a measurement, and the config file's comments say as much.
+const (
+	DefaultDecisionThreshold = 0.6
+	DefaultDecisionTicket    = 5000
+	DefaultDecisionResult    = 3000
+	DefaultMaxHops           = 6
+)
+
+// ChoiceThreshold is the probability a decision's answer has to reach: the
+// configured one, or the default when the block was never read from a file - a
+// nil there is the default, not a threshold of nothing.
+func (d DecisionSettings) ChoiceThreshold() float64 {
+	if d.Threshold == nil {
+		return DefaultDecisionThreshold
+	}
+	return *d.Threshold
+}
+
+// DecisionBudget is the state's two shares in tokens, configured or default. They
+// are a floor rather than a wall: a half shorter than its share leaves the rest to
+// the other, so a long submission is not cut off by a ticket of a dozen words.
+// See buildDecisionState.
+func (d DecisionSettings) DecisionBudget() (ticket, result int) {
+	ticket, result = DefaultDecisionTicket, DefaultDecisionResult
+	if d.Ticket != nil {
+		ticket = *d.Ticket
+	}
+	if d.Result != nil {
+		result = *d.Result
+	}
+	return ticket, result
+}
+
+// HopLimit is the cap on one ticket's hand-offs: the configured one, or the
+// default when the settings were never read from a file.
+func (a AgentSettings) HopLimit() int {
+	if a.MaxHops <= 0 {
+		return DefaultMaxHops
+	}
+	return a.MaxHops
+}
+
+// validate refuses a decision block that could not be used: a threshold that is
+// not a probability, and a budget whose halves are not both positive. The model is
+// checked against the router's catalog where the catalog is read, in
+// writeModelsConfig, since that is the one place that knows what the router serves.
+func (d DecisionSettings) validate() error {
+	// Above zero and below one, the ends left out: a threshold of one refuses every
+	// answer a model can give, and a threshold of zero takes one made on nothing.
+	if d.Threshold != nil && (*d.Threshold <= 0 || *d.Threshold >= 1) {
+		return fmt.Errorf("config: agent.decision.threshold is %v: want a probability above zero and below one", *d.Threshold)
+	}
+	if d.Ticket != nil && *d.Ticket <= 0 {
+		return fmt.Errorf("config: agent.decision.ticket is %d: a share of the state budget is a positive count of tokens", *d.Ticket)
+	}
+	if d.Result != nil && *d.Result <= 0 {
+		return fmt.Errorf("config: agent.decision.result is %d: a share of the state budget is a positive count of tokens", *d.Result)
+	}
+	return nil
 }
 
 type OrcAiConfig struct {
@@ -324,6 +479,9 @@ func loadConfig(path string) (*OrcAiConfig, error) {
 		return nil, err
 	}
 	if err := cfg.validateMounts(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Agent.Decision.validate(); err != nil {
 		return nil, err
 	}
 	if err := cfg.validateAgents(); err != nil {
@@ -521,6 +679,9 @@ func (c *OrcAiConfig) validateAgents() error {
 		if !agentNamePattern.MatchString(name) {
 			return fmt.Errorf("config: agent name %q may use only letters, digits, dot, dash and underscore", name)
 		}
+		if isReservedStage(name) {
+			return fmt.Errorf("config: agents.%s is a reserved stage: %q and %q are where a ticket goes, not who runs on it", name, stageBlocked, stageComplete)
+		}
 		if strings.TrimSpace(spec.Provider) == "" {
 			return fmt.Errorf("config: agents.%s.provider must be set", name)
 		}
@@ -555,6 +716,16 @@ func (c *OrcAiConfig) validateAgents() error {
 		// of the map should see one answer rather than a re-derivation of it.
 		c.Agents[name] = spec
 	}
+
+	// What follows a run is checked once every agent is settled, since a stage a
+	// next map names has to be an agent the config does configure. The names are
+	// sorted, so the first bad map is the same one every time.
+	for _, name := range agentNames(c) {
+		if err := validateNext(name, c.Agents[name].Next, c.Agents); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 

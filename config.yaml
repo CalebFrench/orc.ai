@@ -43,7 +43,7 @@ docker:
 agents:
   coder:
     provider: llama.cpp
-    model: Qwen3.6-35B-A3B
+    model: Qwen3.8-Flash-Next
     # The one agent here that changes the tree. Anything else gets /work read-only.
     workMode: rw
     # Two at once, so a coder and a reviewer can overlap; the router is doing the work

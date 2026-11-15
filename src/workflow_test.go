@@ -185,6 +185,7 @@ func choice(answer string, probabilities map[string]float64) string {
 // answer with its weights, the tokens each half of the state took, and the reason a
 // ticket stayed where it was.
 type logCapture struct {
+	mu  sync.Mutex
 	buf bytes.Buffer
 	old io.Writer
 }
@@ -192,14 +193,26 @@ type logCapture struct {
 func captureLog(t *testing.T) *logCapture {
 	t.Helper()
 	c := &logCapture{old: log.Writer()}
-	log.SetOutput(&c.buf)
+	log.SetOutput(c)
 	t.Cleanup(func() { log.SetOutput(c.old) })
 	return c
 }
 
+// Write is where the log goes, under a mutex: a test of a running server reads what has
+// been logged while that server's own goroutines are still writing it.
+func (c *logCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
 // lines is what has been logged so far, one entry per line.
 func (c *logCapture) lines() []string {
-	out := strings.Split(strings.TrimSuffix(c.buf.String(), "\n"), "\n")
+	c.mu.Lock()
+	text := c.buf.String()
+	c.mu.Unlock()
+
+	out := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
 	if len(out) == 1 && strings.TrimSpace(out[0]) == "" {
 		return nil
 	}
@@ -856,7 +869,7 @@ func TestHandedOnTicketIsHeldByAnUnmetDependsOn(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, cfg, active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
 
 	// The dependency is unmet for the whole of the watch, so nothing is claimed:
 	// the name stays bare, the ticket stays put, and no run is started for it.
@@ -1204,7 +1217,7 @@ func TestHandedOnTicketsWaitBehindTheAgentsMax(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, cfg, active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
 
 	// One of them starts; review's max is one, so the other waits in the queue.
 	eventually(t, 10*time.Second, "one of the two tickets to be claimed", func() bool {

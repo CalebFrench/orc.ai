@@ -3,6 +3,24 @@
 #
 # Every setting is optional. Anything left out comes from
 # ~/.config/orc.ai/config.yaml and then the defaults built into cmd_orc.ai.
+#
+# A running server reads this file again on SIGHUP, or on POST /reload - the reload
+# rides the same listener as /mcp, so it is the server's own port (8765 unless
+# server.port says otherwise) and it answers only a request from the machine the server
+# runs on. Either one re-reads the layers the same way startup did, and says which
+# settings changed. A file that no longer validates is refused with the reason, and the
+# server carries on with the config it has.
+#
+# What changed reaches the work that starts after it. A run already going keeps the
+# config it claimed its ticket with - its prompt, its model, its mounts - and an agent's
+# max is the one setting with an effect in both directions: raising it lets a queued
+# ticket start on the next scan, lowering it stops new ones and disturbs nobody already
+# running.
+#
+# Five settings take a restart instead, because they are facts the process is committed
+# to rather than values it reads: server.port, docker.workDir, and mailbox.blocked,
+# active and complete. Move one and the reload names it, says what it changed from and
+# to, and publishes nothing.
 
 agent:
   logDir: ./logs
@@ -177,5 +195,7 @@ mailbox:
   complete: ./tickets/complete
   # The scan interval for active. A task whose agent has a slot free is claimed
   # on a scan - frozen and published as .wip at that moment, and only then; a
-  # task whose agent is at its max stays a bare file until a slot frees up.
+  # task whose agent is at its max stays a bare file until a slot frees up, which is
+  # what a reload of that agent's max changes. A reload of the interval here is felt
+  # at once: the wait in progress is cut short rather than run out.
   # poll: 500ms

@@ -20,19 +20,38 @@ import (
 // AgentSpec is one named agent: the model it runs and the instructions it is
 // given. Agents live in a map keyed by name, and a task's `agent:` header is what
 // selects one.
+//
+// Each field below says which of the three kinds it is: live, reload or restart.
+// Every setting an agent carries is reload, because a run reads all of them when it
+// starts and keeps them to its end. Max is the one the poll reads as well, so it is
+// live. An agent appearing or going reloads too, with one proviso: removing an agent
+// stops new claims at once and leaves a run already going alone, so its gate waits
+// for it (see agentGateSet).
 type AgentSpec struct {
 	// Name is the key this agent is filed under, filled in by resolveAgent. It is
-	// not written in the config file, where the key already says it.
+	// not written in the config file, where the key already says it - so it is none
+	// of the three kinds, and the reload's list of what changed leaves it out, as it
+	// leaves Instance below.
 	Name     string `yaml:"-"`
-	Provider string `yaml:"provider"`
-	Model    string `yaml:"model"`
-	Prompt   string `yaml:"prompt"`
-	Max      int    `yaml:"max"` // concurrent runs of this agent
+	Provider string `yaml:"provider"` // reload: the catalog the containers read is rewritten with it
+	Model    string `yaml:"model"`    // reload: likewise, and a run is started on it at its own beginning
+	Prompt   string `yaml:"prompt"`   // reload: rendered once, when the run starts, so a change is the next run's
+
+	// Max is how many runs of this agent may go at once.
+	//
+	// live: the poll applies it to the agent's gate at the top of every tick, so a
+	// reload that raises it can let a queued ticket start on that tick and one that
+	// lowers it stops new claims while the runs already going finish. The limit is a
+	// count rather than a channel's capacity for exactly this reason; see agentGate.
+	Max int `yaml:"max"`
 
 	// Nudges is how many times a run that stops without calling SubmitResults is told
 	// to carry on or submit, before it is given up on. Unset, or 0, means two; a
 	// negative value turns nudging off, for an agent whose runs are trusted to end
 	// themselves.
+	//
+	// reload: counted out when the run starts its nudging, so a change is the next
+	// run's; a run mid-nudge keeps the count it began with.
 	Nudges int `yaml:"nudges"`
 
 	// WorkMode is what this agent may do to the worktree mounted for it at /work: "ro",
@@ -40,6 +59,9 @@ type AgentSpec struct {
 	// the project rather than get that permission by omission - the mount is the guard, and
 	// no amount of prompting writes through a read-only one. Every agent gets the task's
 	// worktree; this decides the mode, not the source. See workSourceFor.
+	//
+	// reload: the container's mounts are built when the run starts, so the next run
+	// gets the new mode and a container already up keeps the one it was given.
 	WorkMode string `yaml:"workMode"`
 
 	// Timeout is the deadline a run of this agent has, from when its container starts
@@ -50,6 +72,9 @@ type AgentSpec struct {
 	// stopped and the task says so. A duration, as in 30m or 1h30m. Unset means
 	// DefaultAgentTimeout, not no timeout; a value of zero or less, or one that does
 	// not parse as a duration, is refused at load like a bad workMode.
+	//
+	// reload: the deadline is set when the run starts, so a change applies to the
+	// runs that start after it and never to one already counted down.
 	Timeout *time.Duration `yaml:"timeout"`
 
 	// GitDir is whether this agent's mount of the repository's git directory at
@@ -61,12 +86,19 @@ type AgentSpec struct {
 	// repository's git directory is not something the others inherit - and the
 	// same mount carries hooks/ and every other worktree's metadata, which is what
 	// a read-write agent gets in full rather than a corner of.
+	//
+	// reload: read when the run's mounts are built, so the next run's container is
+	// the one with the difference.
 	GitDir bool `yaml:"gitDir"`
 
 	// Mounts is what this agent's container gets that the common docker.mounts does
 	// not. An entry with a target a common entry already holds replaces it whole,
 	// source and mode alike, rather than field by field - the rule agent entries
 	// already use. See Mount.
+	//
+	// reload: as a list it is read whole when a run's container is built, so it
+	// reaches the runs that start after the reload. The sources are checked when the
+	// config is published, not when a container fails to start.
 	Mounts []Mount `yaml:"mounts"`
 
 	// Next is what follows this agent's run: a map from the stage that may come
@@ -85,6 +117,9 @@ type AgentSpec struct {
 	// Unset is not a fourth shape but the default written out: an agent with no
 	// next has exactly one stage, blocked, and its ticket waits there for a
 	// person, which is what every run does today.
+	//
+	// reload: read when a run ends and its hand-off is worked out, so a chain edited
+	// while a ticket is in flight is followed from the run that ends after the edit.
 	Next map[string]string `yaml:"next"`
 }
 
@@ -196,10 +231,13 @@ func (a AgentSpec) Writable() bool { return a.WorkMode == WorkModeReadWrite }
 // automatic entry workMode provides, source and mode alike.
 type Mount struct {
 	// Type is "bind", the default, or "tmpfs".
+	//
+	// reload: the entry as a whole is read when a run's container is built, so every
+	// field below travels with it - a mount list is one setting to a reload, not four.
 	Type   string `yaml:"type"`
-	Source string `yaml:"source"`
-	Target string `yaml:"target"`
-	Mode   string `yaml:"mode"`
+	Source string `yaml:"source"` // reload: with the list it belongs to
+	Target string `yaml:"target"` // reload: with the list it belongs to
+	Mode   string `yaml:"mode"`   // reload: with the list it belongs to
 }
 
 // AgentSettings is the agent block: settings shared by every run.
@@ -208,23 +246,39 @@ type AgentSettings struct {
 	// SubmitInstructions explains the tool it finishes with, while PromptTemplate
 	// places them around the task. All three have a hardcoded default that config
 	// replaces.
+	//
+	// reload: all three are read when a run's prompt is rendered, which is once, at
+	// its start, so a change reaches the next run and not the one being written to.
 	Preamble           string `yaml:"preamble"`
 	PromptTemplate     string `yaml:"promptTemplate"`
 	SubmitInstructions string `yaml:"submitInstructions"`
 
-	LogDir       string `yaml:"logDir"` // one subdirectory per task; unset saves nothing
-	ShowThinking bool   `yaml:"showThinking"`
+	// LogDir is where the logs go, one subdirectory per task; unset saves nothing.
+	// reload: the directory is opened when a run starts logging, so a reload sends
+	// the next run's logs elsewhere while one already writing keeps its own file.
+	LogDir string `yaml:"logDir"`
+
+	// ShowThinking keeps pi's reasoning lines in the log. reload: read when a run's
+	// renderer is built, so it is the next run that answers differently.
+	ShowThinking bool `yaml:"showThinking"`
 	// ShowEvents writes each of pi's records to the log by type alone -
 	// [agent_end], [turn_start], [message_update] - before whatever that record
 	// says. Off by default: it is how the log answers "what was pi doing", and it
 	// is noise in a log somebody is reading for the work. It shows the records the
 	// renderer otherwise drops, so a run that dies can be read for where it was.
+	//
+	// live: read per run, when that run's renderer is built, so a reload turns the
+	// record lines on for the next run, and off again, without a restart.
 	ShowEvents bool `yaml:"showEvents"`
+
 	// Max is the intended global limit on concurrent runs across all agents. It is
 	// still parsed and defaulted, but nothing enforces it yet: a limit counted by
 	// container label has to span servers, and that is the work that will build it
 	// (global-agent-limit). Until then it has no effect, and the only thing in force
-	// is each agent's own agents.<name>.max.
+	// is each agent's own agents.<name>.max - which is live, and enforced.
+	//
+	// reload: nothing reads it yet, so a reload has nothing to apply; whatever
+	// enforces it later will read it the same way.
 	Max int `yaml:"max"`
 
 	// Instance is the agent running the task a prompt is being built for. It
@@ -237,12 +291,17 @@ type AgentSettings struct {
 	// it is counted from the ticket's own history rather than from anything this
 	// process keeps, so restarting the server does not hand a looping ticket a
 	// fresh run of hops. See workflow.go.
+	//
+	// reload: read at each hand-off, from the config the run claimed with, so a
+	// reload caps the chains decided after it.
 	MaxHops int `yaml:"maxHops"`
 
 	// Decision is what a stage with more than one candidate is decided by: one
 	// model, named once for the whole server rather than chosen by the stages, the
 	// probability an answer has to reach to count as a choice, and the budget the
 	// state it is given has to fit inside.
+	//
+	// reload: every field of it reloads; see DecisionSettings.
 	Decision DecisionSettings `yaml:"decision"`
 }
 
@@ -251,16 +310,25 @@ type DecisionSettings struct {
 	// Model is the decision model's name as the router's catalog spells it - the
 	// same name as the entries of the models.json the router is started with - and
 	// the one thing a stage may not choose for itself.
+	//
+	// reload: the catalog the containers are given is rewritten from it, and a router
+	// that will not answer for the new name refuses the reload rather than leaving a
+	// decision to choose between models it does not serve.
 	Model string `yaml:"model"`
 
 	// Threshold is the probability the chosen stage has to reach for the ticket to
 	// move: strictly between zero and one. A pointer is what tells an unset
 	// threshold from one written down; see ChoiceThreshold.
+	//
+	// reload: read when a decision is asked, so the next question uses the new bar.
 	Threshold *float64 `yaml:"threshold"`
 
 	// Ticket and Result split the budget the state has to fit in, counted in
 	// tokens: the ticket's own prose, then the submission the run just made. Both
 	// are positive, and neither is a wall; see DecisionBudget.
+	//
+	// reload: both are read when the state for a decision is built, so the next
+	// decision is cut to the new budget.
 	Ticket *int `yaml:"ticket"`
 	Result *int `yaml:"result"`
 
@@ -268,6 +336,9 @@ type DecisionSettings struct {
 	// wants, trimmed; KeyEnv names an environment variable holding it instead. At
 	// most one of them is set, and the key is never written into this file. A
 	// router that wants no key has neither, which is the default.
+	//
+	// reload: read when a decision is asked, so a key rotated in the file, or set
+	// differently in the environment, is used by the next decision.
 	KeyFile string `yaml:"keyFile"`
 	KeyEnv  string `yaml:"keyEnv"`
 }
@@ -371,10 +442,35 @@ func (d DecisionSettings) DecisionKey() (key, source string, err error) {
 	return "", "", nil
 }
 
+// OrcAiConfig is the whole configuration, and the thing a reload replaces.
+//
+// Every setting in it is one of three kinds, and each field says which:
+//
+//   - live, read on every tick or every run, so the loop is already asking the live
+//     config: mailbox.poll, agents.<name>.max, agent.showEvents.
+//
+//   - reload, read at startup and read again by a reload, reaching the next run or
+//     the next decision: everything an agent carries, agent.decision, agent.maxHops,
+//     docker.image, docker.mounts, docker.modelBaseURL.
+//
+//   - restart, a fact the process is committed to rather than a value it reads.
+//     There are five, and a reload that moves one is refused with the setting named:
+//
+//     server.port      it is a bound socket
+//     docker.workDir   it is the repository every worktree is cut from
+//     mailbox.blocked  the ticket files are already there
+//     mailbox.active   the ticket files are already there
+//     mailbox.complete the ticket files are already there
+//
+// A run keeps the config it claimed its ticket with, so nothing a reload changes
+// reaches a run already going. See reload.go and, for what a reload answers, the
+// POST /reload handler.
 type OrcAiConfig struct {
 	// loadedFrom are the files that were read, lowest layer first. Unexported, so a
 	// prompt template cannot reach it; it is only here so the server can say at
-	// startup which config it is running on.
+	// startup which config it is running on. Not a setting of any kind: reloads read
+	// the same layers the process started from and report the difference in what
+	// they say, not in where they came from.
 	loadedFrom []string
 
 	// Git is where runs get a tree of their own: every agent runs in a worktree of the
@@ -383,11 +479,17 @@ type OrcAiConfig struct {
 	// a run separable - a run that goes wrong changes a branch nobody is standing in - and
 	// resumable - a second run of a ticket finds the directory and the branch the first one
 	// left - and what lets a review read the tree the coder wrote in.
+	//
+	// reload, field by field below.
 	Git struct {
 		// WorktreeDir is the directory the per-task worktrees are created under, one
 		// subdirectory per task. Unset means a sibling of the repository root named
 		// <repo folder name>-wt, worked out from git when a worktree is first needed -
 		// not from docker.workDir, which may point inside the repository.
+		//
+		// reload: asked when a run's tree is cut or found, so the next run looks in
+		// the new place. A worktree already cut sits where it was cut, and a run in
+		// flight is standing in it.
 		WorktreeDir string `yaml:"worktreeDir"`
 
 		// AuthorName and AuthorEmail are the identity a run commits under, exported
@@ -395,6 +497,9 @@ type OrcAiConfig struct {
 		// Both are optional: the container's HOME is /tmp, which has no .gitconfig,
 		// so without them git is left to its own devices - which for a commit means
 		// it fails to find an identity and says so.
+		//
+		// reload: exported when a container is built, so the next run commits under
+		// the new identity and one already up has the environment it started with.
 		AuthorName  string `yaml:"authorName"`
 		AuthorEmail string `yaml:"authorEmail"`
 	} `yaml:"git"`
@@ -403,14 +508,30 @@ type OrcAiConfig struct {
 		// Port is where the MCP server listens, and the port agent containers
 		// connect back to through host.docker.internal. Defaults to 8765, which is
 		// open to them.
+		//
+		// restart: it is a bound socket. The listener is opened once, at startup, and
+		// the mcp.json the containers are handed names that port as the way back to
+		// this server - so a reload that moved it would leave the running server on
+		// one port and every future container told to reach another.
 		Port int16 `yaml:"port"`
 	} `yaml:"server"`
 
 	Docker struct {
+		// Image is the container image every run starts from.
+		//
+		// reload: named when a container is created, so the next run is the one on
+		// the new image and a container already up keeps the one it was started from.
 		Image string `yaml:"image"`
+
 		// WorkDir is the host directory a read-only agent mounts at /work, and the
 		// directory that sits in the repository a writable agent's worktree is cut
 		// from. Defaults to the working directory of the server.
+		//
+		// restart: it is the repository every worktree is cut from, and it is what a
+		// relative mount source resolves against - so a reload would leave the trees
+		// already cut, and the mounts already resolved, pointing into a repository
+		// the server no longer works on. A run's whole claim reads it through the
+		// config it started on.
 		WorkDir string `yaml:"workDir"`
 
 		// AgentDir is the host directory that becomes pi's agent directory in a
@@ -419,6 +540,11 @@ type OrcAiConfig struct {
 		// whatever modelBaseURL serves - and a configured mount puts it where pi
 		// looks, /tmp/.pi/agent under the container's HOME. Unset writes nothing,
 		// and leaves the agents with no way to submit results.
+		//
+		// reload: a reload that moves it regenerates the two files in the new
+		// directory before publishing, so the next run reads them from wherever the
+		// config now says. A mount that names the old directory by path is a setting
+		// of its own, and moves with it - docker.mounts.
 		AgentDir string `yaml:"agentDir"`
 
 		// ModelBaseURL is the OpenAI-compatible endpoint the containers are told
@@ -430,16 +556,30 @@ type OrcAiConfig struct {
 		// down: llama.cpp is not one of the providers pi knows out of the box, so
 		// without a catalog --provider llama.cpp is simply unknown. Unset writes
 		// nothing, and agents use whatever pi's image and auth.json already give them.
+		//
+		// reload: the catalog is asked of the endpoint and rewritten before the new
+		// config is published, so the change reaches the runs that start after the
+		// reload - and an endpoint that will not answer refuses the reload rather
+		// than publishing a config whose runs have no models.
 		ModelBaseURL string `yaml:"modelBaseURL"`
 
 		// Mounts is what every agent's container gets of the host besides the
 		// automatic /work entry that workMode provides. See Mount.
+		//
+		// reload: built per container, so the runs that start after it get the list
+		// as it now reads. Its sources are checked when the config is published.
 		Mounts []Mount `yaml:"mounts"`
 	} `yaml:"docker"`
 
+	// Agent is the settings every run shares. reload, except agent.showEvents,
+	// which the loop reads per run and is therefore live.
 	Agent AgentSettings `yaml:"agent"`
 
 	// Agents are keyed by name, which is what a task's agent header names.
+	//
+	// reload: every field of an entry reloads (see AgentSpec), and so does the set of
+	// names itself - an agent added is claimable from the tick that reads the new
+	// config, and one removed stops being claimable while any run of it is up.
 	Agents map[string]AgentSpec `yaml:"agents"`
 
 	// Mailbox holds the three task directories. They are independent paths, not
@@ -447,10 +587,22 @@ type OrcAiConfig struct {
 	// watched directory holding every queued and in-flight task, complete is
 	// finished work.
 	Mailbox struct {
-		Blocked  string        `yaml:"blocked"`
-		Active   string        `yaml:"active"`
-		Complete string        `yaml:"complete"`
-		Poll     time.Duration `yaml:"poll"`
+		// Blocked, Active and Complete are the three task directories: restart, all
+		// three. The ticket files are already sitting in them, under names that say
+		// which stage each is in, and a run mid-flight has its worktree and its .wip
+		// file named from the ones it was claimed with - so moving them under a
+		// running server would leave a queue nobody is watching and a run whose
+		// result has nowhere to go.
+		Blocked  string `yaml:"blocked"`
+		Active   string `yaml:"active"`
+		Complete string `yaml:"complete"`
+
+		// Poll is how often the active directory is scanned.
+		//
+		// live: the scan re-arms its own timer from the live config, so the wait
+		// after a reload is the new interval and a reload that made it shorter shows
+		// up on the next tick. Zero falls back to DefaultMailboxPoll.
+		Poll time.Duration `yaml:"poll"`
 
 		// TaskExt is the list of extensions a task file may carry, as in
 		// mailbox.taskExt: a file is a task only if its name, once the state
@@ -458,6 +610,10 @@ type OrcAiConfig struct {
 		// explicitly empty list is refused, because a mailbox that accepts nothing
 		// is never what anyone means, and it would fail silently. resolvePaths
 		// normalizes each entry to a lowercase dotted form.
+		//
+		// reload: the list is read on every scan and when a run names its own files,
+		// so a new extension takes effect at the next tick. Files already claimed are
+		// named by the extension they arrived with, which no reload rewrites.
 		TaskExt []string `yaml:"taskExt"`
 	} `yaml:"mailbox"`
 }
@@ -487,7 +643,7 @@ func loadConfig(path string) (*OrcAiConfig, error) {
 	cfg.Mailbox.Blocked = "./tickets/blocked"
 	cfg.Mailbox.Active = "./tickets/active"
 	cfg.Mailbox.Complete = "./tickets/complete"
-	cfg.Mailbox.Poll = 500 * time.Millisecond
+	cfg.Mailbox.Poll = DefaultMailboxPoll
 
 	path = strings.TrimSpace(path)
 	defaulted := path == ""
@@ -533,6 +689,10 @@ func loadConfig(path string) (*OrcAiConfig, error) {
 	}
 	return cfg, nil
 }
+
+// DefaultMailboxPoll is the scan interval a config that says nothing takes, and what
+// the poll falls back to when it is handed a config that never settled one.
+const DefaultMailboxPoll = 500 * time.Millisecond
 
 // globalConfigPath is this machine's own config: $XDG_CONFIG_HOME/orc.ai, which is
 // ~/.config/orc.ai unless told otherwise. A project file overrides it, which is how

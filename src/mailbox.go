@@ -82,46 +82,82 @@ var errCrossDevice = syscall.EXDEV
 // How many of one agent may run at once is the per-agent slot count,
 // agents.<name>.max: agents with their own slot free run at the same time,
 // whatever other agents are running, and a task whose agent is at its max
-// waits, bare, until a slot of its opens. agent.max is not enforced here: it
+// waits, bare, until a slot of its opens. The slots are counted gates rather
+// than buffered channels, which is what lets max reload: raising it wakes the
+// queue, lowering it stops new claims without disturbing a single run, and
+// both take effect at the next claim. agent.max is not enforced here: it
 // is the global limit another piece of work will build, and enforcing it
 // half-way, within one server, would serialise agents that were meant to run
 // side by side. Tasks naming an agent that isn't configured go back to the
-// blocked directory, under the name they arrived with. serveMailbox never
-// stops the server.
-func serveMailbox(ctx context.Context, cfg *OrcAiConfig, root string, submissions *submissions) {
-	perAgent := make(map[string]chan struct{}, len(cfg.Agents))
-	for name, spec := range cfg.Agents {
-		perAgent[name] = make(chan struct{}, max(spec.Max, 1))
-	}
+// blocked directory, under the name they arrived with - which includes an
+// agent a reload took away: its running run keeps its gate until it ends, and
+// nothing else may claim it.
+//
+// The loop runs on the config the holder publishes, taking one snapshot per
+// tick and one per claimed run, so a reload reaches the next tick and the next
+// claim and leaves everything already running on the config it started with.
+// serveMailbox never stops the server.
+func serveMailbox(ctx context.Context, holder *configHolder, root string, submissions *submissions) {
+	gates := holder.gates()
 	waits := newWaitLog()
 
-	tick := time.NewTicker(cfg.Mailbox.Poll)
+	cfg := holder.current()
+	gates.applyLimits(cfg)
+
+	// A timer rather than a ticker, because mailbox.poll is live: the wait for the
+	// next tick is armed from the config that tick runs on.
+	tick := time.NewTimer(pollInterval(cfg))
 	defer tick.Stop()
 
 	for {
+		// The wait is for whichever comes first: the interval, the end of the
+		// process, or a published config - which is how a reload that shortened
+		// mailbox.poll is felt at once rather than when the interval it replaced
+		// runs out. The channel is taken before the config is read, so a publish
+		// between the two is one this wait sees as already over.
+		changed := holder.published()
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			// A slot free somewhere is the condition for any work at all. With
-			// none, the directory is not even listed, let alone read from.
-			if !slotFree(perAgent) {
-				continue
-			}
-			nextTick(ctx, cfg, root, perAgent, submissions, waits)
+		case <-changed:
 		}
+
+		// One snapshot per tick, and the whole tick reads that one: a reload that
+		// lands midway cannot leave half of a scan working on each config.
+		cfg := holder.current()
+
+		// The next wait is the length this config says, which is the other half of
+		// mailbox.poll being live.
+		if !tick.Stop() {
+			select {
+			case <-tick.C:
+			default:
+			}
+		}
+		tick.Reset(pollInterval(cfg))
+
+		// max is live the same way: the limits in force are the ones this snapshot
+		// carries, whether they arrived with a reload or with the process.
+		gates.applyLimits(cfg)
+
+		// A slot free somewhere is the condition for any work at all. With
+		// none, the directory is not even listed, let alone read from.
+		if !gates.anyFree(cfg) {
+			continue
+		}
+		nextTick(ctx, cfg, root, gates, submissions, waits)
 	}
 }
 
-// slotFree reports whether any agent may take one more run, which is all the
-// poll needs to know before it looks at any task.
-func slotFree(perAgent map[string]chan struct{}) bool {
-	for _, slot := range perAgent {
-		if len(slot) < cap(slot) {
-			return true
-		}
+// pollInterval is how long a tick waits for the next one: mailbox.poll as the live
+// config holds it, with the default for a config that never set one - a zero interval
+// would have the poll spin.
+func pollInterval(cfg *OrcAiConfig) time.Duration {
+	if cfg.Mailbox.Poll > 0 {
+		return cfg.Mailbox.Poll
 	}
-	return false
+	return DefaultMailboxPoll
 }
 
 // eligibleTasks is what the poll may claim this tick, in the order the next
@@ -228,7 +264,7 @@ func settledPriority(p int) int {
 // change of the set it waits on; a task that cannot be resolved at all, or
 // that depends on itself or on a cycle, is refused, because nothing else will
 // ever decide it.
-func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, perAgent map[string]chan struct{}, submissions *submissions, waits *waitLog) {
+func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGateSet, submissions *submissions, waits *waitLog) {
 	for _, path := range eligibleTasks(root, cfg.Mailbox.TaskExt, cfg.Mailbox.Poll) {
 		agent, ok := taskAgent(cfg, path)
 		if !ok {
@@ -262,12 +298,13 @@ func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, perAgent map[s
 			continue
 		}
 
-		if len(perAgent[agent.Name]) == cap(perAgent[agent.Name]) {
-			// The agent is at its max: the task stays where it is, bare, and is
-			// looked at again when a later tick finds its agent free.
+		if !gates.free(agent.Name) {
+			// The agent is at its max - or has left the config, and has no gate to
+			// take: the task stays where it is, bare, and is looked at again when a
+			// later tick finds its agent free.
 			continue
 		}
-		claimAndStart(ctx, cfg, root, perAgent, submissions, path, agent)
+		claimAndStart(ctx, cfg, root, gates, submissions, path, agent)
 		return
 	}
 }
@@ -480,15 +517,22 @@ func (w *waitLog) forget(path string) {
 // polling goroutine, where it cannot race itself: from the moment the file is
 // a .wip name, the run owns it, and the bare name nothing is queued under is
 // gone.
-func claimAndStart(ctx context.Context, cfg *OrcAiConfig, root string, perAgent map[string]chan struct{}, submissions *submissions, path string, agent AgentSpec) {
+//
+// The cfg the claim hands the run is the tick's snapshot of the config, and the
+// run keeps it to the end: a prompt, a model or a timeout a reload changes while
+// the run is up belongs to the runs that start after it, not to this one.
+func claimAndStart(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGateSet, submissions *submissions, path string, agent AgentSpec) {
 	// The slot comes before the mint, because the run id and the .wip name
 	// belong to a run that is about to happen: a task that never gets a slot
 	// never gets a run id, and stays a bare file. The slot was found free a
-	// line above, and only this goroutine takes slots, so the take cannot wait.
-	release, ok := acquire(ctx, perAgent[agent.Name])
+	// line above, and only this goroutine takes slots, so the take cannot wait -
+	// which is why it is a claim rather than a blocking acquire: a tick that
+	// waited on one agent's gate would hold every other agent's queue with it.
+	release, ok := gates.claim(agent.Name)
 	if !ok {
-		// The context ended between the check and the take. The file is left
-		// bare, and a restart's backlog picks it up again.
+		// The limit moved or the agent left the config between the check and the
+		// take. The file is left bare, and a later tick, or a restart's backlog,
+		// picks it up again.
 		return
 	}
 
@@ -525,29 +569,6 @@ func claimAndStart(ctx context.Context, cfg *OrcAiConfig, root string, perAgent 
 		defer release()
 		runAgent(ctx, cfg, agent, run, submissions, claimed)
 	}()
-}
-
-// acquire takes one slot in each channel, in order, and returns the function that
-// gives them back. It reports false, having taken nothing, if ctx ends first.
-// Always asking in the same order is what keeps two runs from holding a slot
-// each and waiting on the other forever.
-func acquire(ctx context.Context, slots ...chan struct{}) (release func(), ok bool) {
-	for i, slot := range slots {
-		select {
-		case slot <- struct{}{}:
-		case <-ctx.Done():
-			for j := 0; j < i; j++ {
-				<-slots[j]
-			}
-			return nil, false
-		}
-	}
-
-	return func() {
-		for i := len(slots) - 1; i >= 0; i-- {
-			<-slots[i]
-		}
-	}, true
 }
 
 // taskForRun is the file a run belongs to, and its header, which is where the

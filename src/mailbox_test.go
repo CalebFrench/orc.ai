@@ -235,84 +235,6 @@ func TestFreezeKeepsASecondExtension(t *testing.T) {
 	}
 }
 
-// The per-agent slots are the only limit the mailbox enforces, so two different
-// agents hold a slot at the same time. This is what agent.max used to prevent:
-// a coder running kept a review with its own slot free from starting. It is a
-// property of acquire given separate channels, not of the mailbox, and nothing
-// here claims otherwise.
-func TestAcquireDifferentAgentsOverlap(t *testing.T) {
-	perAgent := map[string]chan struct{}{
-		"coder":  make(chan struct{}, 1),
-		"review": make(chan struct{}, 1),
-	}
-	// A bound on the context, so a broken take or release fails this test in five
-	// seconds rather than hanging it until the package timeout.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	releaseCoder, ok := acquire(ctx, perAgent["coder"])
-	if !ok {
-		t.Fatal("the coder should take its own slot")
-	}
-
-	// The review does not wait on the slot the coder holds: different agents share
-	// no limit. This is acquire on separate channels, so it takes the second slot
-	// whatever the mailbox does upstream.
-	releaseReview, ok := acquire(ctx, perAgent["review"])
-	if !ok {
-		t.Fatal("the review should take its own slot while the coder is running")
-	}
-
-	// Both held at once; both come back cleanly.
-	releaseCoder()
-	releaseReview()
-	again, ok := acquire(ctx, perAgent["coder"])
-	if !ok {
-		t.Fatal("the slot should be free again after release")
-	}
-	again()
-}
-
-// One agent's own max is still enforced: two runs of the same agent, at max 1,
-// hold their one slot one at a time.
-func TestAcquireSameAgentDoesNotOverlap(t *testing.T) {
-	// The same bound as above: a release that no longer releases has to fail here,
-	// not hang the run.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	slots := make(chan struct{}, 1)
-
-	release, ok := acquire(ctx, slots)
-	if !ok {
-		t.Fatal("the first run should take its slot")
-	}
-
-	// The second run of the same agent waits, in its own goroutine: a max of 1
-	// means it holds nothing while the first run is up.
-	done := make(chan bool, 1)
-	go func() {
-		_, ok := acquire(ctx, slots)
-		done <- ok
-	}()
-
-	select {
-	case <-done:
-		t.Fatal("a second run of the same agent started while the first still holds its slot")
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	// Freeing the slot is what starts the waiting run.
-	release()
-	select {
-	case ok := <-done:
-		if !ok {
-			t.Fatal("the waiting run should acquire once the slot is free")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("the waiting run never started")
-	}
-}
-
 func TestTaskForRun(t *testing.T) {
 	cfg := &OrcAiConfig{}
 	cfg.Mailbox.Active = t.TempDir()
@@ -670,7 +592,7 @@ func TestQueuedTaskStaysBareUntilItsSlot(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, cfg, active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
 
 	// The first takes the slot and is claimed at that moment: the run id and
 	// the .wip name appear together, when the run is about to start.
@@ -748,7 +670,7 @@ func TestShutdownLeavesAQueuedTaskBare(t *testing.T) {
 	queuedTask(t, active, first, "coder")
 
 	ctx, cancel := context.WithCancel(context.Background())
-	go serveMailbox(ctx, cfg, active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
 
 	eventually(t, 10*time.Second, "the first task to be claimed", func() bool {
 		return len(wipOf(active, first)) == 1
@@ -805,7 +727,7 @@ func TestQueuedTaskRunsAsTheAgentItNamesWhenTheSlotFrees(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, cfg, active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
 
 	eventually(t, 10*time.Second, "the first task to be claimed", func() bool {
 		return len(wipOf(active, first)) == 1
@@ -871,7 +793,7 @@ func TestDifferentAgentsRunSideBySide(t *testing.T) {
 	queuedTask(t, active, reviewT, "review")
 
 	ctx, cancel := context.WithCancel(context.Background())
-	go serveMailbox(ctx, cfg, active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
 
 	// Both run at once: different agents share no limit, so two run names sit
 	// in the active directory together.
@@ -923,7 +845,7 @@ func TestRefusedTaskGoesToBlockedUnderItsBareName(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, cfg, active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
 
 	back := filepath.Join(blocked, id+".md")
 	eventually(t, 5*time.Second, "the refused task to come back to blocked", func() bool {
@@ -969,7 +891,7 @@ func TestQueuedTasksStartInPriorityOrder(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, cfg, active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
 
 	eventually(t, 10*time.Second, "the holder to be claimed", func() bool {
 		return len(wipOf(active, holder)) == 1
@@ -1344,7 +1266,7 @@ func TestDependsOnHeldUntilEveryDependencyIsComplete(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, cfg, active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
 
 	assertBare := func(what string) {
 		t.Helper()
@@ -1442,7 +1364,7 @@ func TestDependsOnMetIsClaimed(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, cfg, active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
 
 	eventually(t, 10*time.Second, "the waiter to be claimed", func() bool {
 		return len(wipOf(active, waiter)) == 1
@@ -1476,7 +1398,7 @@ func TestDependsOnNothingMatchedIsClaimed(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, cfg, active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
 
 	eventually(t, 10*time.Second, "the task to be claimed despite its unwritten dependency", func() bool {
 		return len(wipOf(active, waiter)) == 1
@@ -1514,7 +1436,7 @@ func TestDependsOnPatternHeldForEveryMatch(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, cfg, active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
 
 	// Both matches unmet: held.
 	time.Sleep(250 * time.Millisecond)
@@ -1561,7 +1483,7 @@ func TestDependsOnSelfIsRefusedInMailbox(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, cfg, active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
 
 	back := filepath.Join(blocked, self+".md")
 	eventually(t, 5*time.Second, "the self-dependent task to be refused to blocked", func() bool {
@@ -1594,7 +1516,7 @@ func TestDependsOnCycleIsRefusedInMailbox(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, cfg, active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
 
 	for _, id := range []string{a, b, c} {
 		eventually(t, 5*time.Second, id+" to be refused to blocked", func() bool {

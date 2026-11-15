@@ -299,7 +299,7 @@ func mcpSession(t *testing.T, url, run, results string) string {
 func TestSubmitOverHTTPCarriesTheRun(t *testing.T) {
 	cfg, path, run, submissions := submitFixture(t)
 
-	https := httptest.NewServer(newMCPServer(cfg, submissions).Handler)
+	https := httptest.NewServer(newMCPServer(holderOf(cfg), submissions).Handler)
 	defer https.Close()
 	url := https.URL + "/mcp"
 

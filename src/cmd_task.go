@@ -71,6 +71,12 @@ off .draft and task send one after the other, with nothing in between. <ref> is
 the task's full id, or a pattern with *. <agent> must be a configured agent; the
 header is not consulted.
 
+Exit codes:
+  0  the ticket is undrafted and sent; the path it moved to is printed
+  1  refused: the ticket cannot be read, the agent is not configured, or the
+     reference matches nothing or more than one task
+  2  usage
+
 Flags:
   -config path       config file, for the mailbox directories (default ./config.yaml)
 `
@@ -103,32 +109,52 @@ func runTask(args []string) {
 // finished draft and an agent running it. It is a top-level verb rather than a
 // task command because it is what a person does, not what a tool does to a
 // ticket's contents.
-func runApprove(args []string) {
-	fs := flag.NewFlagSet("orc.ai approve", flag.ExitOnError)
+//
+// It returns the exit code instead of exiting - 0 the ticket is undrafted and
+// sent, 1 the approve was refused, 2 the command line was wrong - so the
+// dispatch in main is testable end to end through this return, and a command
+// that sent its ticket can no longer end by reporting that its own name was
+// an unexpected argument.
+func runApprove(args []string) int {
+	fs := flag.NewFlagSet("orc.ai approve", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "config file")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, approveUsage) }
-	fs.Parse(args)
+	// ContinueOnError, not ExitOnError: the exit belongs to main, and a flag set
+	// that exits takes the test process with it. The flag package has already
+	// said which flag it refused and printed the usage by the time it returns, so
+	// nothing here prints it again - and -h is a request for that usage, answered,
+	// which is success and not a usage error.
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 
 	// The agent is an argument every time, so approving is always a deliberate
 	// statement about who runs it; there is no agent to default to.
 	if fs.NArg() != 2 {
 		fmt.Fprintln(os.Stderr, "orc.ai approve: needs a task and an agent")
 		fs.Usage()
-		os.Exit(2)
+		return 2
 	}
 	ref, agent := fs.Arg(0), fs.Arg(1)
 
+	// A config that does not exist is a wrong command line, not a refused
+	// ticket: the ticket never came into question.
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
-		log.Fatal(err)
+		fmt.Fprintf(os.Stderr, "orc.ai approve: %v\n", err)
+		return 2
 	}
 
 	to, err := approveTask(cfg, ref, agent)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "orc.ai approve: %v\n", err)
-		os.Exit(2)
+		return 1
 	}
 	fmt.Println(to)
+	return 0
 }
 
 // approveTask undrafts the ticket ref points at and hands it to agent: the

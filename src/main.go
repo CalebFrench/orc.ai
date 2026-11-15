@@ -36,11 +36,17 @@ Flags:
 See "orc.ai task help" for the task commands.
 `
 
-// The leading word is the subcommand: serving (the default, no subcommand),
-// the file-level task commands, the approve and the watch.
 func main() {
-	args := os.Args[1:]
+	os.Exit(run(os.Args[1:]))
+}
 
+// run is the dispatch of one command line: the leading word is the subcommand
+// - serving (the default, no subcommand), the file-level task commands, the
+// approve and the watch - and it returns the exit code the line ended with,
+// so a test can run it end to end the way a shell would, and assert the exit
+// status, without ending the test process. main is the one line that makes it
+// an exit.
+func run(args []string) int {
 	// A leading non-flag word is the subcommand; flags may come before or after
 	// it, so strip the subcommand first and let flag.Parse handle the rest.
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -48,24 +54,24 @@ func main() {
 		switch cmd {
 		case "help":
 			fmt.Print(usage)
-			return
+			return 0
 		case "serve":
 			args = rest
 		case "task":
 			runTask(rest)
-			return
+			return 0
 		case "approve":
-			runApprove(rest)
+			return runApprove(rest)
 		case "complete":
 			runComplete(rest)
-			return
+			return 0
 		case "watch":
 			watchCommand(rest)
-			return
+			return 0
 		default:
 			fmt.Fprintf(os.Stderr, "orc.ai: unknown command %q\n\n", cmd)
 			fmt.Fprint(os.Stderr, usage)
-			os.Exit(2)
+			return 2
 		}
 	}
 
@@ -76,10 +82,11 @@ func main() {
 	if fs.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "orc.ai: unexpected argument %q\n\n", fs.Arg(0))
 		fs.Usage()
-		os.Exit(2)
+		return 2
 	}
 
 	serve(*cfgPath)
+	return 0
 }
 
 // serve runs the MCP server as the main loop, with the mailbox feeding agent

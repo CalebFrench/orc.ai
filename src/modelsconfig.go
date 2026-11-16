@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -59,7 +60,27 @@ func writeModelsConfig(cfg *OrcAiConfig) error {
 	client := &http.Client{Timeout: 10 * time.Second}
 	url := base + "/v1/models"
 
-	resp, err := client.Get(url)
+	// The catalog is asked for the same way the decision call is made, because a
+	// router that does not serve its model list to an anonymous caller is not a
+	// router anyone can build a catalog against: agent.decision.keyFile or keyEnv,
+	// read on demand, sent as a bearer token, and named in the log by its source and
+	// never by its value. A router that serves the list openly - which is what every
+	// router did before this one - gets no header at all, so leaving the key out
+	// stays the way to talk to one.
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return fmt.Errorf("%s: %w", url, err)
+	}
+	key, source, err := cfg.Agent.Decision.DecisionKey()
+	if err != nil {
+		return fmt.Errorf("%s: %w", url, err)
+	}
+	if key != "" {
+		log.Printf("asking %s for its models with the key from %s", url, source)
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("%s: %w", url, err)
 	}

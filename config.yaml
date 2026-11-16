@@ -31,14 +31,11 @@ agent:
   # The model that picks a stage when an agent offers more than one. One setting for the
   # server: choosing the next stage is infrastructure, not a stage's own work.
   decision:
-    model: qwen3.5-2b
-    # The submission is what a decision is about, so it is the whole state: the run's
-    # submission cut from the front, where the review prompt already requires the verdict
-    # to be, and none of the ticket. 4500 tokens is where qwen3.5-2b stopped improving on
-    # fourteen real reviews from this repo, and it covers the longest of them whole. Zero
-    # is a setting here, not an omission.
-    ticket: 0
-    result: 4500
+    model: OpenJev-GGUF
+    # The decision model reads the ticket and the submission together, so the budget is
+    # split as it was before the judge was swapped about: 3000 of ticket, 3000 of the run's
+    # submission, and the question itself asked in what is left.
+    ticket: 3000
     # The router wants a key on /v1/systemone and none on /v1/models. The file holds
     # the key and nothing else; it is read when a decision is made and never logged.
     keyFile: ~/.config/sops-nix/secrets/local-router/api-key

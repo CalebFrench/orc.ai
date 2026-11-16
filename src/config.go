@@ -324,8 +324,10 @@ type DecisionSettings struct {
 	Threshold *float64 `yaml:"threshold"`
 
 	// Ticket and Result split the budget the state has to fit in, counted in
-	// tokens: the ticket's own prose, then the submission the run just made. Both
-	// are positive, and neither is a wall; see DecisionBudget.
+	// tokens: the ticket's own prose, then the submission the run just made. Neither
+	// is negative and neither is a wall, and zero is a real setting - it drops that
+	// half of the state altogether - which is how a decision is asked about the
+	// submission alone; see DecisionBudget.
 	//
 	// reload: both are read when the state for a decision is built, so the next
 	// decision is cut to the new budget.
@@ -387,8 +389,9 @@ func (a AgentSettings) HopLimit() int {
 }
 
 // validate refuses a decision block that could not be used: a threshold that is
-// not a probability, and a budget whose halves are not both positive. The model is
-// checked against the router's catalog where the catalog is read, in
+// not a probability, and a budget half that is negative. Zero is allowed and is not
+// the same as unset: unset takes the default for that half, zero drops it. The model
+// is checked against the router's catalog where the catalog is read, in
 // writeModelsConfig, since that is the one place that knows what the router serves.
 func (d DecisionSettings) validate() error {
 	// Above zero and below one, the ends left out: a threshold of one refuses every
@@ -396,11 +399,11 @@ func (d DecisionSettings) validate() error {
 	if d.Threshold != nil && (*d.Threshold <= 0 || *d.Threshold >= 1) {
 		return fmt.Errorf("config: agent.decision.threshold is %v: want a probability above zero and below one", *d.Threshold)
 	}
-	if d.Ticket != nil && *d.Ticket <= 0 {
-		return fmt.Errorf("config: agent.decision.ticket is %d: a share of the state budget is a positive count of tokens", *d.Ticket)
+	if d.Ticket != nil && *d.Ticket < 0 {
+		return fmt.Errorf("config: agent.decision.ticket is %d: want a count of tokens, zero or more", *d.Ticket)
 	}
-	if d.Result != nil && *d.Result <= 0 {
-		return fmt.Errorf("config: agent.decision.result is %d: a share of the state budget is a positive count of tokens", *d.Result)
+	if d.Result != nil && *d.Result < 0 {
+		return fmt.Errorf("config: agent.decision.result is %d: want a count of tokens, zero or more", *d.Result)
 	}
 	if strings.TrimSpace(d.KeyFile) != "" && strings.TrimSpace(d.KeyEnv) != "" {
 		return fmt.Errorf("config: agent.decision sets both keyFile and keyEnv: name one, since there is no order between two credentials")

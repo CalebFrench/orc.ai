@@ -341,9 +341,12 @@ func TestHandOffOfSeveralCandidatesAsksOnce(t *testing.T) {
 	if question.Instructions != decisionInstructions {
 		t.Errorf("the next question asks %q, want %q", question.Instructions, decisionInstructions)
 	}
-	if len(question.Criteria) != 2 || question.Criteria["commit"] != "the work stands as it is" ||
-		question.Criteria["coder"] != "there are defects to fix" {
-		t.Errorf("the criteria are %v, want both candidates with their questions", question.Criteria)
+	// The candidates go out under letters, not under their stage names: what a
+	// scorer reads is the description beside the label, and a stage name of ours is
+	// a prior it cannot set aside. Sorted, so coder is a and commit is b.
+	if len(question.Criteria) != 2 || question.Criteria["a"] != "there are defects to fix" ||
+		question.Criteria["b"] != "the work stands as it is" {
+		t.Errorf("the criteria are %v, want both candidates with their questions under labels", question.Criteria)
 	}
 	// The state is the ticket and the run's submission, in that order.
 	if !strings.Contains(got.State, "build the thing") {
@@ -381,6 +384,38 @@ func gotRaw(r *decisionRouter) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.gotRaw
+}
+
+// TestHandOffTranslatesALabelledAnswerBackToItsStage is the other half of the
+// renaming: a judge answers in the letters it was asked in, and the ticket that moves
+// must be the stage the letter stood for - not the letter, which is no stage at all.
+func TestHandOffTranslatesALabelledAnswerBackToItsStage(t *testing.T) {
+	cfg := workflowCfg(t, map[string]AgentSpec{
+		"review": {Provider: "p", Model: "m", Next: map[string]string{
+			"commit": "the work stands as it is",
+			"coder":  "there are defects to fix",
+		}},
+		"coder":  {Provider: "p", Model: "m", Next: map[string]string{"review": ""}},
+		"commit": {Provider: "p", Model: "m", Next: map[string]string{"complete": ""}},
+	})
+	// a is coder, b is commit: the answer says a, so the ticket goes back to a coder.
+	router := newDecisionRouter(t, http.StatusOK, choice("a", map[string]float64{"a": 0.93, "b": 0.07}))
+	cfg.Docker.ModelBaseURL = router.url()
+
+	path := workflowTicket(t, cfg.Mailbox.Blocked, task.Header{ID: "t-1", Agent: "review"}, "## t-1\nwork", "the work stands")
+	logs := captureLog(t)
+	handOff(context.Background(), cfg, cfg.Agents["review"], path)
+
+	if !mailboxHas(cfg.Mailbox.Active, "t-1.md") {
+		t.Fatalf("the ticket was not queued in active/: %v", listing(cfg.Mailbox.Active))
+	}
+	if got := ticketAgent(t, cfg.Mailbox.Active, "t-1"); got != "coder" {
+		t.Errorf("the queued ticket names %q, want coder: the letter a stood for it", got)
+	}
+	// The log speaks stages, so a person reading it does not have to know what a was.
+	if !logs.has("chose coder on 0.930") || !logs.has("commit=0.070") {
+		t.Errorf("the log should name the stages the letters stood for:\n%s", strings.Join(logs.lines(), "\n"))
+	}
 }
 
 // TestHandOffReadsTheNextAnswerAmongTwo: the answer is answers.next, whatever else

@@ -236,6 +236,7 @@ func decideStage(ctx context.Context, cfg *OrcAiConfig, id string, next map[stri
 // reads the answer back. The second result is the router's body as it came, which
 // is what a refusal is reported with; it is empty when nothing was read.
 func askDecision(ctx context.Context, base, model, state string, criteria map[string]string, key string) (decisionAnswer, string, error) {
+	asked, stages := criteriaUnderLabels(criteria)
 	payload, err := json.Marshal(decisionRequest{
 		Model: model,
 		State: state,
@@ -243,7 +244,7 @@ func askDecision(ctx context.Context, base, model, state string, criteria map[st
 			decisionQuestionName: {
 				Type:         "choice",
 				Instructions: decisionInstructions,
-				Criteria:     criteria,
+				Criteria:     asked,
 			},
 		},
 	})
@@ -289,10 +290,64 @@ func askDecision(ctx context.Context, base, model, state string, criteria map[st
 	if strings.TrimSpace(answer.Choice) == "" {
 		return answer, string(raw), fmt.Errorf("%s: the answer chose nothing", url)
 	}
-	if _, ok := criteria[answer.Choice]; !ok {
+	stage, ok := stages[answer.Choice]
+	if !ok {
 		return answer, string(raw), fmt.Errorf("%s: it answered %q, which is none of the stages on offer", url, answer.Choice)
 	}
+
+	// The choice and its probabilities come back under the label they were asked
+	// under, and everything downstream - the threshold, the log, the stage that runs
+	// next - speaks the stage's own name. Translating here is what keeps the two
+	// vocabularies apart instead of leaking letters into a ticket's history.
+	answer.Choice = stage
+	probs := make(map[string]float64, len(answer.Probabilities))
+	for name, p := range answer.Probabilities {
+		if s, ok := stages[name]; ok {
+			probs[s] = p
+		}
+	}
+	answer.Probabilities = probs
 	return answer, string(raw), nil
+}
+
+// criteriaUnderLabels renames the candidate stages to letters before they are sent.
+//
+// A stage name is our vocabulary, not the judge's, and this judge is a small scorer
+// with priors it cannot set aside: the same state and the same descriptions, keyed
+// coder/blocked, put a clear defect at 0.593 and a clean approval at 0.397, where the
+// same pair keyed a/b put them at 0.751 and 0.305. Swapping which description hung
+// off the name blocked degraded it as well, so it is the word and not the meaning
+// that carries the weight. A letter carries none, which leaves the description.
+//
+// The second result maps an answer back to the stage it named, and it holds the stage
+// name beside its label: what goes out is a letter, but an answer that comes back
+// with our own word for the stage still says what it means, and refusing it would
+// park a ticket over a wording.
+func criteriaUnderLabels(criteria map[string]string) (asked, stages map[string]string) {
+	names := sortedKeys(criteria)
+	asked = make(map[string]string, len(names))
+	stages = make(map[string]string, len(names)*2)
+	for i, name := range names {
+		label := decisionLabel(i)
+		asked[label] = criteria[name]
+		stages[label] = name
+		stages[name] = name
+	}
+	return asked, stages
+}
+
+// decisionLabel is a, b, ... z, aa, ab, ... so that a workflow with more stages than
+// letters still gets one label each: a workflow is small, but a label that ran out
+// would hand two stages the same name and make the answer ambiguous.
+func decisionLabel(i int) string {
+	label := ""
+	for {
+		label = string(rune('a'+i%26)) + label
+		i = i/26 - 1
+		if i < 0 {
+			return label
+		}
+	}
 }
 
 // splitTicket divides a task file's body into the ticket's own prose - the file up

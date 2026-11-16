@@ -264,9 +264,7 @@ agent:
 		"a threshold of everything": "    threshold: 1\n",
 		"a negative threshold":      "    threshold: -0.2\n",
 		"a threshold above one":     "    threshold: 1.4\n",
-		"a ticket budget of none":   "    ticket: 0\n",
 		"a negative ticket budget":  "    ticket: -100\n",
-		"a result budget of none":   "    result: 0\n",
 		"a negative result budget":  "    result: -1\n",
 		"two credentials at once":   "    keyFile: /run/secrets/key\n    keyEnv: ROUTER_KEY\n",
 	} {
@@ -281,6 +279,10 @@ agent:
 		"a low threshold":  "    threshold: 0.05\n",
 		"a high threshold": "    threshold: 0.99\n",
 		"a small budget":   "    ticket: 1\n    result: 1\n",
+		// Zero is a setting, not an omission: it drops that half of the state.
+		"a ticket budget of none": "    ticket: 0\n",
+		"a result budget of none": "    result: 0\n",
+		"no budget at all":        "    ticket: 0\n    result: 0\n",
 		// A hop limit of zero is the limit left out, which is what the plain int means.
 		"a hop limit of none":  "  maxHops: 0\n",
 		"a hop limit of five":  "  maxHops: 5\n",

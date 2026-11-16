@@ -23,8 +23,10 @@ import (
 )
 
 // New tasks start life as drafts, which the watcher never picks up: a task only
-// becomes work when `task send` moves it to the active directory, or `approve`
-// undrafts and moves it in one step.
+// becomes work when `task send` moves it to the active directory, or
+// `approve <ref> <agent>` undrafts and moves it in one step. `approve <ref>` with
+// no agent is the state in between - undrafted, still blocked, running nothing -
+// so that a person can agree to a ticket now and send it later.
 const (
 	defaultTaskAgent = "human"
 	defaultTaskPrio  = 5
@@ -65,16 +67,30 @@ Flags:
 
 const approveUsage = `Usage:
   orc.ai approve [-config file] <ref> <agent>
+  orc.ai approve [-config file] <ref>
 
-Undraft a blocked task and hand it to an agent in one step: exactly a rename
-off .draft and task send one after the other, with nothing in between. <ref> is
-the task's full id, or a pattern with *. <agent> must be a configured agent; the
-header is not consulted.
+Take a task out of draft. <ref> is the task's full id, or a pattern with *. Both
+forms print the path the ticket ends up at, and nothing else.
+
+With an agent - approved and sent: exactly a rename off .draft and task send one
+after the other, with nothing in between. The ticket lands in the mailbox's
+active directory, where that agent's watcher claims it. <agent> must be a
+configured agent; the header is not consulted, and the agent it names is
+overwritten with the one given.
+
+With no agent - approved only: the .draft suffix comes off and the ticket stays
+in the blocked directory it was found in, its header untouched, including the
+agent it already names. Nothing runs. This is the half for a ticket that has been
+read and agreed with and must not start yet: the queue is full, it waits on
+another, or it should go out in the morning. Send it later with task send.
+
+A ticket that is not a draft is refused in either form, naming the state it is
+in.
 
 Exit codes:
-  0  the ticket is undrafted and sent; the path it moved to is printed
-  1  refused: the ticket cannot be read, the agent is not configured, or the
-     reference matches nothing or more than one task
+  0  the ticket is undrafted; the path it ends up at is printed
+  1  refused: the ticket cannot be read or is not a draft, the agent is not
+     configured, or the reference matches nothing or more than one task
   2  usage
 
 Flags:
@@ -110,11 +126,11 @@ func runTask(args []string) {
 // task command because it is what a person does, not what a tool does to a
 // ticket's contents.
 //
-// It returns the exit code instead of exiting - 0 the ticket is undrafted and
-// sent, 1 the approve was refused, 2 the command line was wrong - so the
-// dispatch in main is testable end to end through this return, and a command
-// that sent its ticket can no longer end by reporting that its own name was
-// an unexpected argument.
+// It returns the exit code instead of exiting - 0 the ticket is undrafted, and
+// sent when an agent was named, 1 the approve was refused, 2 the command line was
+// wrong - so the dispatch in main is testable end to end through this return, and
+// a command that sent its ticket can no longer end by reporting that its own name
+// was an unexpected argument.
 func runApprove(args []string) int {
 	fs := flag.NewFlagSet("orc.ai approve", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "config file")
@@ -131,14 +147,19 @@ func runApprove(args []string) int {
 		return 2
 	}
 
-	// The agent is an argument every time, so approving is always a deliberate
-	// statement about who runs it; there is no agent to default to.
-	if fs.NArg() != 2 {
-		fmt.Fprintln(os.Stderr, "orc.ai approve: needs a task and an agent")
+	// The agent is optional, and the difference between the two forms is the whole
+	// point of the command: naming one says "start it now", leaving it off says no
+	// more than "this is worth doing". An approve with no agent writes nothing and
+	// sends nothing - the ticket keeps the header it arrived with, agent included,
+	// and waits in blocked for task send or for an approve that names someone.
+	// There is still no agent to default to: nothing here guesses at who runs a
+	// ticket, which is why the second argument is a choice and never a fallback.
+	if fs.NArg() < 1 || fs.NArg() > 2 {
+		fmt.Fprintln(os.Stderr, "orc.ai approve: needs a task, and optionally the agent to send it to")
 		fs.Usage()
 		return 2
 	}
-	ref, agent := fs.Arg(0), fs.Arg(1)
+	ref := fs.Arg(0)
 
 	// A config that does not exist is a wrong command line, not a refused
 	// ticket: the ticket never came into question.
@@ -148,7 +169,14 @@ func runApprove(args []string) int {
 		return 2
 	}
 
-	to, err := approveTask(cfg, ref, agent)
+	// Two arguments undraft and send; one undrafts and leaves the ticket blocked.
+	// Either way the one thing printed is the path the ticket ends up at.
+	var to string
+	if fs.NArg() == 2 {
+		to, err = approveTask(cfg, ref, fs.Arg(1))
+	} else {
+		to, err = undraftTask(cfg, ref)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "orc.ai approve: %v\n", err)
 		return 1
@@ -172,16 +200,13 @@ func approveTask(cfg *OrcAiConfig, ref, agent string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// A draft is the file approve exists for, so only the other states are
-	// refused here: a wip is running, and a frozen is being edited this very
-	// moment.
-	switch {
-	case strings.HasSuffix(m.Path, task.WIPSuffix):
-		return "", fmt.Errorf("%s is running; stop it first", task.Stem(m.Path, ext))
-	case strings.HasSuffix(m.Path, task.FrozenSuffix):
-		return "", fmt.Errorf("%s is being edited; try again", task.Stem(m.Path, ext))
+	if err := notUndraftable(m.Path, ext); err != nil {
+		return "", err
 	}
 	from := m.Path
+	// A draft is the file approve exists for, so what is left is a plain ticket:
+	// nothing to undraft, and the command that sends one without touching its name
+	// is task send.
 	if !strings.HasSuffix(from, task.DraftSuffix) {
 		return "", fmt.Errorf("%s is not a draft; use task send to send a ticket that is already plain", filepath.Base(from))
 	}
@@ -215,6 +240,70 @@ func approveTask(cfg *OrcAiConfig, ref, agent string) (string, error) {
 		return "", err
 	}
 	return to, nil
+}
+
+// undraftTask takes the ticket ref points at out of draft and leaves it where it
+// was found: the one rename off .draft, in the blocked directory the resolver
+// matched it in, with the header untouched. What it hands back is approved but
+// not sent - a plain file, which nothing claims, since only the active directory
+// is watched - waiting for task send or for an approve that names an agent.
+//
+// The rename goes through freeze and unfreeze like every other move, so the plain
+// name it publishes under is checked rather than overwritten, and a publish that
+// refuses renames the ticket back to the draft it arrived as, the way approveTask
+// puts its ticket back when its own publish is refused.
+//
+// Nothing is written here, so the id guard setTaskAgent runs on the sending path
+// never comes into it: the difference between approved and approved-and-sent is a
+// name, and nothing else about the ticket moves.
+func undraftTask(cfg *OrcAiConfig, ref string) (string, error) {
+	ext := cfg.Mailbox.TaskExt
+
+	m, err := resolveOne([]string{cfg.Mailbox.Blocked}, ref, ext)
+	if err != nil {
+		return "", err
+	}
+	from := m.Path
+	if err := notUndraftable(from, ext); err != nil {
+		return "", err
+	}
+	if !strings.HasSuffix(from, task.DraftSuffix) {
+		return "", fmt.Errorf("%s is not a draft: it is approved already, plain in %s, waiting for task send",
+			task.Stem(from, ext), m.Dir)
+	}
+
+	frozen, err := freeze(from, m.Dir, "", ext)
+	if err != nil {
+		return "", err
+	}
+	to, err := unfreeze(frozen, plainName(frozen, ext))
+	if err != nil {
+		// The publish refused: put the ticket back under its draft name rather than
+		// leave it frozen, which is a name saying its contents are being edited when
+		// nothing is.
+		if rbErr := restoreDraft(frozen, from); rbErr != nil {
+			return "", fmt.Errorf("%v; and the draft could not be restored: %w", err, rbErr)
+		}
+		return "", err
+	}
+	return to, nil
+}
+
+// notUndraftable is what both forms of approve refuse a ticket in: a wip is
+// running in a container, and a frozen is being edited this very moment. Those
+// two are refused in the same words whichever form was typed, because what to do
+// about them has nothing to do with approve. A draft is the file approve exists
+// for, and a plain ticket is refused by each form in its own words, since what to
+// do next differs: the sending form points at task send, the undrafting one says
+// the ticket is approved already.
+func notUndraftable(path string, exts []string) error {
+	switch {
+	case strings.HasSuffix(path, task.WIPSuffix):
+		return fmt.Errorf("%s is running; stop it first", task.Stem(path, exts))
+	case strings.HasSuffix(path, task.FrozenSuffix):
+		return fmt.Errorf("%s is being edited; try again", task.Stem(path, exts))
+	}
+	return nil
 }
 
 // restoreDraft puts a ticket back where it was undrafted from. A rename does it

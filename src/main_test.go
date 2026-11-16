@@ -162,6 +162,72 @@ func TestApproveCommandExitsZeroAndPrintsThePath(t *testing.T) {
 	}
 }
 
+// The one-argument form approves without sending: the ticket loses its .draft
+// suffix, stays in the blocked directory with its bytes identical, and nothing
+// lands where a watcher could claim it. It is the half of approve for "yes, and
+// not yet", and the path it prints is the ticket's new name in blocked, since
+// that is where a person finds it in the morning to send it.
+func TestApproveWithoutAgentUndraftsWithoutSending(t *testing.T) {
+	m := newApproveMailbox(t)
+	const id = "fix-backup-5fb761e4"
+	draft := m.draft(t, id)
+	before, err := os.ReadFile(draft)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	code, stdout, stderr := runCommand(t, "approve", "-config", m.cfgPath, id)
+
+	plain := filepath.Join(m.cfg.Mailbox.Blocked, id+m.cfg.Mailbox.TaskExt[0])
+	if code != 0 {
+		t.Errorf("exit code = %d, want 0. stdout %q stderr %q", code, stdout, stderr)
+	}
+	if want := plain + "\n"; stdout != want {
+		t.Errorf("stdout = %q, want exactly the path it ends up at plus a newline %q", stdout, want)
+	}
+	if stderr != "" {
+		t.Errorf("a successful approve prints nothing on stderr, got %q", stderr)
+	}
+
+	after, err := os.ReadFile(plain)
+	if err != nil {
+		t.Fatalf("the approved ticket is not there: %v", err)
+	}
+	// Byte-identical, not merely equivalent: approving without an agent renames and
+	// writes nothing, so the header a person last read is the header still there.
+	if string(after) != string(before) {
+		t.Errorf("approve with no agent wrote to the ticket; it is a rename and nothing else:\n%s\n->\n%s", before, after)
+	}
+	if _, err := os.Stat(draft); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the draft name should be gone, stat: %v", err)
+	}
+
+	// Nothing that could start: no copy in the active directory, and no frozen name
+	// left behind in either one.
+	if _, err := os.Stat(m.active(id)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("approve with no agent must not send: %v", err)
+	}
+	for _, dir := range []string{m.cfg.Mailbox.Blocked, m.cfg.Mailbox.Active} {
+		leftovers, err := filepath.Glob(filepath.Join(dir, "*"+task.FrozenSuffix))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(leftovers) != 0 {
+			t.Errorf("no .frozen should survive in %s: %v", dir, leftovers)
+		}
+	}
+
+	// The agent it names is still the one task new wrote. Whoever sends it later
+	// names who runs it; an approve on its own does not guess.
+	header, _, err := task.Parse(after)
+	if err != nil {
+		t.Fatalf("the approved ticket does not parse: %v\n%s", err, after)
+	}
+	if header.Agent != "human" || header.ID != id {
+		t.Errorf("header = %+v, want the ticket's own agent human and id %s", header, id)
+	}
+}
+
 // A refusal is 1, not 2 and not 0: the command line was fine and the ticket was
 // not. Every one of these leaves the ticket where it was.
 func TestApproveCommandRefusalsExitOne(t *testing.T) {
@@ -275,10 +341,113 @@ func TestApproveCommandRefusalsExitOne(t *testing.T) {
 			t.Errorf("the plain ticket should be untouched: %v", err)
 		}
 	})
+
+	// Approving with no agent goes down the same refusals: the reference resolves
+	// the same way, and a ticket that is not a draft is not a draft whichever form
+	// was typed.
+	t.Run("a reference that matches nothing, with no agent", func(t *testing.T) {
+		m, draft := setUp(t)
+
+		code, stdout, stderr := runCommand(t, "approve", "-config", m.cfgPath, "no-such-task-00000000")
+
+		if code != 1 {
+			t.Errorf("exit code = %d, want 1. stdout %q stderr %q", code, stdout, stderr)
+		}
+		if stdout != "" {
+			t.Errorf("a refused approve prints no path, got %q", stdout)
+		}
+		if !strings.Contains(stderr, "no task matches") {
+			t.Errorf("stderr should say nothing matched, got %q", stderr)
+		}
+		assertStillDraft(t, m, draft)
+	})
+
+	t.Run("a reference that matches more than one task, with no agent", func(t *testing.T) {
+		m := newApproveMailbox(t)
+		first := m.draft(t, "fix-backup-1111aaaa")
+		second := filepath.Join(m.cfg.Mailbox.Blocked, "fix-backup-2222bbbb.md.draft")
+		data := []byte("---\nid: fix-backup-2222bbbb\nagent: human\n---\nThe other one.\n")
+		if err := os.WriteFile(second, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		code, stdout, stderr := runCommand(t, "approve", "-config", m.cfgPath, "fix-backup*")
+
+		if code != 1 {
+			t.Errorf("exit code = %d, want 1. stdout %q stderr %q", code, stdout, stderr)
+		}
+		if stdout != "" {
+			t.Errorf("a refused approve prints no path, got %q", stdout)
+		}
+		for _, want := range []string{"fix-backup-1111aaaa", "fix-backup-2222bbbb"} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("stderr should list %q, got %q", want, stderr)
+			}
+		}
+		assertStillDraft(t, m, first)
+	})
+
+	t.Run("a ticket that is already plain, with no agent", func(t *testing.T) {
+		m, draft := setUp(t)
+		plain := strings.TrimSuffix(draft, task.DraftSuffix)
+		if err := os.Rename(draft, plain); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		code, stdout, stderr := runCommand(t, "approve", "-config", m.cfgPath, "fix-backup-5fb761e4")
+
+		if code != 1 {
+			t.Errorf("exit code = %d, want 1. stdout %q stderr %q", code, stdout, stderr)
+		}
+		if stdout != "" {
+			t.Errorf("a refused approve prints no path, got %q", stdout)
+		}
+		// Approving something already approved is a mistake worth hearing about
+		// rather than a silent mv, so the refusal says what it found.
+		if !strings.Contains(stderr, "not a draft") {
+			t.Errorf("stderr should say the ticket is not a draft, got %q", stderr)
+		}
+		after, err := os.ReadFile(plain)
+		if err != nil {
+			t.Fatalf("the plain ticket should be untouched: %v", err)
+		}
+		if string(before) != string(after) {
+			t.Error("the refused ticket was rewritten")
+		}
+	})
+
+	t.Run("a ticket that is running, with no agent", func(t *testing.T) {
+		m, draft := setUp(t)
+		running := strings.TrimSuffix(draft, task.DraftSuffix) + task.WIPSuffix
+		if err := os.Rename(draft, running); err != nil {
+			t.Fatal(err)
+		}
+
+		code, stdout, stderr := runCommand(t, "approve", "-config", m.cfgPath, "fix-backup-5fb761e4")
+
+		if code != 1 {
+			t.Errorf("exit code = %d, want 1. stdout %q stderr %q", code, stdout, stderr)
+		}
+		if stdout != "" {
+			t.Errorf("a refused approve prints no path, got %q", stdout)
+		}
+		if !strings.Contains(stderr, "is running") {
+			t.Errorf("stderr should name the state the ticket is in, got %q", stderr)
+		}
+		if _, err := os.Stat(running); err != nil {
+			t.Errorf("the running ticket should be untouched: %v", err)
+		}
+	})
 }
 
-// A wrong command line is 2: the ticket was never looked at. Too few arguments,
-// an unknown flag, and a config path that does not exist.
+// A wrong command line is 2: the ticket was never looked at. No task at all, more
+// words than one task and one agent, an unknown flag, and a config path that does
+// not exist. Note what is *not* here: a task with no agent, which is the second
+// form of the command and approves the ticket without sending it.
 func TestApproveCommandUsageErrorsExitTwo(t *testing.T) {
 	t.Run("no arguments at all", func(t *testing.T) {
 		m := newApproveMailbox(t)
@@ -286,20 +455,25 @@ func TestApproveCommandUsageErrorsExitTwo(t *testing.T) {
 
 		code, stdout, stderr := runCommand(t, "approve")
 
-		assertUsage(t, code, stderr, "needs a task and an agent")
+		assertUsage(t, code, stderr, "needs a task")
 		if stdout != "" {
 			t.Errorf("a usage error prints no path, got %q", stdout)
 		}
 		assertStillDraft(t, m, filepath.Join(m.cfg.Mailbox.Blocked, "fix-backup-5fb761e4.md.draft"))
 	})
 
-	t.Run("the agent is missing", func(t *testing.T) {
+	// One agent is the most the command takes, so a third word is a command-line
+	// mistake and not a second agent to fall back on.
+	t.Run("more than one agent", func(t *testing.T) {
 		m := newApproveMailbox(t)
 		m.draft(t, "fix-backup-5fb761e4")
-		code, stdout, stderr := runCommand(t, "approve", "-config", m.cfgPath, "fix-backup-5fb761e4")
-		assertUsage(t, code, stderr, "needs a task and an agent")
+		code, stdout, stderr := runCommand(t, "approve", "-config", m.cfgPath, "fix-backup-5fb761e4", "coder", "review")
+		assertUsage(t, code, stderr, "needs a task")
 		if _, err := os.Stat(m.active("fix-backup-5fb761e4")); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("a usage error must not send anything: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(m.cfg.Mailbox.Blocked, "fix-backup-5fb761e4.md.draft")); err != nil {
+			t.Errorf("a usage error must not undraft anything: %v", err)
 		}
 		if stdout != "" {
 			t.Errorf("a usage error prints no path, got %q", stdout)
@@ -317,8 +491,10 @@ func TestApproveCommandUsageErrorsExitTwo(t *testing.T) {
 			t.Errorf("stderr should name the flag it refused, got %q", stderr)
 		}
 		// The flag package prints the usage itself when a flag is refused; the
-		// command must not print it a second time on the way out.
-		if n := strings.Count(stderr, "orc.ai approve [-config file]"); n != 1 {
+		// command must not print it a second time on the way out. The whole usage
+		// block is the marker, because it now lists two forms and so no one line of
+		// it appears only once per printing.
+		if n := strings.Count(stderr, approveUsage); n != 1 {
 			t.Errorf("the usage should be printed once, found %d:\n%s", n, stderr)
 		}
 		if _, err := os.Stat(m.active("fix-backup-5fb761e4")); !errors.Is(err, fs.ErrNotExist) {
@@ -358,10 +534,17 @@ func TestApproveCommandHelpExitsZero(t *testing.T) {
 	if code != 0 {
 		t.Errorf("exit code = %d, want 0. stdout %q stderr %q", code, stdout, stderr)
 	}
-	if !strings.Contains(stderr, "orc.ai approve [-config file]") {
+	if !strings.Contains(stderr, approveUsage) {
 		t.Errorf("stderr should carry the approve usage, got %q", stderr)
 	}
-	if n := strings.Count(stderr, "orc.ai approve [-config file]"); n != 1 {
+	// Both forms are in the usage, since which one you typed is the whole point of
+	// the command: the text has to say what each does.
+	for _, want := range []string{"<ref> <agent>", "<ref>\n"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("the usage should show the form %q, got %q", want, stderr)
+		}
+	}
+	if n := strings.Count(stderr, approveUsage); n != 1 {
 		t.Errorf("the usage should be printed once, found %d:\n%s", n, stderr)
 	}
 	if stdout != "" {
@@ -379,7 +562,7 @@ func assertUsage(t *testing.T, code int, stderr, reason string) {
 	if !strings.Contains(stderr, reason) {
 		t.Errorf("stderr should say %q, got %q", reason, stderr)
 	}
-	if n := strings.Count(stderr, "orc.ai approve [-config file]"); n != 1 {
+	if n := strings.Count(stderr, approveUsage); n != 1 {
 		t.Errorf("the usage should be printed once, found %d:\n%s", n, stderr)
 	}
 }

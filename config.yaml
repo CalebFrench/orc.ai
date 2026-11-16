@@ -32,11 +32,12 @@ agent:
   # server: choosing the next stage is infrastructure, not a stage's own work.
   decision:
     model: Laya
-    # Laya's context is 8192 tokens, so only the ticket half is cut: 3000 of ticket,
-    # the 3000 the submission already gets, and 2000 left over for the question - the
-    # instructions and the criteria it is asked with. The default 5000 of ticket would
-    # have filled the context and left nothing for the question itself.
-    ticket: 3000
+    # The submission is what a decision is about, so it is the whole state: 1000 tokens
+    # of it, cut from the front, where the review prompt already requires the verdict to
+    # be, and nothing of the ticket - a state over a couple of thousand tokens put every
+    # case at a coin flip. Zero is a setting here, not an omission.
+    ticket: 0
+    result: 1000
     # The router wants a key on /v1/systemone and none on /v1/models. The file holds
     # the key and nothing else; it is read when a decision is made and never logged.
     keyFile: ~/.config/sops-nix/secrets/local-router/api-key

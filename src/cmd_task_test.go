@@ -506,3 +506,188 @@ func TestApproveTask(t *testing.T) {
 		}
 	})
 }
+
+// undraftTask is approve's other half: the one rename off .draft and nothing else.
+// The ticket it hands back is approved and still blocked - the same bytes under a
+// plainer name - so nothing about it can start a run, and the person who approves
+// it in the evening is still the one who sends it in the morning.
+func TestUndraftTask(t *testing.T) {
+	const id = "fix-backup-5fb761e4"
+
+	// Each subtest gets its own tree and a config loaded in it, so the mailbox
+	// directories are absolute paths into the subtest's own temporary directory.
+	// No agents are configured on purpose: an approve that sends nothing has no
+	// agent to check.
+	setUp := func(t *testing.T) *OrcAiConfig {
+		t.Helper()
+		t.Chdir(t.TempDir())
+		cfg, err := loadConfig("")
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		return cfg
+	}
+
+	newDraft := func(t *testing.T, cfg *OrcAiConfig) string {
+		t.Helper()
+		path, err := writeTaskDraft(cfg, id, "fix backup", "human", 5)
+		if err != nil {
+			t.Fatalf("writeTaskDraft: %v", err)
+		}
+		return path
+	}
+
+	t.Run("the draft becomes a plain ticket where it stood", func(t *testing.T) {
+		cfg := setUp(t)
+		draft := newDraft(t, cfg)
+		before, err := os.ReadFile(draft)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		to, err := undraftTask(cfg, id)
+		if err != nil {
+			t.Fatalf("undraftTask: %v", err)
+		}
+		want := filepath.Join(cfg.Mailbox.Blocked, id+".md")
+		if to != want {
+			t.Errorf("to = %q, want %q", to, want)
+		}
+
+		after, err := os.ReadFile(want)
+		if err != nil {
+			t.Fatalf("the approved ticket is not there: %v", err)
+		}
+		// Byte-identical: the sending form rewrites the agent, this one writes
+		// nothing, so what a person read is what is still there.
+		if string(after) != string(before) {
+			t.Errorf("the ticket was rewritten, not renamed:\n%s\n->\n%s", before, after)
+		}
+		if _, err := os.Stat(draft); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("the draft name should be gone, stat: %v", err)
+		}
+
+		// Nothing a watcher reads: the active directory is where a ticket goes to
+		// run, and this one stayed put.
+		if _, err := os.Stat(filepath.Join(cfg.Mailbox.Active, id+".md")); !errors.Is(err, fs.ErrNotExist) {
+			t.Error("approving with no agent must not put the ticket where it would run")
+		}
+		leftovers, err := filepath.Glob(filepath.Join(cfg.Mailbox.Blocked, "*"+task.FrozenSuffix))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(leftovers) != 0 {
+			t.Errorf("no .frozen should survive: %v", leftovers)
+		}
+	})
+
+	t.Run("the reference resolves by pattern, as every other task command does", func(t *testing.T) {
+		cfg := setUp(t)
+		newDraft(t, cfg)
+
+		to, err := undraftTask(cfg, "fix-backup*")
+		if err != nil {
+			t.Fatalf("undraftTask by pattern: %v", err)
+		}
+		if want := filepath.Join(cfg.Mailbox.Blocked, id+".md"); to != want {
+			t.Errorf("to = %q, want %q", to, want)
+		}
+	})
+
+	t.Run("a reference that matches nothing is refused", func(t *testing.T) {
+		cfg := setUp(t)
+		newDraft(t, cfg)
+
+		_, err := undraftTask(cfg, "no-such-task-00000000")
+		if err == nil || !strings.Contains(err.Error(), "no task matches") {
+			t.Fatalf("err = %v, want the resolver's refusal", err)
+		}
+		if _, err := os.Stat(filepath.Join(cfg.Mailbox.Blocked, id+".md")); !errors.Is(err, fs.ErrNotExist) {
+			t.Error("a reference that matched nothing must not rename anything")
+		}
+	})
+
+	t.Run("a ticket that is already plain is refused", func(t *testing.T) {
+		cfg := setUp(t)
+		draft := newDraft(t, cfg)
+		plain := strings.TrimSuffix(draft, task.DraftSuffix)
+		if err := os.Rename(draft, plain); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = undraftTask(cfg, id)
+		if err == nil {
+			t.Fatal("undrafting a ticket that is approved already should fail")
+		}
+		// Approving something already approved is a mistake worth hearing about
+		// rather than a silent mv, so the refusal says what it found and where.
+		if !strings.Contains(err.Error(), "not a draft") || !strings.Contains(err.Error(), id) {
+			t.Errorf("err = %q, want it to name %q and say the ticket is not a draft", err, id)
+		}
+		if !strings.Contains(err.Error(), cfg.Mailbox.Blocked) {
+			t.Errorf("err = %q, want it to say which directory the ticket is sitting in", err)
+		}
+		after, err := os.ReadFile(plain)
+		if err != nil {
+			t.Fatalf("plain ticket missing after refusal: %v", err)
+		}
+		if string(before) != string(after) {
+			t.Error("the refused ticket was rewritten")
+		}
+	})
+
+	t.Run("a running or half-edited ticket is refused", func(t *testing.T) {
+		for _, suffix := range []string{task.WIPSuffix, task.FrozenSuffix} {
+			cfg := setUp(t)
+			draft := newDraft(t, cfg)
+			state := strings.TrimSuffix(draft, task.DraftSuffix) + suffix
+			if err := os.Rename(draft, state); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := undraftTask(cfg, id)
+			if err == nil {
+				t.Fatalf("undrafting a ticket wearing %s should fail", suffix)
+			}
+			if !strings.Contains(err.Error(), id) {
+				t.Errorf("err = %q, want the task named", err)
+			}
+			if _, err := os.Stat(state); err != nil {
+				t.Errorf("%s should be untouched: %v", suffix, err)
+			}
+		}
+	})
+
+	// A frozen name for the same id can sit beside the draft: a command killed
+	// between its two renames leaves one, and so does a person who put that name
+	// there themselves. The undraft refuses rather than trampling the edit.
+	t.Run("a frozen name in the way is refused with the draft intact", func(t *testing.T) {
+		cfg := setUp(t)
+		draft := newDraft(t, cfg)
+		frozen := strings.TrimSuffix(draft, task.DraftSuffix) + task.FrozenSuffix
+		if err := os.WriteFile(frozen, []byte("someone is editing this\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(draft)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := undraftTask(cfg, id); err == nil {
+			t.Fatal("the rename should refuse a ticket that is already being edited")
+		}
+		if _, err := os.Stat(draft); err != nil {
+			t.Errorf("the draft should still be there: %v", err)
+		}
+		if after, err := os.ReadFile(draft); err != nil || string(after) != string(before) {
+			t.Errorf("the draft changed: %v %q", err, after)
+		}
+		if _, err := os.Stat(filepath.Join(cfg.Mailbox.Blocked, id+".md")); !errors.Is(err, fs.ErrNotExist) {
+			t.Error("nothing may be published over the edit")
+		}
+	})
+}

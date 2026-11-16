@@ -31,7 +31,7 @@ agent:
   # The model that picks a stage when an agent offers more than one. One setting for the
   # server: choosing the next stage is infrastructure, not a stage's own work.
   decision:
-    model: OpenJev-GGUF
+    model: Laya
     # The router wants a key on /v1/systemone and none on /v1/models. The file holds
     # the key and nothing else; it is read when a decision is made and never logged.
     keyFile: ~/.config/sops-nix/secrets/local-router/api-key
@@ -91,8 +91,8 @@ agents:
 
   review:
     provider: llama.cpp
-    model: Qwen3.6-35B-A3B
-    max: 2
+    model: Qwen3.8-Flash-Next
+    max: 1
     timeout: 4h
     # A review either sends the work back to the coder or leaves the ticket for a person. It
     # never commits: that is the commit agent's job, and it is not in the chain yet.
@@ -131,7 +131,7 @@ agents:
 
   commit:
     provider: llama.cpp
-    model: Qwen3.8-27B-GGUF
+    model: Qwen3.8-Flash-Next
     max: 1
     timeout: 4h
     # It stages, commits and can resolve a conflict, so it writes the tree and needs the

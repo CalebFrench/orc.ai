@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -39,6 +40,7 @@ const taskUsage = `Usage:
   orc.ai task new [-config file] [-agent name] [-priority n] <name>
   orc.ai task send [-config file] <ref> <agent>
   orc.ai task cancel [-config file] <ref>
+  orc.ai task remove [-config file] [-f] <ref>
   orc.ai task help
 
 new        create <id><ext>.draft in the mailbox's blocked directory and print
@@ -56,13 +58,85 @@ cancel     stop the run for <ref>, the way a timeout stops one: SIGTERM to the
            nothing is changed. <ref> is the task's full id, or a pattern with
            *.
 
+remove     take the task and everything that belongs to it away: the ticket
+           file, its log directory <agent.logDir>/<id>, its worktree
+           <git.worktreeDir>/<id> and its branch <id>. <ref> is the task's full
+           id, or a pattern with *, and it resolves across the mailbox's
+           blocked, active and complete directories. A task in flight, a ticket
+           in complete/ and a worktree with uncommitted changes are refused;
+           -f is the only way past a refusal, and it never stops a run. Without
+           -f the command asks once, naming the ticket, the worktree, the
+           branch and the logs it is about to take. The reasons, in full:
+           orc.ai task remove -h.
+
 Exit codes for cancel: 0 one or more containers were stopped, 1 nothing was
 running for the task (said so, nothing changed), 2 usage.
+
+Exit codes for remove: 0 the task is gone and what went with it is listed, 1
+refused or something could not be removed (named), 2 usage.
 
 Flags:
   -config path       config file, for the mailbox directories (default ./config.yaml)
   -agent string      first agent to run it (default "human")
   -priority int      priority, 1 is highest (default 5)
+  -f                 task remove only: past every refusal, and ask nothing
+`
+
+// taskRemoveUsage is the long form of the one task command with refusals of its
+// own: the reasons are worth reading before someone reaches for -f, so they are
+// all in one place rather than a paragraph compressed into taskUsage.
+const taskRemoveUsage = `Usage:
+  orc.ai task remove [-config file] [-f] <ref>
+
+Take a task and what belongs to it away: the ticket file, its log directory
+<agent.logDir>/<id>, its worktree <git.worktreeDir>/<id> and its branch <id>.
+A log directory that was never made is not an error and is not mentioned.
+
+<ref> is the task's full id, or a pattern with *, resolved across the mailbox's
+blocked, active and complete directories. A bare prefix or a bare hex tail
+matches nothing. A reference that matches more than one task is refused with
+every id it matched, one per line: a remove is not a place to guess. A
+reference that matches nothing is an error naming the reference.
+
+What is refused. -f is the only way past every refusal:
+
+  - a task in flight. .wip, .frozen or a run id in the name means a container
+    may be writing to it. Remove never stops a run, with -f or without: the
+    refusal names the run and points at "orc.ai task cancel <ref>", which is
+    the command that stops one.
+  - a ticket in complete/, whose work is in main. Taking the ticket away loses
+    the record of what was done and why.
+  - a worktree with uncommitted changes, which is the one thing a task's
+    directory is ever the only copy of. The files are named.
+
+A draft is removable without -f and without a question about a run: a draft is
+the ticket written by mistake, and there is nothing running behind it.
+
+Without -f the command asks once, naming the task and everything that will go
+with it, and reads the answer from its standard input: "y" or "yes" removes it,
+anything else - including no answer at all - removes nothing.
+
+Nothing is made writable and nothing is forced at the filesystem level: the
+worktree goes through git worktree remove, the same removal orc.ai complete
+uses, and a worktree that removal cannot take away stops the command with what
+is left behind named. The ticket file goes last, after the worktree, the branch
+and the logs, so a command that stops partway leaves the task findable, and the
+same command run again after the obstruction is cleared finishes it.
+
+One thing is left behind rather than waited for: a branch git will not delete,
+because another worktree has it checked out. That refusal is git's, reported and
+never overridden, with the git command that takes the branch once the other
+checkout lets go. The ticket still goes, since a ticket this command can never
+remove is worse than a branch a person can.
+
+Exit codes:
+  0  the task is gone, and what went with it is listed
+  1  refused, or something could not be removed (which is named)
+  2  usage
+
+Flags:
+  -config path       config file, for the mailbox directories (default ./config.yaml)
+  -f                 past every refusal, and ask nothing
 `
 
 const approveUsage = `Usage:
@@ -114,6 +188,8 @@ func runTask(args []string) {
 		taskSend(rest)
 	case "cancel":
 		taskCancel(rest)
+	case "remove":
+		taskRemove(rest)
 	default:
 		fmt.Fprintf(os.Stderr, "orc.ai task: unknown command %q\n\n", cmd)
 		fmt.Fprint(os.Stderr, taskUsage)
@@ -640,4 +716,336 @@ func cancelTask(ctx context.Context, cfg *OrcAiConfig, ref string, out io.Writer
 		return 1, fmt.Errorf("%s: no container was stopped", id)
 	}
 	return 0, nil
+}
+
+// taskRemove is the "task remove" subcommand: the way to get rid of a ticket
+// that is not wanted - written by mistake, superseded, finished and no longer
+// worth keeping - without leaving its log directory, its worktree and its
+// branch behind. It is the other end of approve: one verb turns a draft into
+// work, this one takes work away.
+//
+// Unlike complete it never merges, never checks a tree and never moves a
+// ticket: it deletes, which is why the refusals below are the command and why
+// -f is the only thing that gets past them.
+func taskRemove(args []string) {
+	fs := flag.NewFlagSet("orc.ai task remove", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "config file")
+	force := fs.Bool("f", false, "past every refusal, and ask nothing")
+	fs.Usage = func() { fmt.Fprint(os.Stderr, taskRemoveUsage) }
+	fs.Parse(args)
+
+	if fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "orc.ai task remove: needs a task reference")
+		fs.Usage()
+		os.Exit(2)
+	}
+
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	code, err := removeTask(cfg, fs.Arg(0), *force, os.Stdin, os.Stdout)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "orc.ai task remove: %v\n", err)
+	}
+	os.Exit(code)
+}
+
+// removal is the plan one `task remove` carries out: the ticket and everything
+// that belongs to it, worked out in full before anything is deleted, so the
+// question can name the whole of it and the deletion can run in one order. An
+// empty field is a thing that is not there - a draft has no worktree, a mailbox
+// with agent.logDir unset has no log directory - and says so in the question
+// and in the report alike.
+type removal struct {
+	id       string
+	file     string // the ticket, in whichever of the three mailbox directories it resolved
+	dir      string // that directory, for the complete/ refusal
+	worktree string // <git.worktreeDir>/<id>, when that directory is there
+	branch   bool   // git has a branch named <id>
+	logs     string // <agent.logDir>/<id>, when that directory is there
+	repo     string // the repository the worktree and the branch live in; "" when there is no git here at all
+}
+
+// removeTask removes the task ref points at and everything that belongs to it.
+//
+// The order is the whole design, so it is stated once, here: resolve, refuse
+// what must not be touched, collect what will go, ask, then take the worktree,
+// the branch, the log directory and the ticket - in that order, the file last.
+// Everything that can be refused is refused before a thing is deleted, and
+// every step that can fail afterwards fails with the ticket still in place, so
+// the task is either gone or findable and the same command finishes it.
+func removeTask(cfg *OrcAiConfig, ref string, force bool, in io.Reader, out io.Writer) (int, error) {
+	exts := cfg.Mailbox.TaskExt
+
+	// The one resolver every task command uses, over the three directories a
+	// ticket can sit in: a remove is asked for by a person who has the id, or a
+	// pattern, and no idea which end of the mailbox the ticket is at.
+	match, err := resolveOne([]string{cfg.Mailbox.Blocked, cfg.Mailbox.Active, cfg.Mailbox.Complete}, ref, exts)
+	if err != nil {
+		return 1, err
+	}
+
+	// In flight, and -f changes nothing here: this command never stops a run.
+	if err := inFlightRefusal(match.Path, exts); err != nil {
+		return 1, err
+	}
+
+	plan, err := planRemoval(cfg, match)
+	if err != nil {
+		return 1, err
+	}
+
+	// The worktree is the only copy of whatever is in it, so its uncommitted
+	// files are named - and the removal refused - before anything is asked.
+	if plan.worktree != "" && !force {
+		files, err := dirtyFiles(plan.worktree)
+		if err != nil {
+			return 1, err
+		}
+		if len(files) > 0 {
+			return 1, fmt.Errorf("the worktree at %s has uncommitted changes: %s; commit them, discard them, or pass -f to remove %s with them still in it",
+				plan.worktree, strings.Join(files, ", "), plan.id)
+		}
+	}
+
+	// A completed ticket is the record of work that is in main. The work
+	// survives its removal; the reason for the work does not, which is why this
+	// one needs -f and a draft does not.
+	if plan.dir == cfg.Mailbox.Complete && !force {
+		return 1, fmt.Errorf("%s is in %s: its work is in main, and the ticket is the record of what was done and why; pass -f to remove it anyway",
+			plan.id, cfg.Mailbox.Complete)
+	}
+
+	if !force {
+		yes, err := confirmRemove(in, out, plan)
+		if err != nil {
+			return 1, err
+		}
+		if !yes {
+			return 1, fmt.Errorf("%s was not removed: the answer was no", plan.id)
+		}
+	}
+
+	return carryOut(plan, force, out)
+}
+
+// planRemoval collects what belongs to the task, touching nothing.
+//
+// The two git questions are separate because their answers do not always come
+// from the same place: git.worktreeDir names the worktree's home whether or not
+// a repository can be found, and the repository is what removing anything of
+// git's needs. A mailbox with no repository and no worktree directory has
+// nothing of git's at all - a draft, most often - and removing it is a file.
+// What is not survivable is a worktree directory whose repository is gone: the
+// tree is there, and nothing but git can take it away.
+func planRemoval(cfg *OrcAiConfig, match task.Match) (removal, error) {
+	plan := removal{id: match.ID, file: match.Path, dir: match.Dir}
+	if dir := taskLogDir(cfg, match.ID); dir != "" && isDir(dir) {
+		plan.logs = dir
+	}
+
+	// The tree is looked for first, and on its own: git.worktreeDir names its home
+	// with no help from a repository, so a tree sitting on disk belongs in the plan
+	// whatever the config says about where the code lives. Skipping the lookup
+	// because the repository is unknown would report the ticket gone and leave
+	// that tree standing behind it.
+	root, rootErr := worktreeRoot(cfg)
+	if rootErr == nil && isDir(filepath.Join(root, match.ID)) {
+		plan.worktree = filepath.Join(root, match.ID)
+	}
+
+	repo, repoErr := removalRepo(cfg)
+	if repoErr != nil {
+		if plan.worktree != "" {
+			return removal{}, fmt.Errorf("the worktree at %s belongs to a repository that cannot be found: %v", plan.worktree, repoErr)
+		}
+		return plan, nil
+	}
+	plan.repo = repo
+
+	exists, err := branchExists(repo, match.ID)
+	if err != nil {
+		return removal{}, err
+	}
+	plan.branch = exists
+	return plan, nil
+}
+
+// removalRepo is the repository a removal takes the worktree and the branch
+// from, and the reason there is none to take them from. An empty docker.workDir
+// means no repository was ever configured, and the question is not put to git:
+// git with an empty -C directory answers for the current one, which is whatever
+// repository the command happened to be run from. Everything of git's in a
+// removal is gated on this answer, so an unset workDir asks git nothing at all
+// rather than pruning and branch-deleting somewhere it has no business.
+func removalRepo(cfg *OrcAiConfig) (string, error) {
+	if strings.TrimSpace(cfg.Docker.WorkDir) == "" {
+		return "", errors.New("docker.workDir is unset")
+	}
+	return repoRoot(cfg.Docker.WorkDir)
+}
+
+// carryOut takes the planned things away in the order that leaves the task
+// findable: the worktree, the branch, the logs, and the ticket last.
+//
+// A worktree that git will not remove stops the command outright - the tree is
+// what everything else here was collected for, and half a removal with the tree
+// still standing is no removal. A branch git will not delete is a different
+// shape of failure: the task is off the tree and out of the mailbox either
+// way, so it is named on the way out and the exit code says the command did not
+// finish cleanly. That is git's own refusal, the branch checked out in another
+// worktree, reported rather than overridden: this command does not reach into
+// someone else's checkout.
+//
+// Which is why the ticket still goes when the branch stays. Stopping there
+// would leave a ticket that can never be removed by this command for as long as
+// someone else holds the branch, and the branch is the one leftover that has a
+// git command of its own, so the message says what survived and names it.
+//
+// Every message that follows a step which did its work says what is left, never
+// "nothing else was removed": the line above it has just said otherwise.
+func carryOut(plan removal, force bool, out io.Writer) (int, error) {
+	code := 0
+	if plan.worktree != "" {
+		if err := removeTaskWorktree(plan.repo, plan.worktree, force); err != nil {
+			return 1, fmt.Errorf("the worktree at %s was not removed: %v; nothing else was removed and the ticket is still at %s - clear what git is refusing and run this again",
+				plan.worktree, err, plan.file)
+		}
+		fmt.Fprintf(out, "orc.ai task remove: worktree %s removed\n", plan.worktree)
+	}
+
+	if plan.repo != "" {
+		// Forget registrations whose directories are gone - a hand-deleted tree -
+		// so the branch deletion below is not refused for a tree that is not
+		// there, the way complete's cleanup does it.
+		if err := pruneTaskWorktrees(plan.repo); err != nil {
+			if plan.worktree != "" {
+				// The tree went above, and was reported going, so what is left is
+				// named rather than counted as nothing.
+				return 1, fmt.Errorf("git worktree prune: %v; the worktree is gone and the branch, the logs and the ticket are still there - the ticket is at %s, so clearing what git is refusing and running this again finishes the removal",
+					err, plan.file)
+			}
+			return 1, fmt.Errorf("git worktree prune: %v; nothing else was removed and the ticket is still at %s - clear what git is refusing and run this again",
+				err, plan.file)
+		}
+		if plan.branch {
+			if err := deleteTaskBranch(plan.repo, plan.id, true); err != nil {
+				// Git's refusal, with the only handle left named: once the ticket is
+				// gone this command cannot be pointed at the branch again, so the
+				// git command that finishes the job is said out loud.
+				fmt.Fprintf(out, "orc.ai task remove: branch %s was not deleted: %v; the ticket still goes, so this command cannot be pointed at the branch again - take it with `git -C %s branch -D %s` once whatever has it checked out lets go\n",
+					plan.id, err, plan.repo, plan.id)
+				code = 1
+			} else {
+				fmt.Fprintf(out, "orc.ai task remove: branch %s deleted\n", plan.id)
+			}
+		}
+	}
+
+	if plan.logs != "" {
+		if err := os.RemoveAll(plan.logs); err != nil {
+			return 1, fmt.Errorf("the log directory %s was not removed: %v; the ticket is still at %s and everything already taken is gone - clear what is refusing the directory and run this again to finish",
+				plan.logs, err, plan.file)
+		}
+		fmt.Fprintf(out, "orc.ai task remove: logs %s removed\n", plan.logs)
+	}
+
+	// The file last: until this moment the task resolves to the same reference
+	// it did before, so every failure above left it findable, and a rerun finds
+	// the work still to do.
+	if err := os.Remove(plan.file); err != nil {
+		return 1, fmt.Errorf("the ticket %s was not removed: %v", plan.file, err)
+	}
+	fmt.Fprintf(out, "orc.ai task remove: ticket %s removed\n", plan.file)
+	return code, nil
+}
+
+// inFlightRefusal is remove's answer to a task a container may be writing to.
+// Three shapes say so, the same three the watcher and the cancel read out of a
+// name: .wip, .frozen, and a run id carried between the task id and the
+// extension.
+//
+// It is a refusal and never a stop, with -f or without. Stopping a run is task
+// cancel's one job; a remove that acquired a second way to do it would be a
+// second way to leave a frozen ticket behind a container, and the removal path
+// is one thing that only ever deletes what nothing is writing to. So the
+// refusal names the run when the name carries one, and points at the command
+// that ends it.
+func inFlightRefusal(path string, exts []string) error {
+	run := task.RunFromName(path, exts)
+	frozen := strings.HasSuffix(path, task.FrozenSuffix)
+	if !strings.HasSuffix(path, task.WIPSuffix) && !frozen && run == "" {
+		return nil
+	}
+
+	id := task.Stem(path, exts)
+	what := "a run may still be writing to it"
+	extra := ""
+	switch {
+	case run != "":
+		what = "run " + run + " may still be writing to it"
+	case frozen:
+		// A claim freezes the name the run is in, so a frozen file with no run id
+		// in it is frozen by an edit, not by a claim - and cancel answers that one
+		// with "nothing to cancel". The command is still the pointer, because a
+		// freeze can be a claim that had its run id taken off it; the aside says
+		// what to do when it is not, and is parenthesised so the shared tail - the
+		// ticket comes off once that is done - reads as belonging to the command.
+		what = "it is frozen, mid-claim or mid-edit"
+		extra = " (or let the edit finish, if nothing claimed it)"
+	}
+	return fmt.Errorf("%s is in flight: %s; task remove never stops a run, not even with -f; run `orc.ai task cancel %s`%s and remove the ticket once that has finished",
+		id, what, id, extra)
+}
+
+// confirmRemove asks once, naming the task and everything that will go with it,
+// and reads the answer from in. -f skips it entirely, so this is the one place
+// a remove ever asks, and the only non-interactive form of the command is -f.
+//
+// The answer is yes or no: "y" and "yes", in either case, mean yes, and anything
+// else means no. An input that gives no answer at all - a pipe with nothing on
+// it, a command run from a script with no terminal behind it - is a no with the
+// reason said out loud, because a remove that got no answer is a remove that did
+// not happen, not a success.
+func confirmRemove(in io.Reader, out io.Writer, plan removal) (bool, error) {
+	fmt.Fprintf(out, "remove task %s?\n", plan.id)
+	fmt.Fprintf(out, "  ticket   %s\n", plan.file)
+	if plan.worktree != "" {
+		fmt.Fprintf(out, "  worktree %s\n", plan.worktree)
+	}
+	if plan.branch {
+		fmt.Fprintf(out, "  branch   %s\n", plan.id)
+	}
+	if plan.logs != "" {
+		fmt.Fprintf(out, "  logs     %s\n", plan.logs)
+	}
+	fmt.Fprint(out, "[y/N] ")
+
+	line, err := bufio.NewReader(in).ReadString('\n')
+	if err != nil && line == "" {
+		if errors.Is(err, io.EOF) {
+			return false, fmt.Errorf("no answer was given; %s was not removed - pass -f to remove without asking", plan.id)
+		}
+		return false, err
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return true, nil
+	}
+	return false, nil
+}
+
+// taskLogDir is the log directory a task's runs write to: <agent.logDir>/<id>,
+// one directory per task, the way runLogPath lays it out and from the same
+// root. The empty string is agent.logDir unset, which is a mailbox whose runs
+// save nothing - and so, a task with no log directory to remove, which is not an
+// error.
+func taskLogDir(cfg *OrcAiConfig, id string) string {
+	root := taskLogRoot(cfg)
+	if root == "" {
+		return ""
+	}
+	return filepath.Join(root, id)
 }

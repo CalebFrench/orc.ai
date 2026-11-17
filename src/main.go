@@ -23,6 +23,7 @@ Usage:
   orc.ai task new <name>      create a task draft
   orc.ai task send <ref> <who> hand a task to an agent
   orc.ai task cancel <ref>    stop the run for a task
+  orc.ai task remove <ref>    take a task and its worktree, branch and logs away
   orc.ai approve <ref> [<who>] undraft a task; with <who>, send it to that agent
   orc.ai complete <id>        merge a finished task's branch and move the ticket on
   orc.ai watch <ref>          follow one task until it is no longer in flight

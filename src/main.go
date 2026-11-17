@@ -26,6 +26,7 @@ Usage:
   orc.ai approve <ref> [<who>] undraft a task; with <who>, send it to that agent
   orc.ai complete <id>        merge a finished task's branch and move the ticket on
   orc.ai watch <ref>          follow one task until it is no longer in flight
+  orc.ai status [bucket]      what is in the mailbox, one line per non-empty bucket
   orc.ai help                 print this message
 
 Every <ref> is the task's full id, or a pattern with *.
@@ -67,6 +68,9 @@ func run(args []string) int {
 			return 0
 		case "watch":
 			watchCommand(rest)
+			return 0
+		case "status":
+			runStatus(rest)
 			return 0
 		default:
 			fmt.Fprintf(os.Stderr, "orc.ai: unknown command %q\n\n", cmd)

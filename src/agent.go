@@ -432,7 +432,7 @@ func taskAgent(cfg *OrcAiConfig, taskPath string) (AgentSpec, bool) {
 // costs go away if the watcher checks w.id once and passes the verdict down, which
 // is a change to watch rather than to the rule.
 func runLogPath(cfg *OrcAiConfig, id, agent, run string) (string, error) {
-	dir := strings.TrimSpace(cfg.Agent.LogDir)
+	dir := taskLogRoot(cfg)
 	if dir == "" {
 		return "", nil
 	}
@@ -443,6 +443,14 @@ func runLogPath(cfg *OrcAiConfig, id, agent, run string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(dir, id, agent+"-"+run+task.LogSuffix), nil // one subdirectory per task
+}
+
+// taskLogRoot is the directory the per-task log directories sit under: trimmed
+// agent.logDir, empty when it is unset and a run's output is saved nowhere. It
+// is the one answer to where a task's logs live, shared by the writer here and
+// by task remove, which takes a task's whole directory of them away.
+func taskLogRoot(cfg *OrcAiConfig) string {
+	return strings.TrimSpace(cfg.Agent.LogDir)
 }
 
 // workSourceFor is where /work comes from for one run, and the repository it sits in: the

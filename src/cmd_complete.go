@@ -251,14 +251,14 @@ func completeTaskLocked(cfg *OrcAiConfig, repo, ref string, out io.Writer) (int,
 	// The cleanup is the completion's own: the work is in main and the ticket
 	// and its logs are the record, so the working copy and the merged branch
 	// are gone with the run. The move has happened by this point, so a failure
-	// here is named - with the path it left - rather than passed over.
+	// here is named - with the path it left - rather than passed over. It is the
+	// same three steps task remove takes: removeTaskWorktree,
+	// pruneTaskWorktrees and deleteTaskBranch, in that order, with each refusal
+	// named. One removal path in the codebase rather than two that drift.
 	code := 0
 	if isDir(wtDir) {
-		if _, rerr := gitRun(repo, "worktree", "remove", wtDir); rerr != nil {
+		if rerr := removeTaskWorktree(repo, wtDir, false); rerr != nil {
 			fmt.Fprintf(out, "orc.ai complete: the worktree at %s was not removed: %v; the ticket has already moved to %s\n", wtDir, rerr, to)
-			code = 1
-		} else if isDir(wtDir) {
-			fmt.Fprintf(out, "orc.ai complete: %s is still there after git worktree remove; the ticket has already moved to %s\n", wtDir, to)
 			code = 1
 		} else {
 			fmt.Fprintf(out, "orc.ai complete: worktree %s removed\n", wtDir)
@@ -266,11 +266,11 @@ func completeTaskLocked(cfg *OrcAiConfig, repo, ref string, out io.Writer) (int,
 	}
 	// Forget registrations whose directories are gone - a hand-deleted tree -
 	// so the branch deletion below is not refused for a tree that is not there.
-	if _, err := gitRun(repo, "worktree", "prune"); err != nil {
+	if err := pruneTaskWorktrees(repo); err != nil {
 		fmt.Fprintf(out, "orc.ai complete: git worktree prune: %v\n", err)
 		code = 1
 	}
-	if _, err := gitRun(repo, "branch", "-d", id); err != nil {
+	if err := deleteTaskBranch(repo, id, false); err != nil {
 		// -d is git's own refusal for a branch that is not fully merged, which
 		// cannot happen here for a merged branch; whatever it is, it is named.
 		fmt.Fprintf(out, "orc.ai complete: branch %s was not deleted: %v; the work is in main and the ticket has moved to %s\n", id, err, to)

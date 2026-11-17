@@ -258,6 +258,58 @@ func worktreeFor(cfg *OrcAiConfig, id string) (string, error) {
 	return dir, nil
 }
 
+// removeTaskWorktree takes the worktree at dir away with git worktree remove
+// and checks that the directory actually went: a registration git forgets
+// without a tree it deleted is not the removal the caller asked for.
+//
+// force is git's own --force and the only forcing done here. Nothing chmods a
+// directory and nothing is deleted at the filesystem level, so a worktree git
+// will not give up - a locked one, which needs -f twice - comes back as the
+// error it is, with the caller's ticket still where it was.
+func removeTaskWorktree(repo, dir string, force bool) error {
+	args := []string{"worktree", "remove"}
+	if force {
+		args = append(args, "--force")
+	}
+	if _, err := gitRun(repo, append(args, dir)...); err != nil {
+		return err
+	}
+	if isDir(dir) {
+		return fmt.Errorf("%s is still there after git worktree remove", dir)
+	}
+	return nil
+}
+
+// pruneTaskWorktrees forgets the worktree registrations whose directories are
+// gone. It is what makes the branch deletion below reachable after a tree has
+// been deleted by hand: a registration still pointing at a path that is not
+// there holds its branch against deletion.
+func pruneTaskWorktrees(repo string) error {
+	_, err := gitRun(repo, "worktree", "prune")
+	return err
+}
+
+// deleteTaskBranch deletes the branch named id, reporting git's own refusal
+// rather than overriding it: a branch another worktree has checked out is
+// refused, and a caller that cannot take it says so.
+//
+// allowUnmerged is the difference between the two callers, and names what each
+// one asks git for rather than what it thinks of the branch. complete's cleanup
+// has just put the branch in main, so it asks false: git's -d, the deletion that
+// refuses a branch whose work is not in main yet. task remove asks true: the
+// work it is told to take away is work nobody wants, merged or not, and -d
+// would refuse exactly the case the command exists for. Neither is a force of
+// anything beyond the merge check - git refuses the checked-out branch under
+// both spellings.
+func deleteTaskBranch(repo, id string, allowUnmerged bool) error {
+	opt := "-d"
+	if allowUnmerged {
+		opt = "-D"
+	}
+	_, err := gitRun(repo, "branch", opt, id)
+	return err
+}
+
 // branchExists asks whether <repo> has a branch named id. Exit 1 from
 // --verify --quiet is "no such branch"; any other failure is real and is
 // reported as one rather than read as an absence.

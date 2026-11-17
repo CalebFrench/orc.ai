@@ -79,9 +79,9 @@ agents:
     model: Qwen3.8-Flash-Next
     # The one agent here that changes the tree. Anything else gets /work read-only.
     workMode: rw
-    # One at a time: a coder run is the expensive thing on this router, and the second slot
-    # only competed with the first for the same model.
-    max: 1
+    # Two coder runs may be in the tree at once, each in its own worktree, so a queue of
+    # coder work no longer waits behind one slow run to start.
+    max: 2
     # A coder goes straight to review: there is always something to look at, and the review
     # is what decides whether it is any good.
     next: {review: ""}
@@ -100,7 +100,7 @@ agents:
   review:
     provider: llama.cpp
     model: Qwen3.8-Flash-Next
-    max: 1
+    max: 2
     timeout: 4h
     # A review either sends the work back to the coder or leaves the ticket for a person. It
     # never commits: that is the commit agent's job, and it is not in the chain yet.

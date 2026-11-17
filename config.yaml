@@ -36,6 +36,10 @@ agent:
     # split as it was before the judge was swapped about: 3000 of ticket, 3000 of the run's
     # submission, and the question itself asked in what is left.
     ticket: 3000
+    # The model's context, so a budget that outgrows it is refused when the file is
+    # loaded instead of by a router that cannot hold the prompt. 6000 of state leaves
+    # 2192 for the question.
+    limit: 8192
     # The router wants a key on /v1/systemone and none on /v1/models. The file holds
     # the key and nothing else; it is read when a decision is made and never logged.
     keyFile: ~/.config/sops-nix/secrets/local-router/api-key

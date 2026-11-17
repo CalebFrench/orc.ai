@@ -266,7 +266,11 @@ agent:
 		"a threshold above one":     "    threshold: 1.4\n",
 		"a negative ticket budget":  "    ticket: -100\n",
 		"a negative result budget":  "    result: -1\n",
-		"two credentials at once":   "    keyFile: /run/secrets/key\n    keyEnv: ROUTER_KEY\n",
+		"a negative ceiling":        "    limit: -1\n",
+		// A state that fills the whole context leaves nothing to ask the question in.
+		"a ceiling under the budget":         "    ticket: 5000\n    result: 4000\n    limit: 8192\n",
+		"a ceiling under the default halves": "    limit: 4000\n",
+		"two credentials at once":            "    keyFile: /run/secrets/key\n    keyEnv: ROUTER_KEY\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := loadWorkflowConfig(t, head+tail); err == nil {
@@ -283,6 +287,11 @@ agent:
 		"a ticket budget of none": "    ticket: 0\n",
 		"a result budget of none": "    result: 0\n",
 		"no budget at all":        "    ticket: 0\n    result: 0\n",
+		// A ceiling is the model's context, so it has to be at least what the halves
+		// already take; the rest is the room the question is asked in.
+		"a ceiling over the budget":       "    limit: 8192\n",
+		"a ceiling exactly the budget":    "    ticket: 3000\n    result: 3000\n    limit: 6000\n",
+		"a ceiling with the halves unset": "    limit: 8000\n",
 		// A hop limit of zero is the limit left out, which is what the plain int means.
 		"a hop limit of none":  "  maxHops: 0\n",
 		"a hop limit of five":  "  maxHops: 5\n",

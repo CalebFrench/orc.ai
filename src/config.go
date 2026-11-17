@@ -334,6 +334,17 @@ type DecisionSettings struct {
 	Ticket *int `yaml:"ticket"`
 	Result *int `yaml:"result"`
 
+	// Limit is the most tokens the state may take together with the question, which is
+	// the context the decision model was started with - 8192 for the one serving this
+	// workflow. Zero is no ceiling, and a ceiling smaller than ticket plus result is
+	// refused at load rather than by a router that answers 400 to a prompt it cannot
+	// hold. The question itself is what the headroom is for: a state that fills the
+	// context leaves nothing to ask in.
+	//
+	// reload: it is a check on the other two, so a reload that raises it takes effect
+	// with the budget the next decision is built from.
+	Limit int `yaml:"limit"`
+
 	// KeyFile is a file whose whole contents are the key the decision endpoint
 	// wants, trimmed; KeyEnv names an environment variable holding it instead. At
 	// most one of them is set, and the key is never written into this file. A
@@ -404,6 +415,13 @@ func (d DecisionSettings) validate() error {
 	}
 	if d.Result != nil && *d.Result < 0 {
 		return fmt.Errorf("config: agent.decision.result is %d: want a count of tokens, zero or more", *d.Result)
+	}
+	if d.Limit < 0 {
+		return fmt.Errorf("config: agent.decision.limit is %d: want a count of tokens, zero or more", d.Limit)
+	}
+	if ticket, result := d.DecisionBudget(); d.Limit > 0 && ticket+result > d.Limit {
+		return fmt.Errorf("config: agent.decision.ticket and result add up to %d tokens, over the %d agent.decision.limit sets: the state has to leave room for the question",
+			ticket+result, d.Limit)
 	}
 	if strings.TrimSpace(d.KeyFile) != "" && strings.TrimSpace(d.KeyEnv) != "" {
 		return fmt.Errorf("config: agent.decision sets both keyFile and keyEnv: name one, since there is no order between two credentials")

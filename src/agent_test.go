@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/CalebFrench/task"
 	"github.com/moby/moby/api/types/mount"
 )
 
@@ -182,6 +184,101 @@ func TestRunAgentSendsAnUntreeableTaskBack(t *testing.T) {
 	}
 	if isDir(cfg.Git.WorktreeDir) {
 		t.Errorf("a run that did not start made %s", cfg.Git.WorktreeDir)
+	}
+}
+
+// TestRunAgentRefusesAHandDroppedIDThatIsNoBranch is the file that never went
+// through task new: somebody dropped ...md in the mailbox, whose stem is .., and
+// before the guard that name was joined into git.worktreeDir, found to be a
+// directory - the parent of the worktrees root - and mounted at /work for a run
+// nobody chose. Now the run stops on the id: the ticket is back in blocked with a
+// line a person can act on, nothing above the worktrees root was made or changed,
+// and no branch was attempted.
+func TestRunAgentRefusesAHandDroppedIDThatIsNoBranch(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Chdir(t.TempDir())
+
+	cfg, err := loadConfig("")
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	repo := t.TempDir()
+	gitRepo(t, repo) // a repository really is there: the id is what stops this run
+	cfg.Docker.WorkDir = repo
+	above := t.TempDir()
+	cfg.Git.WorktreeDir = filepath.Join(above, "wt")
+	cfg.Agent.LogDir = filepath.Join(t.TempDir(), "logs")
+	cfg.Agents = map[string]AgentSpec{
+		"coder": {Provider: "p", Model: "m", WorkMode: WorkModeReadWrite},
+	}
+	if err := cfg.validateAgents(); err != nil {
+		t.Fatalf("validateAgents: %v", err)
+	}
+	agent := cfg.Agents["coder"]
+
+	const run = "a1b2c3d4e5f6"
+	for _, dir := range []string{cfg.Mailbox.Active, cfg.Mailbox.Blocked} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	text := "---\nid: ..\nagent: coder\n---\n\n## Dropped in by hand\n"
+	// The name is the whole problem: ...md is the file, and its stem - the id -
+	// is the two dots that walk a joined path out of the worktrees root.
+	hand := filepath.Join(cfg.Mailbox.Active, ".."+task.MarkdownSuffix)
+	if err := os.WriteFile(hand, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(above, "someone-elses-project.txt"), []byte("do not mount me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := dirNames(t, above)
+	logDirParent := filepath.Dir(cfg.Agent.LogDir)
+	beforeLogs := dirNames(t, logDirParent)
+
+	oldLog := log.Writer()
+	var out safeBuffer
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(oldLog) })
+
+	runAgent(context.Background(), cfg, agent, run, newSubmissions(), hand)
+
+	// The line a person reads, naming the id and the reason rather than only the
+	// fact that nothing ran.
+	if got := out.String(); !strings.Contains(got, ".. is not a branch or a path component") {
+		t.Errorf("log = %q, want it to say why the run stopped", got)
+	}
+	// The ticket is back where a person will find it, with its own bytes.
+	back := filepath.Join(cfg.Mailbox.Blocked, ".."+task.MarkdownSuffix)
+	got, err := os.ReadFile(back)
+	if err != nil {
+		t.Fatalf("the ticket did not come back to %s: %v", back, err)
+	}
+	if string(got) != text {
+		t.Errorf("%s = %q, want the task as it was dropped in: %q", back, got, text)
+	}
+	if _, err := os.Stat(hand); !os.IsNotExist(err) {
+		t.Errorf("%s is still in the active mailbox, want it moved out", hand)
+	}
+	// No tree, no tree directory, and nothing else made beside it: the parent of
+	// the worktrees root is what a run of .. would have been given as /work, and it
+	// is as it was.
+	if isDir(cfg.Git.WorktreeDir) {
+		t.Errorf("a refused run made the worktrees root %s", cfg.Git.WorktreeDir)
+	}
+	if after := dirNames(t, above); !slices.Equal(before, after) {
+		t.Errorf("%s changed: before %v, after %v", above, before, after)
+	}
+	if after := dirNames(t, logDirParent); !slices.Equal(beforeLogs, after) {
+		t.Errorf("%s changed: before %v, after %v", logDirParent, beforeLogs, after)
+	}
+	// No branch attempted: the repository still has one branch, the one it came with.
+	if branches := branchList(t, repo); branches != "main" {
+		t.Errorf("branches = %q, want only main", branches)
 	}
 }
 

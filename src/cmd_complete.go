@@ -165,7 +165,13 @@ func completeTaskLocked(cfg *OrcAiConfig, repo, ref string, out io.Writer) (int,
 
 	// The branch is the work. A ticket with no branch had no run that
 	// committed anything, and there is nothing to merge - a refusal to name,
-	// not a guess about where its work might be.
+	// not a guess about where its work might be. It is also the guard that
+	// keeps a hand-dropped ticket's id from being joined into a path below:
+	// an id git will not take as a ref name has no branch, so it is refused
+	// here, before wtDir names it under the worktrees root. The resolver
+	// refuses only the reference "..", so a person who names the dropped file
+	// itself - ...md - or takes the one blocked task with * does get an id of
+	// .. this far, and the branch check is what stops them.
 	haveBranch, err := branchExists(repo, id)
 	if err != nil {
 		return 1, err

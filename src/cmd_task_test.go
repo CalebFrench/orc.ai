@@ -4,8 +4,10 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -144,6 +146,64 @@ func TestRunLogPath(t *testing.T) {
 		if _, err := runLogPath(cfg, "t-1", "planner", bad); err == nil {
 			t.Errorf("runLogPath with run %q should fail", bad)
 		}
+	}
+}
+
+// TestRunLogPathRefusesATaskIDThatIsNotAPathComponent is the log directory's own
+// half of the guard. The task id is the one part of a log path that a stranger
+// chose - it comes from the name of a file dropped into the mailbox - so an id that
+// is not one directory name is refused before the Join rather than after, and
+// nothing is written outside agent.logDir.
+func TestRunLogPathRefusesATaskIDThatIsNotAPathComponent(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	t.Chdir(t.TempDir())
+
+	cfg, err := loadConfig("")
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	above := t.TempDir()
+	cfg.Agent.LogDir = filepath.Join(above, "logs")
+	run, err := task.NewRunID()
+	if err != nil {
+		t.Fatalf("NewRunID: %v", err)
+	}
+	before := dirNames(t, above)
+
+	for _, tc := range notABranchOrPath {
+		got, err := runLogPath(cfg, tc.id, "coder", run)
+		if err == nil {
+			t.Errorf("runLogPath with task id %q = %q, nil; want it refused (%s)", tc.id, got, tc.why)
+			continue
+		}
+		if got != "" {
+			t.Errorf("runLogPath with task id %q = %q, want no path beside the error", tc.id, got)
+		}
+		if want := tc.id + " " + wantPhrase; !strings.Contains(err.Error(), want) {
+			t.Errorf("runLogPath with task id %q error = %v, want it to say %q", tc.id, err, want)
+		}
+	}
+
+	// Nothing was written, and nothing was made to write into: the log directory
+	// is not there and its parent holds only what it held before.
+	if isDir(cfg.Agent.LogDir) {
+		t.Errorf("a refused id made the log directory %s", cfg.Agent.LogDir)
+	}
+	if after := dirNames(t, above); !slices.Equal(before, after) {
+		t.Errorf("%s changed: before %v, after %v", above, before, after)
+	}
+
+	// The id that was always fine gets the log path it always had, and the unset
+	// log directory still means no file rather than a refusal.
+	want := filepath.Join(cfg.Agent.LogDir, "fix-thing-1a4b3c4d", "coder-"+run+task.LogSuffix)
+	if got, err := runLogPath(cfg, "fix-thing-1a4b3c4d", "coder", run); err != nil || got != want {
+		t.Errorf("runLogPath for a valid id = %q, %v; want %q", got, err, want)
+	}
+	cfg.Agent.LogDir = ""
+	if got, err := runLogPath(cfg, "..", "coder", run); err != nil || got != "" {
+		t.Errorf("runLogPath with agent.logDir unset = %q, %v; want no file and no error", got, err)
 	}
 }
 

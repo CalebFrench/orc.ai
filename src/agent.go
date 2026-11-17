@@ -411,9 +411,26 @@ func taskAgent(cfg *OrcAiConfig, taskPath string) (AgentSpec, bool) {
 // attempt that wrote it and no two runs can land on the same file. The history
 // entry for the run holds the same id, which is how a log found on disk leads back
 // to the task. An empty agent.logDir means run output is not saved, reported as "".
-// It answers where a log is or will be without touching the filesystem: making
-// the directory is the caller's step, because runAgent writes one but watch must
-// not create a log directory for a run it only reports.
+// It answers where a log is or will be without creating anything: making the
+// directory is the caller's step, because runAgent writes one but watch must not
+// create a log directory for a run it only reports.
+//
+// The task id is the one part of that path a stranger chose - it comes from the
+// name of a file dropped into the mailbox - so it goes through safeTaskID before
+// the Join: an id that is not one directory name cannot write outside
+// agent.logDir. The agent name comes from the operator's own config.yaml and the
+// run id is checked by task.ValidRunID, so neither of those is guarded here.
+//
+// Asking git is what that check costs, so this is no longer only string work, and
+// watch asks it often: its loop looks at the task once a second, every look ends
+// in heartbeat, and heartbeat asks for the log path before its beat gate decides
+// whether to say anything - so a watched run costs one git process per second for
+// one verdict about the same id, plus one per history entry when it finishes. The
+// watch asked nothing of git before this, and a git that will not answer now
+// reaches it as an error where a path used to come back: finish reports the log as
+// not recorded for a log that is being written, and heartbeat goes quiet. Both
+// costs go away if the watcher checks w.id once and passes the verdict down, which
+// is a change to watch rather than to the rule.
 func runLogPath(cfg *OrcAiConfig, id, agent, run string) (string, error) {
 	dir := strings.TrimSpace(cfg.Agent.LogDir)
 	if dir == "" {
@@ -421,6 +438,9 @@ func runLogPath(cfg *OrcAiConfig, id, agent, run string) (string, error) {
 	}
 	if !task.ValidRunID(run) {
 		return "", fmt.Errorf("%q is not a run id", run)
+	}
+	if _, err := safeTaskID(id); err != nil {
+		return "", err
 	}
 	return filepath.Join(dir, id, agent+"-"+run+task.LogSuffix), nil // one subdirectory per task
 }

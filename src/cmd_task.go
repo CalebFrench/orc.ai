@@ -14,6 +14,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -41,6 +43,7 @@ const taskUsage = `Usage:
   orc.ai task send [-config file] <ref> <agent>
   orc.ai task cancel [-config file] <ref>
   orc.ai task remove [-config file] [-f] <ref>
+  orc.ai task rename [-config file] <ref> <new name>
   orc.ai task help
 
 new        create <id><ext>.draft in the mailbox's blocked directory and print
@@ -69,11 +72,26 @@ remove     take the task and everything that belongs to it away: the ticket
            branch and the logs it is about to take. The reasons, in full:
            orc.ai task remove -h.
 
+rename     change a task's name where it stands: the file, and the id: in its
+           frontmatter. The -<8 hex> tail is kept, being the identity minted
+           once, so the new file is <new name>-<the same hex><the extension it
+           had> and a draft stays a draft; an id with no such tail, a ticket
+           never sent through task new, has nothing to keep and is named from
+           the new name alone. The body and every submission in it move
+           untouched. A ticket that has run takes its branch and its worktree
+           directory with it, and no commit is rewritten. <ref> is the task's
+           full id, or a pattern with *, resolved across the mailbox's blocked
+           and active directories. The reasons, in full: orc.ai task rename -h.
+
 Exit codes for cancel: 0 one or more containers were stopped, 1 nothing was
 running for the task (said so, nothing changed), 2 usage.
 
 Exit codes for remove: 0 the task is gone and what went with it is listed, 1
 refused or something could not be removed (named), 2 usage.
+
+Exit codes for rename: 0 renamed, and the new path printed, 1 refused or a step
+failed and what it had done was put back (the reason is named), 2 usage - which
+is also what a new name that task new would refuse gets.
 
 Flags:
   -config path       config file, for the mailbox directories (default ./config.yaml)
@@ -139,6 +157,130 @@ Flags:
   -f                 past every refusal, and ask nothing
 `
 
+// taskRenameUsage is the long form of the one task command that changes a
+// ticket's identity rather than its state. What a rename touches, what it
+// refuses and the order it undoes itself in are worth reading before someone
+// renames a ticket that has run, so they are here rather than compressed into
+// taskUsage - the shape task remove chose for the same reason.
+const taskRenameUsage = `Usage:
+  orc.ai task rename [-config file] <ref> <new name>
+
+Change a task's name where it stands. What changes is the file name, the id: in
+its frontmatter, and for a ticket that has run the branch <id> and the worktree
+directory <git.worktreeDir>/<id>. What never changes is a line of the body: the
+"# <agent> - <run id>" submissions are the task's record, and carrying them into
+a fresh ticket by hand is the thing this command replaces.
+
+The -<8 hex> tail is kept, because that tail is the identity minted once by task
+new and the name is the only part of the id a rename changes. The new file is
+<new name>-<the same hex><the extension it had>, so a .task file stays a .task
+file and a draft keeps its .draft and stays a draft.
+
+An id with no such tail keeps nothing, because it was never minted: a ticket
+dropped into the mailbox by hand named fix-login is renamed from the new name
+alone, to sign-in.md rather than to sign-in-login.md. Eight hex characters after
+the last dash is all that tells the two apart, so a hand-written id ending that
+way is read as a minted one and keeps its tail.
+
+<ref> is the task's full id, or a pattern with *, resolved across the mailbox's
+blocked and active directories. A bare prefix or a bare hex tail matches
+nothing. A reference that matches more than one task is refused with every id it
+matched, one per line: renaming the wrong ticket is the one mistake this command
+cannot make for you.
+
+<new name> follows the same rule as task new - one word containing only
+[a-zA-Z0-9_-] - refused with the offending character named and never rewritten.
+
+What is refused, every one of them before the first write:
+
+  - a task in flight. .wip, .frozen or a run id in the name means a run has that
+    path in hand, and renaming it out from under the server leaves it holding a
+    path that no longer exists. The refusal names the run and points at
+    "orc.ai task cancel <ref>", which is the command that ends one. A plain file
+    waiting its slot in active/ is not in flight and renames like any other
+    ticket.
+  - a ticket in complete/, whose name is part of its history. rename resolves
+    nothing there, and the branch and worktree of a finished ticket are remove's
+    to take away, not a rename's to move.
+  - a new name that could not be a directory name and a branch name at once: a
+    leading dash, which git reads as an option, or HEAD. An id is both, and
+    minting a ticket the pipeline then refuses to run is worse than refusing the
+    rename.
+  - a new name whose id already has a ticket in either live directory, and a
+    target file standing there for any other reason. One id is one id for the
+    whole mailbox: minting a duplicate would take that other ticket's branch and
+    worktree under the new name. The two live directories are all it asks about:
+    a name a ticket in complete/ holds is not caught, being outside what a
+    rename resolves.
+  - a ticket whose frontmatter id and file name disagree, which is the guard
+    task send applies and the invariant a rename exists to keep true.
+  - a ticket that is the whole of some other ticket's wait. depends-on is
+    resolved live, by reference, so renaming the ticket a wait points at can end
+    that wait and start work meant to wait. Only the whole of it refuses: a
+    second unfinished dependency, or a pattern that still matches the new name,
+    keeps a ticket held. The refusal names each waiting ticket and the
+    references to repoint at the new id; no other ticket's frontmatter is
+    edited.
+  - a rename that would close a depends-on loop. A reference is a pattern, so a
+    new name can land inside one held by a ticket the renamed ticket waits on,
+    and the gate refuses every ticket a loop holds: each stops being claimable,
+    with nothing in the ticket to say why. The refusal names the loop. A rename
+    that only lets a pattern pick up one more ticket is allowed, since that is a
+    longer wait and nothing more, and so is one onto a loop that is already
+    there, which this rename did not close.
+  - a worktree directory already standing at <git.worktreeDir>/<new id>, which
+    git worktree move would walk inside of and leave git registered at a path
+    nobody would guess.
+  - for a ticket that has run, a branch already named <new id>, which is where
+    git branch -m would have to put this one. A leftover branch is met as a
+    mailbox problem, not as one of git's.
+
+A ticket that has run takes its branch and its worktree with it: git branch -m
+<old> <new>, then git worktree move. Neither rewrites a commit; one renames a ref
+and the other moves a directory, with git's registration following it.
+
+The steps run in the order that can be undone - the branch, the worktree, the id
+line, the file last - and a step that fails undoes the ones before it and says
+what it could not do, so the ticket a failed rename leaves is the ticket that
+arrived: under its old name, with its frontmatter untouched. A worktree git
+refuses to move, locked or on another filesystem, is such a failure, and git's
+own reason is the reason given. The file is frozen while its frontmatter changes
+and published to the new name by one rename within one directory, so no watcher
+ever sees a ticket whose name and its id disagree.
+
+The log directory keeps the old id: a rename moves the work, not the record of
+the runs that made it. So status shows no logs for a renamed ticket that ran,
+and task remove will not take the old directory away either - it resolves the
+new id, and one it has never heard of is not an error to it. Clearing it is a
+hand job.
+
+Two things outside the file notice. A task watch follows the id it resolved when
+it started, so it does not cross a rename: watching a queued ticket reports it
+gone - left the queue without starting a run, exit 3 - while a watch that had
+already seen a run waits out its own -timeout and then exits 4, or waits forever
+when it was given none, since that is what -timeout 0 means. And the rewrite
+leaves a fresh mtime, which puts a queued ticket at the back of its priority
+band - the watcher claims oldest first within a band.
+
+One thing inside the file changes besides the id line: the header is written by
+the same encoder task send uses, so a comment inside the frontmatter, or a key
+the header does not model, does not survive. A file with no frontmatter at all
+gains the id, agent and priority lines it was missing - agent empty, which task
+send fills in, and a priority the watcher reads as the default. The body does
+survive: every line of it, and every "# <agent> - <run id>" submission, moves
+verbatim.
+
+Exit codes:
+  0  renamed, and the new path printed
+  1  refused, or a step failed and what had been done was put back (which is
+     named)
+  2  usage, which is also what a new name that task new would refuse gets, the
+     same way that argument-shaped refusal is answered at creation
+
+Flags:
+  -config path       config file, for the mailbox directories (default ./config.yaml)
+`
+
 const approveUsage = `Usage:
   orc.ai approve [-config file] <ref> <agent>
   orc.ai approve [-config file] <ref>
@@ -190,6 +332,8 @@ func runTask(args []string) {
 		taskCancel(rest)
 	case "remove":
 		taskRemove(rest)
+	case "rename":
+		taskRename(rest)
 	default:
 		fmt.Fprintf(os.Stderr, "orc.ai task: unknown command %q\n\n", cmd)
 		fmt.Fprint(os.Stderr, taskUsage)
@@ -856,7 +1000,7 @@ func planRemoval(cfg *OrcAiConfig, match task.Match) (removal, error) {
 		plan.worktree = filepath.Join(root, match.ID)
 	}
 
-	repo, repoErr := removalRepo(cfg)
+	repo, repoErr := taskRepo(cfg)
 	if repoErr != nil {
 		if plan.worktree != "" {
 			return removal{}, fmt.Errorf("the worktree at %s belongs to a repository that cannot be found: %v", plan.worktree, repoErr)
@@ -873,14 +1017,16 @@ func planRemoval(cfg *OrcAiConfig, match task.Match) (removal, error) {
 	return plan, nil
 }
 
-// removalRepo is the repository a removal takes the worktree and the branch
-// from, and the reason there is none to take them from. An empty docker.workDir
-// means no repository was ever configured, and the question is not put to git:
-// git with an empty -C directory answers for the current one, which is whatever
-// repository the command happened to be run from. Everything of git's in a
-// removal is gated on this answer, so an unset workDir asks git nothing at all
-// rather than pruning and branch-deleting somewhere it has no business.
-func removalRepo(cfg *OrcAiConfig) (string, error) {
+// taskRepo is the repository a task command takes git's things - a worktree, a
+// branch - from, and the reason there is none to take them from. A removal
+// deletes those things and a rename moves them; both ask the same question
+// first. An empty docker.workDir means no repository was ever configured, and
+// the question is not put to git: git with an empty -C directory answers for the
+// current one, which is whatever repository the command happened to be run from.
+// Everything of git's in a task command is gated on this answer, so an unset
+// workDir asks git nothing at all rather than pruning, renaming or deleting
+// somewhere it has no business.
+func taskRepo(cfg *OrcAiConfig) (string, error) {
 	if strings.TrimSpace(cfg.Docker.WorkDir) == "" {
 		return "", errors.New("docker.workDir is unset")
 	}
@@ -1048,4 +1194,735 @@ func taskLogDir(cfg *OrcAiConfig, id string) string {
 		return ""
 	}
 	return filepath.Join(root, id)
+}
+
+// taskRename is the "task rename" subcommand. A task's name is fixed at creation
+// and names are what people get wrong: a typo, a task that turned out to be about
+// something else, two drafts whose names are indistinguishable. The only remedy
+// before this was a new ticket with the content carried across by hand, which
+// loses the submissions - and the submissions are the task's record. This changes
+// the name and moves the record with it.
+//
+// What it changes is the file and the id: in its frontmatter, plus the branch and
+// the worktree directory of a ticket that has run. What it never changes is a
+// line of the body, a commit, or the -<8 hex> tail that makes the id unique.
+//
+// It is refused, nothing written, for a task in flight, for a ticket in
+// complete/, for a new name that could not be a branch and a directory name, for
+// an id another ticket already answers to, and for either of the two things a
+// rename does to a depends-on reference - the waits that name the retired id, and
+// the loops a new name can close. Both because a reference is resolved live, by
+// pattern, at every look the watcher takes: renaming a task changes what every
+// reference in the mailbox can find. See taskRenameUsage for the whole of it.
+func taskRename(args []string) {
+	fs := flag.NewFlagSet("orc.ai task rename", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "config file")
+	fs.Usage = func() { fmt.Fprint(os.Stderr, taskRenameUsage) }
+	fs.Parse(args)
+
+	if fs.NArg() != 2 {
+		fmt.Fprintln(os.Stderr, "orc.ai task rename: needs a task and a new name")
+		fs.Usage()
+		os.Exit(2)
+	}
+
+	// A name task new would refuse is a wrong command line rather than a refused
+	// ticket, and task new answers it with the usage code. This is the same check
+	// renameTask applies to the name it builds the new id from - nothing is
+	// written either way - made here as well so the exit code matches the command
+	// that minted the name in the first place.
+	if _, err := task.Slug(fs.Arg(1)); err != nil {
+		fmt.Fprintf(os.Stderr, "orc.ai task rename: %v\n", err)
+		os.Exit(2)
+	}
+
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	to, err := renameTask(cfg, fs.Arg(0), fs.Arg(1))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "orc.ai task rename: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println(to) // stdout, so it can be used in a shell substitution
+}
+
+// mintedTail is the uniqueness tail task new sticks on a slug - four random bytes
+// in hex, preceded by the dash - and it is the whole of a task's identity: minted
+// once, never reissued, and the one part of the id a rename does not change.
+//
+// It is matched at the end of the old id rather than taken from the last dash, so
+// that a ticket which never went through task new keeps nothing it was never
+// minted. `fix-login` renamed to `sign-in` is `sign-in.md`, not `sign-in-login.md`;
+// `ran-once-1a2b3c4d` renamed to `ran-twice` is `ran-twice-1a2b3c4d.md`, the tail
+// it answers to in the mailbox, in git and in the log directory coming along.
+//
+// A hand-written id ending in eight hex characters is indistinguishable from a
+// minted one, and is kept on that reading: the tail is what it looks like, and a
+// rename that silently dropped it would be renaming the identity, which is the one
+// thing this command promises not to do.
+var mintedTail = regexp.MustCompile(`-[0-9a-f]{8}$`)
+
+// renameTask renames the task ref points at and hands back the path it ends up at.
+//
+// Everything is worked out before a thing is written - the new id, the new file
+// name, whether there is a branch and a worktree to move - and the steps are then
+// taken in the order that can be undone, each one pushed as the thing that undoes
+// it. A step that fails unwinds the ones behind it and reports what it could not
+// do, so the ticket a failed rename leaves is the ticket that arrived: under its
+// old name, with its frontmatter untouched.
+//
+// The file goes last, and frozen while its frontmatter changes. That is the order
+// freeze and unfreeze exist for - nothing is ever rewritten under a name a watcher
+// acts on - and it means the rename is one publish: the frozen file either becomes
+// the new name or goes back to the old one.
+func renameTask(cfg *OrcAiConfig, ref, name string) (string, error) {
+	exts := cfg.Mailbox.TaskExt
+	dirs := []string{cfg.Mailbox.Blocked, cfg.Mailbox.Active}
+
+	m, err := resolveOne(dirs, ref, exts)
+	if err != nil {
+		// The one case in which "no task matches" is not the whole answer: finished
+		// tickets are there, and this command declines them on purpose. The reference
+		// is resolved against complete/ only after blocked and active came up empty,
+		// so a reference that matched two live tickets is still refused with the two
+		// ids, and not with someone else's reason.
+		//
+		// One match or several, the answer is the same. Several used to fall through
+		// to that "no task matches", which sent a person looking for a ticket sitting
+		// in the mailbox with nothing the wrong name about it.
+		if live, rerr := task.Resolve(dirs, ref, exts); rerr == nil && len(live) == 0 {
+			if done, _ := task.Resolve([]string{cfg.Mailbox.Complete}, ref, exts); len(done) > 0 {
+				ids := make([]string, 0, len(done))
+				for _, m := range done {
+					ids = append(ids, m.ID)
+				}
+				if len(done) == 1 {
+					return "", fmt.Errorf("%s is in %s: a finished ticket's name is part of its history, and rename does not touch it",
+						ids[0], cfg.Mailbox.Complete)
+				}
+				return "", fmt.Errorf("%s are each in %s: a finished ticket's name is part of its history, and rename does not touch any of them",
+					strings.Join(ids, ", "), cfg.Mailbox.Complete)
+			}
+		}
+		return "", err
+	}
+	from, oldID, dir := m.Path, m.ID, m.Dir
+
+	// A name that belongs to a run is not this command's to change.
+	if err := notRenameable(from, exts); err != nil {
+		return "", err
+	}
+
+	// The same rule task new applies, and the same treatment: checked, never
+	// rewritten, so what a rejected name gets back is the character that was wrong.
+	checked, err := task.Slug(name)
+	if err != nil {
+		return "", err
+	}
+
+	// The uniqueness tail comes off the name being renamed, which is where it was
+	// minted: the tail is the identity and the name is the only part of the id
+	// this changes. It is kept when it is the tail task new mints and for nothing
+	// else, because a ticket that never went through task new has no tail to keep -
+	// the second half of `fix-login` is the second half of its name, and gluing it
+	// onto the new name would hand back `sign-in-login` to someone who asked for
+	// `sign-in`. Whatever follows the id in the file's name - its extension, and
+	// .draft for a draft - follows the new id either way, so a draft stays a draft
+	// and a .task file stays a .task file. (A run id cannot be among them: a name
+	// wearing one was refused above.)
+	newID := checked + mintedTail.FindString(oldID)
+
+	tail, ok := strings.CutPrefix(filepath.Base(from), oldID)
+	if !ok {
+		// Cannot happen for anything the resolver matched - a name is its id plus
+		// the extension and the state suffixes - but a name this command cannot
+		// read is not a name to build another one out of.
+		return "", fmt.Errorf("%s does not begin with the task id %q, so there is no new name to build from it",
+			filepath.Base(from), oldID)
+	}
+	if newID == oldID {
+		return "", fmt.Errorf("%s is already named %s: rename needs a name that is not the one it has", oldID, checked)
+	}
+
+	// The new id is a directory name and a branch name before it is anything
+	// else, so it goes through the check every run puts an id through before
+	// joining it onto the worktree root or handing it to git as a branch. task
+	// new cannot reach an id this helper refuses - its name is one argument and
+	// the flag package stops parsing at the first positional - but a rename's new
+	// name always follows the reference, so a leading dash arrives here as a name
+	// rather than as an option, and Slug lets it through. Minting such a ticket is
+	// worse than refusing it: the next run turns it away, and `task remove` on it
+	// reads the id as a flag.
+	if _, err := safeTaskID(newID); err != nil {
+		return "", err
+	}
+
+	// A target that exists is refused here, before a branch is renamed. Two
+	// questions, because two things can be in the way: the resolver answers for
+	// every name the id can wear - the plain ticket, a draft, a name a run wears -
+	// and the stat covers a file of that name that is no task at all, which the
+	// rename onto it would have to fail on anyway.
+	//
+	// The resolver is asked about both live directories rather than only the one
+	// this ticket stands in, because the id is what collides and it is one id for
+	// the whole mailbox: a draft renamed to the name of queued work would mint the
+	// duplicate and then move that other ticket's branch and worktree under it.
+	target := filepath.Join(dir, newID+tail)
+	if taken, err := task.Resolve(dirs, newID, exts); err != nil {
+		return "", err
+	} else if len(taken) > 0 {
+		return "", fmt.Errorf("%s is taken: %s already answers to that id", newID, taken[0].Path)
+	}
+	if _, err := os.Stat(target); err == nil {
+		return "", fmt.Errorf("%s already exists", target)
+	}
+
+	// The guard task send relies on - the id in the frontmatter and the id in the
+	// name say the same thing - is what this has to keep true. Asked before the
+	// first write, so a ticket whose two ids disagree is refused rather than
+	// renamed into a third.
+	if err := taskIDMismatch(from, oldID); err != nil {
+		return "", err
+	}
+
+	// The last two refusals, and the ones with consequences beyond this ticket. A rename
+	// changes what a task is called, and depends-on points at tasks by name, by pattern,
+	// resolved at every look the watcher takes. So the new name both retires a name
+	// other tickets wait on and mints one their patterns can pick up, and each of those
+	// has a refusal of its own.
+	if waiters, err := freedDependents(cfg, from, oldID, newID); err != nil {
+		return "", err
+	} else if len(waiters) > 0 {
+		who := make([]string, 0, len(waiters))
+		for _, w := range waiters {
+			// A draft is named as one because it cannot be claimed: its wait ends at
+			// the approve rather than at the next tick, and a message that said the
+			// watcher would start it would be describing a different ticket.
+			state := "depends-on"
+			if w.draft {
+				state = "draft, depends-on"
+			}
+			who = append(who, fmt.Sprintf("%s (%s: %s)", w.ticket, state, strings.Join(w.refs, ", ")))
+		}
+		return "", fmt.Errorf("renaming %s to %s would end the wait of %s: that id is the whole of what each one waits on, and every reference named would then name nothing, which holds a ticket to no one - so a ticket in active/ becomes claimable on the spot, and a draft as soon as somebody approves it. This command renames one ticket and never edits another's frontmatter: repoint the references named at %s first, or leave the name alone",
+			oldID, newID, strings.Join(who, ", "), newID)
+	}
+
+	// And the other direction, which closes a loop rather than opening a wait: the
+	// gate refuses every ticket in a depends-on loop, so a rename that lands a new
+	// name inside a pattern held by something the renamed ticket waits on leaves each
+	// ticket in that loop unclaimable.
+	if loop, err := renameClosesLoop(cfg, from, oldID, newID); err != nil {
+		return "", err
+	} else if len(loop) > 0 {
+		return "", fmt.Errorf("renaming %s to %s would leave the mailbox with a loop in its depends-on (%v), and the gate refuses every ticket a loop holds: each one in it would stop being claimable, and nothing in the ticket would say why. This command renames one ticket and never edits another's frontmatter: pick a new name no reference reaches, or change the references the loop names first",
+			oldID, newID, loopError(loop))
+	}
+
+	// Whether the ticket has run is a question about the filesystem, and both
+	// halves of the answer are the calls the rest of the codebase asks with: the
+	// tree at <git.worktreeDir>/<id>, and a branch named <id>.
+	root, rootErr := worktreeRoot(cfg)
+	worktree := ""
+	if rootErr == nil && isDir(filepath.Join(root, oldID)) {
+		worktree = filepath.Join(root, oldID)
+	}
+
+	repo, repoErr := taskRepo(cfg)
+	if repoErr != nil && worktree != "" {
+		return "", fmt.Errorf("the worktree at %s belongs to a repository that cannot be found: %v", worktree, repoErr)
+	}
+	// With no repository there is no branch to ask about either: what is being
+	// renamed is a file, and git is asked nothing at all.
+
+	branch := false
+	if repo != "" {
+		exists, err := branchExists(repo, oldID)
+		if err != nil {
+			return "", err
+		}
+		branch = exists
+
+		// And the destination, asked the same way and at the same moment. A branch
+		// standing at the new id - left by a run, or by a rename that failed after
+		// its first step - would otherwise be met by `git branch -m` as the first
+		// thing this command did, which makes a mailbox leftover look like a git
+		// problem. Asked only when there is a branch to move: with none, no ref is
+		// renamed onto that name and a branch somebody else owns is none of this
+		// command's business.
+		if branch {
+			taken, err := branchExists(repo, newID)
+			if err != nil {
+				return "", err
+			}
+			if taken {
+				return "", fmt.Errorf("a branch named %s already exists in %s, so %s's branch has nowhere to be renamed to - delete the branch, or pick a name git has not already got", newID, repo, oldID)
+			}
+		}
+	}
+
+	// git worktree move puts a tree inside a directory that is already there, the
+	// way mv does, so the destination it would use has to be empty ground.
+	newWorktree := ""
+	if worktree != "" {
+		newWorktree = filepath.Join(root, newID)
+		if _, err := os.Stat(newWorktree); err == nil {
+			return "", fmt.Errorf("the worktree directory %s already exists to receive %s", newWorktree, worktree)
+		}
+	}
+
+	// Each step that has been taken is kept as the thing that undoes it, and a
+	// failure walks them back newest first. A step that cannot be undone is the
+	// worst thing that can happen here, so it says so with the id the task may now
+	// be halfway to.
+	var done []renameUndo
+	undo := func(what string, fn func() error) { done = append(done, renameUndo{what: what, fn: fn}) }
+	rewind := func(cause error) error {
+		for i := len(done) - 1; i >= 0; i-- {
+			if err := done[i].fn(); err != nil {
+				return fmt.Errorf("%v; and %s could not be undone: %v - the task may be partway from %s to %s, so check both names",
+					cause, done[i].what, err, oldID, newID)
+			}
+		}
+		return cause
+	}
+
+	// The branch first: renaming a ref is the step with nothing else depending on
+	// it, and it is the step with the least to undo. Both of the reasons git could
+	// refuse it are gone by now - the new id went through safeTaskID, so git cannot
+	// read it as an option, and the branch standing at the new id was refused above
+	// rather than discovered here.
+	if branch {
+		if _, err := git(repo, "branch", "-m", oldID, newID); err != nil {
+			return "", fmt.Errorf("the branch %s was not renamed to %s: %v; nothing else was renamed", oldID, newID, err)
+		}
+		undo("the branch rename", func() error {
+			_, err := git(repo, "branch", "-m", newID, oldID)
+			return err
+		})
+	}
+
+	// Then the worktree, which is git's own move: it takes the directory and fixes
+	// up the registration that points at it. A locked tree, or one on another
+	// filesystem, is git's refusal and this command's failure, with the branch put
+	// back on the way out.
+	if worktree != "" {
+		if _, err := git(repo, "worktree", "move", worktree, newWorktree); err != nil {
+			return "", rewind(fmt.Errorf("the worktree at %s was not moved to %s: %v", worktree, newWorktree, err))
+		}
+		undo("the worktree move", func() error {
+			_, err := git(repo, "worktree", "move", newWorktree, worktree)
+			return err
+		})
+	}
+
+	// The file last, and out of circulation while it changes: the id line goes into
+	// the frozen name, so no watcher ever sees a plain ticket whose name and id
+	// disagree, and the publish to the new name is one rename within one directory.
+	frozen, err := freeze(from, dir, "", exts)
+	if err != nil {
+		return "", rewind(fmt.Errorf("%s could not be taken out of circulation: %v", from, err))
+	}
+	// Undoing the freeze puts the file back under the name it was taken from, with
+	// the bytes it came with - the id rewrite below is undone first, newest step
+	// first, so what goes back is the original file rather than the renamed one.
+	//
+	// Nothing after the freeze fails for an arranged reason short of a ticket
+	// nobody may write (see the id rewrite below), and every check the publish
+	// needs is made before the first write, so reaching this closure in ordinary
+	// use means something moved in the mailbox between the check and the publish.
+	undo("the freeze", func() error { return os.Rename(frozen, from) })
+
+	was, err := setTaskID(frozen, newID)
+	if err != nil {
+		return "", rewind(fmt.Errorf("the id of %s was not rewritten: %v", from, err))
+	}
+	// The id goes back as the bytes that were there, not as a header re-encoded
+	// from the old id: a file whose frontmatter carried a comment, or a key the
+	// header struct does not model, would come back with a header it never had,
+	// which is the frontmatter the criterion says a failure leaves untouched.
+	//
+	// This closure needs the publish to fail to run, and the publish is a rename
+	// within one directory onto a name checked empty before the first write, so
+	// the only way to it is that name appearing in between. The restore it
+	// performs is not left untested for that reason: the byte-for-byte hand-back
+	// it writes from is tested on the helper, in TestSetTaskIDHandsBackWhatItReplaced.
+	undo("the id rewrite", func() error { return os.WriteFile(frozen, was, 0o644) })
+
+	to, err := unfreeze(frozen, newID+tail)
+	if err != nil {
+		return "", rewind(fmt.Errorf("%s was not renamed to %s: %v", filepath.Base(from), newID+tail, err))
+	}
+	return to, nil
+}
+
+// renameUndo is one step a rename has taken, with the words to name it by when
+// the step cannot be given back.
+type renameUndo struct {
+	what string
+	fn   func() error
+}
+
+// notRenameable is rename's answer to a name that belongs to a run: .wip,
+// .frozen, or a run id carried between the task id and the extension - the same
+// three the watcher, the cancel and the remove read out of a name.
+//
+// What makes this refusal rename's own is the reason. A remove can leave a run
+// alone and still be a command that deletes; a rename takes the path out from
+// under whoever is holding it, and a server working on <id>.<run>.md.wip that
+// finds a <new id>.<run>.md.wip - or nothing - on its next write is a server that
+// loses a ticket. So the refusal names the run when the name carries one, and
+// points at the command that ends it.
+//
+// A plain file in active/ is not in flight: it is a ticket waiting its slot, and
+// nothing holds its path but the poll that has not lifted it yet.
+func notRenameable(path string, exts []string) error {
+	run := task.RunFromName(path, exts)
+	frozen := strings.HasSuffix(path, task.FrozenSuffix)
+	if !strings.HasSuffix(path, task.WIPSuffix) && !frozen && run == "" {
+		return nil
+	}
+
+	id := task.Stem(path, exts)
+	what := "a run has it in hand"
+	how := "cancel the run with `orc.ai task cancel " + id + "`"
+	switch {
+	case run != "":
+		what = "run " + run + " is working on it"
+	case frozen:
+		// A frozen file carrying no run id is frozen by an edit rather than by a
+		// claim, and cancel answers that one with "nothing to cancel", so both
+		// ways out are named - the way remove's refusal names them.
+		what = "it is frozen, mid-claim or mid-edit"
+		how = "cancel the run if one claimed it, or let the edit finish"
+	}
+	return fmt.Errorf("%s is in flight: %s, and renaming it would leave the server holding a path that no longer exists; %s first, and rename the ticket once that has finished",
+		id, what, how)
+}
+
+// taskIDMismatch is the guard setTaskAgent applies: the id a file's frontmatter
+// carries and the id its name stands for are the same string, because a task's id
+// is minted once and written to both in the same moment. A file with no id yet is
+// not a mismatch - the name is where the first write takes it from - and a file
+// whose id is another task's is refused in the same words send refuses it.
+func taskIDMismatch(path, id string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	header, _, err := task.Parse(data)
+	if err != nil {
+		return err
+	}
+	if have := strings.TrimSpace(header.ID); have != "" && have != id {
+		return fmt.Errorf("%s: its frontmatter says task %q and its name says %q", filepath.Base(path), have, id)
+	}
+	return nil
+}
+
+// renameWaiter is one live ticket a rename would stop holding. The id being
+// retired is the whole of what it waits on, and none of its depends-on references
+// would reach the ticket afterwards.
+//
+// The references are carried because they are what a person has to edit, and a
+// freed waiter's unmet set was this one id - which is why repointing exactly those
+// lines is the complete cure, and why nothing else in the mailbox is named.
+//
+// The state is carried for the same reason: a draft whose wait this rename ends
+// cannot be claimed until somebody approves it, so the refusal says which of the
+// waiters it is naming rather than sending a person to look.
+type renameWaiter struct {
+	ticket string
+	refs   []string
+	draft  bool
+}
+
+// freedDependents names the live tickets a rename would set free: those whose
+// whole wait is the id being retired, and whose depends-on references would then
+// name nothing.
+//
+// Why rename asks. depends-on is not a link recorded once and kept true; it is a
+// reference resolved live, every time the watcher looks at a ticket, by
+// dependencyGate. A reference that matches nothing holds its ticket to no one -
+// that is what lets a ticket name work nobody has written yet - so renaming a task
+// others wait on can end their wait: a ticket that was holding becomes queued and
+// the next tick starts work that was being held for a reason. Renaming the
+// dependents too is a different command, one that edits everybody's ticket to fix
+// somebody's typo, and the task this one carries says the file and the id: and
+// nothing else. What is left is to refuse, before the first write, naming each
+// waiter and the references it holds.
+//
+// What it asks, per ticket rather than per reference. The watcher's question is
+// the ticket's whole unmet set - the ids its references resolve to that are not
+// finished - and its wait ends only when that set is empty, so that set is what is
+// compared here, before and after, over the real mailbox. A ticket holding on
+// something besides the retired id keeps waiting; a ticket whose reference still
+// reaches the renamed ticket keeps waiting on it under its new id. Only the
+// after-set that comes back empty is a release. Asking one reference at a time
+// instead refuses renames that release nothing - a ticket waiting on two unfinished
+// dependencies, one of them renamed, is held by the other one - and says the wait
+// would end when it plainly would not.
+//
+// A ticket in complete/ is not asked. It has finished, nothing will claim it
+// again, and its depends-on is a line of history rather than a gate; renaming past
+// it changes nothing the mailbox does. The ticket being renamed is not asked about its
+// own wait - a rename retires the name it holds on, which is nobody's release but its
+// own - but its own references are asked about, loop included, by renameClosesLoop.
+func freedDependents(cfg *OrcAiConfig, from, oldID, newID string) ([]renameWaiter, error) {
+	exts := cfg.Mailbox.TaskExt
+	live := []string{cfg.Mailbox.Blocked, cfg.Mailbox.Active}
+
+	tickets, err := task.Resolve(live, "*", exts)
+	if err != nil {
+		return nil, err
+	}
+
+	// First the tickets this rename can reach at all: the live ones holding on to
+	// oldID right now, asked with the watcher's own question so the answer here and
+	// the answer at claim time cannot disagree. Everything else keeps waiting
+	// whoever this ticket is called, and so the probe below exists only when there
+	// is a question left to put to it.
+	type waiting struct {
+		ticket string
+		deps   []string
+		draft  bool
+	}
+	var held []waiting
+	for _, tk := range tickets {
+		if tk.Path == from || tk.ID == oldID {
+			continue
+		}
+		data, err := os.ReadFile(tk.Path)
+		if err != nil {
+			continue // gone, or unreadable: it says nothing about this rename
+		}
+		header, _, err := task.Parse(data)
+		if err != nil {
+			continue // a ticket whose frontmatter will not parse gates nothing
+		}
+		if len(header.DependsOn) == 0 {
+			continue
+		}
+		if !slices.Contains(unmetIDs(dependencyMatches(cfg, header.DependsOn)), oldID) {
+			continue // whatever this ticket waits on, it is not the id being retired
+		}
+		held = append(held, waiting{ticket: tk.ID, deps: header.DependsOn, draft: strings.HasSuffix(tk.Path, task.DraftSuffix)})
+	}
+	if len(held) == 0 {
+		return nil, nil
+	}
+
+	// The mailbox after the rename, as one reference can see it: the single file
+	// the rename would leave behind, in a directory of its own. The resolver owns
+	// the rules that decide whether a reference matches a name, and it answers
+	// about files that exist, so "would this reference still find the ticket under
+	// its new name?" is put to it there rather than to a second spelling of those
+	// rules.
+	probe, _, err := prospectiveFile(newID, from, exts)
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(probe)
+
+	var freed []renameWaiter
+	for _, w := range held {
+		after, naming := dependenciesAfterRename(cfg, w.deps, from, newID, probe)
+		if len(unmetIDs(after)) > 0 {
+			continue // still held: by the rest of its wait, or by this ticket under its new id
+		}
+		freed = append(freed, renameWaiter{ticket: w.ticket, refs: naming, draft: w.draft})
+	}
+	return freed, nil
+}
+
+// dependenciesAfterRename is dependencyMatches for the mailbox as it would stand
+// after this rename, and it reports on the way which of the references name the
+// ticket today - the lines a person has to edit, and the only difference between
+// the two mailboxes is that ticket's name.
+//
+// One reference, then, answers three ways. It still reaches the ticket, because
+// its pattern covers the new name or it is the new id itself: the ticket keeps
+// holding on, under newID, unfinished as it is now. It named the ticket and reaches
+// nothing afterwards: it contributes no id, which is what ends a wait. And it
+// reaches only the new name - a pattern matching nothing today and the new name
+// once this rename lands - which adds a wait rather than ending one, so it counts
+// in the after-set and is never a reason to refuse.
+func dependenciesAfterRename(cfg *OrcAiConfig, refs []string, from, newID, probeDir string) (after map[string]bool, naming []string) {
+	exts := cfg.Mailbox.TaskExt
+	after = map[string]bool{}
+
+	for _, ref := range refs {
+		// Whether the reference would still find the ticket once it answers to newID.
+		// Unfinished there as here: the rename changes a name and leaves the file in
+		// the same directory, and a rename never touches one in complete/.
+		if reaches, err := task.Resolve([]string{probeDir}, ref, exts); err == nil && len(reaches) > 0 {
+			if _, seen := after[newID]; !seen {
+				after[newID] = false
+			}
+		}
+
+		matches, err := task.Resolve(mailboxDirs(cfg), ref, exts)
+		if err != nil {
+			continue // as dependencyMatches: a ref the resolver refuses holds nothing
+		}
+		for _, m := range matches {
+			if m.Path == from {
+				naming = append(naming, ref) // this reference names the retired id
+				continue                     // counted above, under the name it will have
+			}
+			after[m.ID] = after[m.ID] || finished(m, cfg.Mailbox.Complete)
+		}
+	}
+	return after, naming
+}
+
+// renameClosesLoop reports the depends-on loop this rename would close, named the
+// way the gate names one, and nil when the graph the mailbox would hold afterwards
+// lets the ticket run.
+//
+// Why rename asks. A depends-on reference is a pattern resolved at every look, so a
+// rename does not only move one name: it changes what every pattern in the mailbox
+// can find. A new name can land inside a pattern held by a ticket that the renamed
+// ticket itself waits on, and the loop that closes there is one the mailbox never
+// lets run: dependencyGate refuses a ticket that depends on itself or on a cycle, the
+// watcher logs that and hands the ticket back to blocked, and status shows the pair
+// waiting on each other with nothing about either ticket to say why. Closing a loop is
+// exactly the mistake a command makes while looking at one file, so it is refused
+// before the first write, like the waits that would end.
+//
+// What it asks. A loop that was not there before has to run through the new id: every
+// other ticket's edges are unchanged or lost, because the only reference that gains a
+// match is one that reaches the new name, and that points at it. So the walk starts at
+// the new id, over the mailbox as this rename would leave it - see afterRenameMatcher.
+//
+// What it skips, and the one case that gets through: a loop that is already in the
+// graph is not this rename's to refuse. Those tickets are unclaimable whichever name
+// this one carries, and refusing would blame the rename for somebody else's
+// frontmatter - so the same walk over the mailbox as it stands answers first, and a
+// loop found there ends the question.
+func renameClosesLoop(cfg *OrcAiConfig, from, oldID, newID string) ([]string, error) {
+	// A ticket with no dependencies of its own has no edge leaving the new id, and a
+	// loop needs one. That is the common case, so it is the one asked first: nothing
+	// else here runs for a ticket that waits on nothing.
+	data, err := os.ReadFile(from)
+	if err != nil {
+		return nil, err
+	}
+	header, _, err := task.Parse(data)
+	if err != nil || len(header.DependsOn) == 0 {
+		return nil, nil // a frontmatter that will not parse gates nothing, as the graph's own walk agrees
+	}
+	if dependencyLoop(cfg, oldID) != nil {
+		return nil, nil // the loop is already there, rename or no rename
+	}
+
+	probe, _, err := prospectiveFile(newID, from, cfg.Mailbox.TaskExt)
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(probe)
+
+	g := &depGraph{
+		cfg:   cfg,
+		edges: map[string][]string{},
+		match: afterRenameMatcher(cfg, from, oldID, newID, probe),
+	}
+	return g.loopFrom(newID), nil
+}
+
+// afterRenameMatcher is the graph's answer to "what does this reference name once
+// this rename has landed?" - the whole mailbox plus a directory holding the one file
+// the rename would leave behind, and two substitutions that are the rename:
+//
+//   - the ticket standing at from is gone afterwards, so a reference matching it
+//     today names nothing unless it also reaches the new name. The probe answers
+//     that, because the resolver answers about names that exist and owns the rules
+//     for what a pattern matches; putting it to anything else would be a second
+//     spelling of those rules.
+//   - the prospective file is that same ticket, so the frontmatter the graph reads
+//     next is the one it has today. A rename changes the name a ticket is found
+//     under and leaves the depends-on behind it alone.
+//
+// The retired id is dropped rather than followed, then: afterwards no file wears it,
+// which is what a wait that names it comes down to - and that question is
+// freedDependents' to answer, with the references a person has to edit named.
+func afterRenameMatcher(cfg *OrcAiConfig, from, oldID, newID, probeDir string) func(string) []task.Match {
+	exts := cfg.Mailbox.TaskExt
+
+	// The mailbox after, as one reference can see it: the prospective file's
+	// directory first, so the resolver's own order puts the new name where the
+	// retired one stood.
+	dirs := append([]string{probeDir}, mailboxDirs(cfg)...)
+
+	return func(ref string) []task.Match {
+		matches, err := task.Resolve(dirs, ref, exts)
+		if err != nil {
+			return nil // as dependencyMatches: a reference the resolver refuses names no ticket
+		}
+		after := make([]task.Match, 0, len(matches))
+		for _, m := range matches {
+			switch {
+			case m.Dir == probeDir:
+				after = append(after, task.Match{ID: newID, Path: from, Dir: filepath.Dir(from)})
+			case m.ID == oldID:
+				// No file wears the retired id afterwards.
+			default:
+				after = append(after, m)
+			}
+		}
+		return after
+	}
+}
+
+// prospectiveFile puts the one file this rename would leave behind - the new id
+// wearing the extension the ticket has - into a directory of its own, and hands back
+// that directory and the file in it. Both of the rename's depends-on questions are
+// about the mailbox afterwards, the resolver answers about files that exist, and it
+// owns the rules for what a reference matches, so the questions are put to it here
+// rather than to a second spelling of those rules. The file holds nothing: only its
+// name is asked about.
+func prospectiveFile(newID, from string, exts []string) (dir, file string, err error) {
+	dir, err = os.MkdirTemp("", "orc.ai-rename-")
+	if err != nil {
+		return "", "", err
+	}
+	file = filepath.Join(dir, newID+taskFileExt(from, exts))
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		os.RemoveAll(dir)
+		return "", "", err
+	}
+	return dir, file, nil
+}
+
+// setTaskID rewrites a task file in place with a new id and hands back the bytes
+// it replaced. The body is copied verbatim, as is every other field of the header:
+// a rename changes the one line, and the submissions a task has collected are the
+// record it exists to keep.
+//
+// The bytes back are what the rename puts in place when a later step fails, so a
+// ticket that survives a failed rename is the ticket that arrived, frontmatter
+// comments and any key the header struct does not model included. Re-encoding the
+// header from the old id instead would write a header the file never had.
+func setTaskID(path, id string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	header, body, err := task.Parse(data)
+	if err != nil {
+		return nil, err
+	}
+	header.ID = id
+
+	out, err := task.Encode(header, body)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(path, out, 0o644); err != nil {
+		return nil, err
+	}
+	return data, nil
 }

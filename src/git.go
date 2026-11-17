@@ -45,12 +45,20 @@ func repoRoot(workDir string) (string, error) {
 
 // safeTaskID checks the two things a task id is used for on the host - one
 // directory name and one branch name - and returns it unchanged when it can be
-// both. worktreeFor and runLogPath are its two callers, and each asks before the
-// id is joined into anything. In worktreeFor it is the first statement of all,
-// ahead of the isDir that answers from the filesystem, and that order is the
-// whole point: joined onto the worktrees root, an id of two dots names the
-// directory above it, that directory really exists, and the early return would
+// both. worktreeFor, runLogPath and renameTask are its three callers, and each
+// asks before the id is joined into anything. In worktreeFor it is the first
+// statement of all, ahead of the isDir that answers from the filesystem, and that
+// order is the whole point: joined onto the worktrees root, an id of two dots names
+// the directory above it, that directory really exists, and the early return would
 // hand it back as the run's tree, which the run then mounts at /work.
+//
+// The first two ask about an id read off a task file, before it becomes a path.
+// renameTask asks about an id a person is asking for, which is the same question
+// pointed the other way: nothing has been read, and what is on its way is a
+// `git branch -m` and a worktree directory named for the answer. A name this helper
+// refuses is a ticket that renames into a state the pipeline will not run and that
+// `task remove` reads as a flag, so the rename asks it before its first write
+// rather than leaving the next run to say so.
 //
 // The rule is one path component - no separator, and not the two names that mean
 // another directory, "." and ".." - and a branch name. git decides the second

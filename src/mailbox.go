@@ -392,13 +392,99 @@ func dependencyGate(cfg *OrcAiConfig, path string) (unmet []string, err error) {
 // the whole loop, starting where it is and closed on it. It is nil when the
 // graph lets self run once its dependencies are finished.
 //
-// The walk is transitive, over the graph with the references expanded to ids,
-// with a visited set rather than a depth limit: a limit would turn a
-// legitimate chain of six into a false cycle and stop it, and the graph is
-// bounded by the number of task files anyway.
+// The graph is the mailbox as it stands. A caller that wants to ask about a
+// mailbox as it would be builds a depGraph of its own and walks that, which is
+// what `task rename` does before it renames anything.
 func dependencyLoop(cfg *OrcAiConfig, self string) []string {
-	g := &depGraph{cfg: cfg, edges: map[string][]string{}}
+	return (&depGraph{cfg: cfg, edges: map[string][]string{}}).loopFrom(self)
+}
 
+// loopError is how a loop a dependency holds is refused: the whole loop
+// named, the way it is walked.
+func loopError(loop []string) error {
+	if len(loop) == 2 && loop[0] == loop[1] {
+		return fmt.Errorf("task %s depends on itself", loop[0])
+	}
+	return fmt.Errorf("dependency cycle: %s", strings.Join(loop, " -> "))
+}
+
+// depGraph is the depends-on graph read off the mailbox: a task id to the set
+// of ids its own ticket's depends-on resolves to. Edges are read on demand as
+// the walk reaches a node; a ticket that is gone or will not parse has no
+// edges, which is all its file says.
+//
+// match, when set, is how one reference becomes tickets. The watcher leaves it
+// nil and reads the mailbox as it stands; a caller asking about a mailbox as it
+// would be - `task rename`, which wants the graph a rename would leave before it
+// makes any of it - supplies its own, and the walk below never notices the
+// difference. It is the resolver either way, so no caller re-spells what a
+// reference matches.
+type depGraph struct {
+	cfg   *OrcAiConfig
+	edges map[string][]string
+	match func(ref string) []task.Match
+}
+
+// resolve is the graph's one look at a reference: the caller's match when there
+// is one, the mailbox when there is not. A reference the resolver refuses, or
+// that matches nothing, names no ticket and so adds no edge - which is what lets
+// a ticket name work nobody has written yet.
+func (g *depGraph) resolve(ref string) []task.Match {
+	if g.match != nil {
+		return g.match(ref)
+	}
+	matches, err := task.Resolve(mailboxDirs(g.cfg), ref, g.cfg.Mailbox.TaskExt)
+	if err != nil {
+		return nil
+	}
+	return matches
+}
+
+// out is the graph's edges for one id: every id the ticket's own depends-on
+// references resolve to, in sorted order so the walk sees a stable one.
+func (g *depGraph) out(id string) []string {
+	if es, ok := g.edges[id]; ok {
+		return es
+	}
+	var refs []string
+	for _, m := range g.resolve(id) {
+		data, rerr := os.ReadFile(m.Path)
+		if rerr != nil {
+			continue
+		}
+		header, _, perr := task.Parse(data)
+		if perr != nil {
+			continue
+		}
+		refs = append(refs, header.DependsOn...)
+	}
+
+	next := map[string]bool{}
+	for _, ref := range refs {
+		for _, m := range g.resolve(ref) {
+			next[m.ID] = true
+		}
+	}
+	var es []string
+	for dep := range next {
+		es = append(es, dep)
+	}
+	sort.Strings(es)
+	g.edges[id] = es
+	return es
+}
+
+// loopFrom is the walk over a graph: the loop it holds that keeps self from ever
+// becoming claimable - self depending on itself, or a chain that comes back on
+// itself somewhere among its dependencies - naming the whole loop, starting where
+// it is and closed on it. It is nil when the graph lets self run once its
+// dependencies are finished.
+//
+// The walk is transitive, over the graph with the references expanded to ids,
+// with a visited set rather than a depth limit: a limit would turn a legitimate
+// chain of six into a false cycle and stop it, and the graph is bounded by the
+// number of task files anyway.
+func (g *depGraph) loopFrom(self string) []string {
 	const (
 		unseen = 0
 		open   = 1
@@ -432,54 +518,6 @@ func dependencyLoop(cfg *OrcAiConfig, self string) []string {
 	}
 	walk(self)
 	return loop
-}
-
-// loopError is how a loop a dependency holds is refused: the whole loop
-// named, the way it is walked.
-func loopError(loop []string) error {
-	if len(loop) == 2 && loop[0] == loop[1] {
-		return fmt.Errorf("task %s depends on itself", loop[0])
-	}
-	return fmt.Errorf("dependency cycle: %s", strings.Join(loop, " -> "))
-}
-
-// depGraph is the depends-on graph read off the mailbox: a task id to the set
-// of ids its own ticket's depends-on resolves to. Edges are read on demand as
-// the walk reaches a node; a ticket that is gone or will not parse has no
-// edges, which is all its file says.
-type depGraph struct {
-	cfg   *OrcAiConfig
-	edges map[string][]string
-}
-
-// out is the graph's edges for one id: every id the ticket's own depends-on
-// references resolve to, in sorted order so the walk sees a stable one.
-func (g *depGraph) out(id string) []string {
-	if es, ok := g.edges[id]; ok {
-		return es
-	}
-	var refs []string
-	matches, err := task.Resolve(mailboxDirs(g.cfg), id, g.cfg.Mailbox.TaskExt)
-	if err == nil {
-		for _, m := range matches {
-			data, rerr := os.ReadFile(m.Path)
-			if rerr != nil {
-				continue
-			}
-			header, _, perr := task.Parse(data)
-			if perr != nil {
-				continue
-			}
-			refs = append(refs, header.DependsOn...)
-		}
-	}
-	var es []string
-	for id := range dependencyMatches(g.cfg, refs) {
-		es = append(es, id)
-	}
-	sort.Strings(es)
-	g.edges[id] = es
-	return es
 }
 
 // waitLog is what the poll remembers about the tasks it is holding back on

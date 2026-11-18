@@ -285,12 +285,17 @@ type AgentSettings struct {
 	// exists only during rendering and is not a config setting.
 	Instance *AgentSpec `yaml:"-"`
 
-	// MaxHops is how many times one ticket may be handed from one stage to the
-	// next on the workflow's say-so before it stops where it is and waits for a
-	// person. It caps a chain that would loop - coder, review, coder, review - and
-	// it is counted from the ticket's own history rather than from anything this
-	// process keeps, so restarting the server does not hand a looping ticket a
-	// fresh run of hops. See workflow.go.
+	// MaxHops is how many times a decision model may be asked what happens to one
+	// ticket, and answer, before the workflow stops where it is and waits for a
+	// person. It caps the hand-offs that had more than one stage on offer, since
+	// those are the ones whose answer can send a ticket back round - coder, review,
+	// coder, review. The answers are counted on the ticket itself, as its
+	// `decisions` count, rather than in anything this process keeps, so restarting
+	// the server does not hand a looping ticket a fresh run of hops. Runs a person
+	// sent, approved, cancelled or timed out are not decisions and are not counted,
+	// and neither is a hand-off with a single candidate, which no model is asked
+	// about: such a chain is uncapped by design, and a person who wants it bounded
+	// gives the stage a second candidate. See workflow.go.
 	//
 	// reload: read at each hand-off, from the config the run claimed with, so a
 	// reload caps the chains decided after it.
@@ -390,8 +395,9 @@ func (d DecisionSettings) DecisionBudget() (ticket, result int) {
 	return ticket, result
 }
 
-// HopLimit is the cap on one ticket's hand-offs: the configured one, or the
-// default when the settings were never read from a file.
+// HopLimit is the cap on how many times a model may have decided what happens to
+// one ticket: the configured one, or the default when the settings were never read
+// from a file.
 func (a AgentSettings) HopLimit() int {
 	if a.MaxHops <= 0 {
 		return DefaultMaxHops

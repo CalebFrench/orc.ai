@@ -42,6 +42,25 @@ type Header struct {
 	// takes no flag for it.
 	DependsOn []string `yaml:"depends-on,omitempty"`
 
+	// Decisions counts how many times this ticket's next stage was picked by the
+	// decision model: one for every multi-candidate hand-off that asked and got an
+	// answer it acted on, and nothing else. A ticket a person sent, approved or
+	// cancelled, a run that timed out, a run that ended without submitting and a
+	// hand-off with a single candidate - which no model was asked about - all leave
+	// it as it was, so it counts the workflow's own decisions rather than the runs
+	// this ticket has been through. agent.maxHops is compared against it; see
+	// workflow.go.
+	//
+	// It is written by the server where the decision is made, before the ticket is
+	// published for the run that follows, so a server that stops in between reads
+	// back the same number. A ticket written by hand, or by a server that predates
+	// the field, has no count and is a ticket no model has decided anything about:
+	// zero. Nothing but a decision moves it, and a person's hands are not one -
+	// `task send` and `task approve` leave it as they found it - so the way to let a
+	// ticket parked at the cap circulate again is to edit `decisions:` out of the
+	// frontmatter.
+	Decisions int `yaml:"decisions,omitempty"`
+
 	// History holds one entry per attempt, oldest first, and is written by the
 	// server rather than by an agent. It is also the only retry counter: an
 	// agent's attempt count is how often it appears here, and its last entry

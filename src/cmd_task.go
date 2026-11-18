@@ -654,21 +654,50 @@ func taskSend(args []string) {
 	fmt.Println(to)
 }
 
-// setTaskAgent rewrites a task file in place with a new agent. The body is
-// copied verbatim, as is the rest of the header.
+// setTaskAgent rewrites a task file in place with a new agent, which is all `task
+// send` writes: the body and the rest of the header are copied verbatim, and the id is
+// settled as setTaskHeader settles it for every rewrite of a ticket a person has had
+// their hands on.
+func setTaskAgent(path, agent string, exts []string) error {
+	return setTaskHeader(path, exts, func(h *task.Header) { h.Agent = agent })
+}
+
+// setTaskHandoff is the hand-off's rewrite: the agent the workflow sent the ticket to
+// and the ticket's decision count as that hand-off leaves it, in the one pass over a
+// file that is already frozen.
+//
+// The count travels here because it is the cap on the next hand-off, and the next
+// hand-off may be decided by a server that has never seen this ticket: the number has
+// to be in the file before the ticket is published for the run that follows.
+func setTaskHandoff(path, agent string, decisions int, exts []string) error {
+	return setTaskHeader(path, exts, func(h *task.Header) {
+		h.Agent = agent
+		h.Decisions = decisions
+	})
+}
+
+// setTaskDecisions writes a ticket's decision count and nothing else, for the decided
+// hand-off that left the ticket where it was and so had no move to carry the number
+// with. See recordDecisions in workflow.go.
+func setTaskDecisions(path string, decisions int, exts []string) error {
+	return setTaskHeader(path, exts, func(h *task.Header) { h.Decisions = decisions })
+}
+
+// setTaskHeader rewrites a task file in place with whatever edit says of the header.
+// The body is copied verbatim, as is every field the edit does not touch.
 //
 // It also settles the id. A task's id is minted once, by task new, and written to
 // the frontmatter and the file name in the same moment; nothing is allowed to change
 // it afterwards, so the two always say the same thing. This is where that is made
-// true rather than assumed, because send is the first write a ticket gets after a
-// person has had their hands on it:
+// true rather than assumed, because these rewrites are the first write a ticket gets
+// after a person has had their hands on it:
 //
 //   - no id at all: a file written by hand, or one whose frontmatter was replaced.
 //     Take it from the name, which is what the first save would have written.
 //   - an id that is not the name: the file was renamed, or its frontmatter was, and
 //     there is no safe guess about which is the real task. Stop, with the file frozen
 //     and the reason said out loud, rather than run one task under another's name.
-func setTaskAgent(path, agent string, exts []string) error {
+func setTaskHeader(path string, exts []string, edit func(*task.Header)) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -687,7 +716,7 @@ func setTaskAgent(path, agent string, exts []string) error {
 		return fmt.Errorf("%s: its frontmatter says task %q and its name says %q", filepath.Base(path), have, id)
 	}
 
-	header.Agent = agent
+	edit(&header)
 
 	out, err := task.Encode(header, body)
 	if err != nil {

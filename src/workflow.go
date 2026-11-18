@@ -14,6 +14,17 @@
 // when it runs - an unmet depends-on holds it in the queue, a full agent holds it in
 // the queue, and no run starts that agents.<name>.max does not allow.
 //
+// What the workflow adds to that move is the ticket's own count of the times a model
+// has been asked what happens to it, kept in the header as `decisions` and capped by
+// agent.maxHops. It counts answers, not runs: a send, a cancel, a timeout and a run
+// that never submitted are a person's business or an accident, and none of them is
+// this workflow looping. See decisionCount.
+//
+// Which is also where the cap does not reach, and by design: a stage with one next
+// stage asks nobody anything, so nothing is counted, and such a chain may circle for
+// ever. A person who wants that circle bounded gives the stage a second candidate,
+// which is what puts a model in the middle of it.
+//
 // What a run hands on is only ever one agent's declaration, read after the run
 // finished, never something the ticket decides for itself.
 
@@ -28,6 +39,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -108,8 +120,9 @@ func onlyCandidate(next map[string]string) (string, bool) {
 //
 // It never fails a run that went well. Every answer it cannot act on - no decision,
 // a decision that named nothing it could act on, a router that would not answer, a
-// ticket at the end of its hops - leaves the ticket where it already is and says why
-// in the log, which is the behaviour every agent has today.
+// ticket whose judge has been asked and answered too many times - leaves the ticket
+// where it already is and says why in the log, which is the behaviour every agent has
+// today.
 func handOff(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, taskPath string) {
 	exts := cfg.Mailbox.TaskExt
 	id := task.Stem(taskPath, exts)
@@ -141,31 +154,52 @@ func handOff(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, taskPath st
 	}
 
 	// Anything else can keep a ticket circulating - coder, review, coder - so the
-	// cap is consulted before a model is asked anything. It counts from the
-	// ticket's own history, so a restarted server does not deal a looping ticket a
-	// fresh set of hops.
-	if hops := handoffs(header.History); hops >= cfg.Agent.HopLimit() {
-		log.Printf("workflow[%s]: it has changed hands %d time(s), which is the cap agent.maxHops sets: it stays in %s for a person",
+	// cap is consulted before a model is asked anything. What it caps is the number
+	// on the ticket: how many times a model has been asked what happens to it and
+	// answered. Nothing in this process holds the count, so a restarted server does
+	// not deal a looping ticket a fresh set of hops.
+	if hops := decisionCount(header); hops >= cfg.Agent.HopLimit() {
+		log.Printf("workflow[%s]: a model has already decided what happens to it %d time(s), which is the cap agent.maxHops sets: it stays in %s for a person",
 			id, hops, cfg.Mailbox.Blocked)
 		return
 	}
 
 	stage := single
+	answered := false
 	if !only {
 		s, ok := decideStage(ctx, cfg, id, next, body)
 		if !ok {
 			return
 		}
-		stage = s
+		stage, answered = s, true
+	}
+
+	// An answer the workflow acted on is one more decision on the ticket, written
+	// now rather than at the start of the next run: a server that stops between the
+	// decision and that run, or a ticket re-read after a reload, holds the same
+	// count. A hand-off that moves the ticket carries the number with the move.
+	decisions := decisionCount(header)
+	if answered {
+		decisions++
 	}
 
 	switch stage {
 	case stageBlocked:
+		// An answer of blocked is still an answer the workflow acted on, and the
+		// ticket is not moving, so the count gets written where it stands.
+		if answered {
+			recordDecisions(cfg, id, taskPath, decisions)
+		}
 		log.Printf("workflow[%s]: to %s: it stays there for a person", id, stageBlocked)
 	case stageComplete:
+		// The count goes on before the completion is attempted: a ticket the
+		// complete command refuses stays for a person holding the decisions it has.
+		if answered {
+			recordDecisions(cfg, id, taskPath, decisions)
+		}
 		finishTicket(cfg, id)
 	default:
-		handTo(cfg, id, stage, taskPath)
+		handTo(cfg, id, stage, taskPath, decisions)
 	}
 }
 
@@ -404,15 +438,24 @@ func droppedMarker(what string, dropped int) string {
 	return fmt.Sprintf("\n\n[... %d bytes of the %s dropped to fit the state budget]\n", dropped, what)
 }
 
-// handoffs counts the times a ticket has changed hands on the workflow's say-so:
-// every run in its history after the first, which a person sent. The history is the
-// counter and nothing in memory is, so a hand-off a restarted server has no memory
-// of is still a hand-off it counts.
-func handoffs(history []task.HistoryEntry) int {
-	if len(history) == 0 {
+// decisionCount is what agent.maxHops is compared against: how many times this
+// ticket's judge has been asked and answered about it, which is the count on its
+// header rather than the length of its history. The history counts every run the
+// ticket has been through - one a person sent, one a person cancelled, one that
+// timed out, one that died with an empty log - and none of those is the workflow
+// deciding anything, so a ticket that has been interrupted a few times would be
+// capped before it ever looped.
+//
+// The count lives on the ticket, and not in anything this process remembers, for the
+// same reason the history did: a decision a restarted server has no memory of is
+// still a decision it counts. A ticket with no count written - one typed by hand, or
+// one a server left before the field existed - has been decided nothing, which is
+// zero; a nonsensical negative count is read as zero rather than as a licence.
+func decisionCount(header task.Header) int {
+	if header.Decisions < 0 {
 		return 0
 	}
-	return len(history) - 1
+	return header.Decisions
 }
 
 // handTo moves the ticket to another agent. It is what `task send <id> <agent>`
@@ -421,7 +464,17 @@ func handoffs(history []task.HistoryEntry) int {
 // from there is the mailbox's business: an unmet depends-on holds it in the queue,
 // and an agent at its max holds it in the queue, exactly as they hold a ticket a
 // person sent.
-func handTo(cfg *OrcAiConfig, id, stage, taskPath string) {
+//
+// The one thing a hand-off adds that a person's send does not is the ticket's
+// decision count, carried in the same rewrite: `decisions` is how many times a model
+// has picked a stage for this ticket, and the next hand-off is capped against it.
+//
+// Where a move stops decides what the count ends up as, and both ways are intent: a
+// move that never reached the rewrite leaves the ticket with the count it had, since
+// nothing was acted on, and one whose publish is refused comes back holding the
+// rewrite it got, count among it - the way it already comes back naming the stage the
+// workflow chose.
+func handTo(cfg *OrcAiConfig, id, stage, taskPath string, decisions int) {
 	exts := cfg.Mailbox.TaskExt
 
 	frozen, err := freeze(taskPath, cfg.Mailbox.Active, "", exts)
@@ -429,7 +482,7 @@ func handTo(cfg *OrcAiConfig, id, stage, taskPath string) {
 		log.Printf("workflow[%s]: handing it on to %s: %v: it stays in %s", id, stage, err, cfg.Mailbox.Blocked)
 		return
 	}
-	if err := setTaskAgent(frozen, stage, exts); err != nil {
+	if err := setTaskHandoff(frozen, stage, decisions, exts); err != nil {
 		log.Printf("workflow[%s]: handing it on to %s: %v", id, stage, err)
 		returnToFrozen(cfg, id, frozen)
 		return
@@ -441,6 +494,36 @@ func handTo(cfg *OrcAiConfig, id, stage, taskPath string) {
 		return
 	}
 	log.Printf("workflow[%s]: handed on to %s, queued at %s", id, stage, to)
+}
+
+// recordDecisions writes the count back onto a ticket that stayed where it was - a
+// decided hand-off that answered blocked, or one that answered complete and whose
+// completion the ticket itself refused. Nothing is moving, so the count has no move
+// to travel on and gets the same three steps a move would have given it: freeze, one
+// rewritten header, publish, all of them inside the directory the ticket is already
+// in.
+//
+// A count that cannot be written is said in the log and otherwise left alone: the
+// ticket is where it belongs, and a count one short costs one more round of a loop,
+// where stranding the ticket under the editing name strands the work.
+func recordDecisions(cfg *OrcAiConfig, id, taskPath string, decisions int) {
+	exts := cfg.Mailbox.TaskExt
+
+	frozen, err := freeze(taskPath, filepath.Dir(taskPath), "", exts)
+	if err != nil {
+		log.Printf("workflow[%s]: recording that a model has decided what happens to it %d time(s): %v", id, decisions, err)
+		return
+	}
+	if err := setTaskDecisions(frozen, decisions, exts); err != nil {
+		log.Printf("workflow[%s]: recording that a model has decided what happens to it %d time(s): %v", id, decisions, err)
+		if _, pubErr := unfreeze(frozen, plainName(frozen, exts)); pubErr != nil {
+			log.Printf("workflow[%s]: after the count could not be written, %s could not be published: %v", id, frozen, pubErr)
+		}
+		return
+	}
+	if _, err := unfreeze(frozen, plainName(frozen, exts)); err != nil {
+		log.Printf("workflow[%s]: after the count was written, %s could not be published: %v", id, frozen, err)
+	}
 }
 
 // returnToFrozen puts a ticket a hand-off could not finish back where the run left

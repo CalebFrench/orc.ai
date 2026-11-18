@@ -211,6 +211,14 @@ exec sleep 300
 	if h.Timeout != 0 {
 		t.Errorf("history timeout = %s, want none", h.Timeout)
 	}
+
+	// And the ticket's decision count is where it was. A cancelled run is a person
+	// stopping work, not the workflow deciding what follows it, so it is nothing for
+	// agent.maxHops to count - which is what keeps a ticket that has been stopped a
+	// few times from arriving at the cap before it has ever looped.
+	if header.Decisions != 0 {
+		t.Errorf("a cancelled run left %d decisions on the ticket, want none", header.Decisions)
+	}
 }
 
 // A run whose container dies while the nudge is still in flight - settled

@@ -391,6 +391,19 @@ func TestRunAgentNudgesARunThatStopsWithoutSubmitting(t *testing.T) {
 	if !bytes.Contains(back, []byte("without calling SubmitResults")) {
 		t.Errorf("the entry does not say what happened:\n%s", back)
 	}
+
+	// And the run added nothing to the ticket's decision count. The workflow only gets
+	// a say from a run that submitted, so a run that never submitted has decided
+	// nothing - which is one reason a ticket interrupted a few times is nowhere near
+	// the cap agent.maxHops sets.
+	header, _, err := task.Parse(back)
+	if err != nil {
+		t.Fatalf("the ticket came back unparseable: %v", err)
+	}
+	if header.Decisions != 0 {
+		t.Errorf("a run that ended without submitting left %d decisions on the ticket, want none",
+			header.Decisions)
+	}
 }
 
 // fakePiSilentThenWaitScript settles without submitting, then - after the nudge it

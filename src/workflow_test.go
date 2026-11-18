@@ -739,25 +739,25 @@ func TestHandOffToTheReservedStages(t *testing.T) {
 	})
 }
 
-// TestHandOffStopsAtTheHopCap is the end of a chain that would loop: the cap is
-// counted from the ticket's own history, so a server that restarted in the middle
-// counts the same number, and the log says how many times it changed hands.
+// TestHandOffStopsAtTheHopCap is the end of a chain that would loop. The cap counts
+// the answers the decision model has given about this ticket, which the ticket carries
+// in its own header, so a server that restarted in the middle counts the same number -
+// and the log says what was counted, how many times, and where that leaves the ticket.
 func TestHandOffStopsAtTheHopCap(t *testing.T) {
 	agents := map[string]AgentSpec{
 		"coder":  {Provider: "p", Model: "m", Next: map[string]string{"review": ""}},
 		"review": {Provider: "p", Model: "m", Next: map[string]string{"coder": ""}},
 	}
 
-	// A ticket one hand-off short of the cap still moves. The count comes from the
-	// ticket's history, where n hand-offs are the n+1 attempts that made them.
-	t.Run("one hop short", func(t *testing.T) {
+	// A ticket one answered decision short of the cap still moves.
+	t.Run("one decision short", func(t *testing.T) {
 		cfg := workflowCfg(t, agents)
 		path := workflowTicket(t, cfg.Mailbox.Blocked,
-			task.Header{ID: "t-1", Agent: "coder", History: historyEntries(DefaultMaxHops)}, "## t-1\nwork", "results")
+			task.Header{ID: "t-1", Agent: "coder", Decisions: DefaultMaxHops - 1}, "## t-1\nwork", "results")
 		handOff(context.Background(), cfg, cfg.Agents["coder"], path)
 
 		if !mailboxHas(cfg.Mailbox.Active, "t-1.md") {
-			t.Errorf("a ticket with %d hand-offs behind it should still move: %v",
+			t.Errorf("a ticket with %d decisions behind it should still move: %v",
 				DefaultMaxHops-1, listing(cfg.Mailbox.Active))
 		}
 	})
@@ -765,7 +765,7 @@ func TestHandOffStopsAtTheHopCap(t *testing.T) {
 	t.Run("at the cap", func(t *testing.T) {
 		cfg := workflowCfg(t, agents)
 		path := workflowTicket(t, cfg.Mailbox.Blocked,
-			task.Header{ID: "t-1", Agent: "coder", History: historyEntries(DefaultMaxHops + 1)}, "## t-1\nwork", "results")
+			task.Header{ID: "t-1", Agent: "coder", Decisions: DefaultMaxHops}, "## t-1\nwork", "results")
 		logs := captureLog(t)
 		handOff(context.Background(), cfg, cfg.Agents["coder"], path)
 
@@ -775,8 +775,15 @@ func TestHandOffStopsAtTheHopCap(t *testing.T) {
 		if mailboxHas(cfg.Mailbox.Active, "t-1.md") {
 			t.Errorf("a ticket at the cap was handed on anyway: %v", listing(cfg.Mailbox.Active))
 		}
-		if !logs.has(strconv.Itoa(DefaultMaxHops)) || !logs.has("agent.maxHops") {
-			t.Errorf("the log should give the count and the setting it hit:\n%s", strings.Join(logs.lines(), "\n"))
+		// Said in the terms a person reads: what has happened to this ticket six
+		// times, the cap that calls that the end, and where the ticket is left. Not
+		// "changed hands", which counted every run the ticket had been through.
+		if !logs.has("a model has already decided what happens to it",
+			strconv.Itoa(DefaultMaxHops), "agent.maxHops") {
+			t.Errorf("the log should give the count, what was counted and the setting it hit:\n%s", strings.Join(logs.lines(), "\n"))
+		}
+		if logs.has("changed hands") {
+			t.Errorf("the refusal counts hand-offs rather than decisions:\n%s", strings.Join(logs.lines(), "\n"))
 		}
 	})
 
@@ -793,7 +800,7 @@ func TestHandOffStopsAtTheHopCap(t *testing.T) {
 		cfg.Docker.ModelBaseURL = router.url()
 
 		path := workflowTicket(t, cfg.Mailbox.Blocked,
-			task.Header{ID: "t-1", Agent: "review", History: historyEntries(DefaultMaxHops + 1)}, "## t-1\nwork", "results")
+			task.Header{ID: "t-1", Agent: "review", Decisions: DefaultMaxHops}, "## t-1\nwork", "results")
 		handOff(context.Background(), cfg, cfg.Agents["review"], path)
 
 		if n := router.asked(); n != 0 {
@@ -805,26 +812,25 @@ func TestHandOffStopsAtTheHopCap(t *testing.T) {
 		cfg := workflowCfg(t, agents)
 		cfg.Agent.MaxHops = 2
 		path := workflowTicket(t, cfg.Mailbox.Blocked,
-			task.Header{ID: "t-1", Agent: "coder", History: historyEntries(3)}, "## t-1\nwork", "results")
+			task.Header{ID: "t-1", Agent: "coder", Decisions: 2}, "## t-1\nwork", "results")
 		handOff(context.Background(), cfg, cfg.Agents["coder"], path)
 
 		if mailboxHas(cfg.Mailbox.Active, "t-1.md") {
-			t.Errorf("agent.maxHops 2 should stop a ticket with 2 hand-offs behind it: %v", listing(cfg.Mailbox.Active))
+			t.Errorf("agent.maxHops 2 should stop a ticket with 2 decisions behind it: %v", listing(cfg.Mailbox.Active))
 		}
 	})
 
-	// The count is the ticket's own history and nothing the process remembered, so a
-	// restart - which is what a fresh mailbox and a new config stand in for here -
-	// stops the same ticket the same way.
+	// The count is on the ticket and nothing the process remembered, so a restart -
+	// which is what a fresh mailbox and a new config stand in for here - stops the
+	// same ticket the same way.
 	t.Run("a cap the same ticket hits twice", func(t *testing.T) {
 		cfg := workflowCfg(t, agents)
-		history := historyEntries(DefaultMaxHops + 1)
 		for attempt := range 2 {
 			blocked := filepath.Join(t.TempDir(), "blocked")
 			if err := os.MkdirAll(blocked, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			path := workflowTicket(t, blocked, task.Header{ID: "t-1", Agent: "coder", History: history}, "## t-1\nwork", "results")
+			path := workflowTicket(t, blocked, task.Header{ID: "t-1", Agent: "coder", Decisions: DefaultMaxHops}, "## t-1\nwork", "results")
 			handOff(context.Background(), cfg, cfg.Agents["coder"], path)
 			if mailboxHas(cfg.Mailbox.Active, "t-1.md") {
 				t.Fatalf("attempt %d handed on a ticket at the cap", attempt+1)
@@ -834,6 +840,581 @@ func TestHandOffStopsAtTheHopCap(t *testing.T) {
 			}
 		}
 	})
+}
+
+// selfLoopAgents is the chain the cap exists for, told in one stage: the model asked
+// what follows a coder run may send the ticket back to the coder for more of the same
+// work, or leave it in blocked for a person. The router these tests stand in front of
+// answers the same way every time, so one round of it is one answered decision and one
+// more trip around.
+func selfLoopAgents() map[string]AgentSpec {
+	return map[string]AgentSpec{
+		"coder": {Provider: "p", Model: "m", Next: map[string]string{
+			"coder":   "there is more of this work to do",
+			"blocked": "a person should read it",
+		}},
+	}
+}
+
+// loopingRouter is the judge that keeps a ticket going round: coder again, on 0.9,
+// which is above agent.decision.threshold, so the workflow acts on it.
+func loopingRouter(t *testing.T) *decisionRouter {
+	t.Helper()
+	return newDecisionRouter(t, http.StatusOK, choice("coder", map[string]float64{"coder": 0.9, stageBlocked: 0.1}))
+}
+
+// ticketHeader is what a ticket in dir records, read the way the next hand-off reads
+// it.
+func ticketHeader(t *testing.T, dir, id string) task.Header {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, id+".md"))
+	if err != nil {
+		t.Fatalf("reading the ticket %s in %s: %v", id, dir, err)
+	}
+	header, _, err := task.Parse(data)
+	if err != nil {
+		t.Fatalf("the ticket %s does not parse: %v\n%s", id, err, data)
+	}
+	return header
+}
+
+// landedIn is the mailbox directory a hand-off left its ticket in: active when it
+// queued the ticket, blocked when it left it for a person. A ticket in neither is a
+// test failure, since there is nothing for the next round to read.
+func landedIn(t *testing.T, cfg *OrcAiConfig, id string) string {
+	t.Helper()
+	if mailboxHas(cfg.Mailbox.Active, id+".md") {
+		return cfg.Mailbox.Active
+	}
+	if mailboxHas(cfg.Mailbox.Blocked, id+".md") {
+		return cfg.Mailbox.Blocked
+	}
+	t.Fatalf("%s is in neither mailbox: active %v, blocked %v",
+		id, listing(cfg.Mailbox.Active), listing(cfg.Mailbox.Blocked))
+	return ""
+}
+
+// backToBlocked puts a ticket a hand-off queued back where a finished run leaves it:
+// blocked, under its plain name, ready for the next hand-off. The run between two
+// hand-offs is not what the cap counts, so a rename stands in for it and the test
+// stays about the counting.
+func backToBlocked(t *testing.T, cfg *OrcAiConfig, id string) string {
+	t.Helper()
+	from := filepath.Join(cfg.Mailbox.Active, id+".md")
+	if _, err := os.Stat(from); err != nil {
+		from = filepath.Join(cfg.Mailbox.Blocked, id+".md")
+	}
+	to, err := moveTask(from, cfg.Mailbox.Blocked, cfg.Mailbox.TaskExt)
+	if err != nil {
+		t.Fatalf("putting %s back in %s: %v", id, cfg.Mailbox.Blocked, err)
+	}
+	return to
+}
+
+// decidedRound is one trip round the loop: the ticket back in blocked, the workflow
+// asked what follows it, and the header that comes out the other side together with
+// the directory the hand-off left it in.
+func decidedRound(t *testing.T, cfg *OrcAiConfig, id string) (task.Header, string) {
+	t.Helper()
+	handOff(context.Background(), cfg, cfg.Agents["coder"], backToBlocked(t, cfg, id))
+	dir := landedIn(t, cfg, id)
+	return ticketHeader(t, dir, id), dir
+}
+
+// sentByHand is a person's `task send`: the freeze, the one header rewrite, and the
+// publish, in the order the command does them. A hand-off is the same three steps, so
+// the count is what a send leaves alone - which is the point of the test that calls
+// this between two decided rounds.
+func sentByHand(t *testing.T, cfg *OrcAiConfig, id, agent string) {
+	t.Helper()
+	frozen, err := freeze(backToBlocked(t, cfg, id), cfg.Mailbox.Active, "", cfg.Mailbox.TaskExt)
+	if err != nil {
+		t.Fatalf("freezing %s to send it: %v", id, err)
+	}
+	if err := setTaskAgent(frozen, agent, cfg.Mailbox.TaskExt); err != nil {
+		t.Fatalf("sending %s to %s: %v", id, agent, err)
+	}
+	if _, err := unfreeze(frozen, plainName(frozen, cfg.Mailbox.TaskExt)); err != nil {
+		t.Fatalf("publishing %s after the send: %v", id, err)
+	}
+}
+
+// TestHopCapCountsTheDecisionsAndNothingElse is the count itself, and the thing the
+// cap was wrong about before: everything else that happens to a ticket - a send, an
+// approve, a cancel, a timeout, a run that never submitted, a hand-off with one
+// candidate nobody asked a model about - is a person's doing or an accident. A ticket
+// that has been interrupted six times has not looped once.
+func TestHopCapCountsTheDecisionsAndNothingElse(t *testing.T) {
+	// Six answered decisions park the ticket and five do not. Each round is one request
+	// to the model and one answer the workflow acted on, which is the only thing the
+	// count grows on.
+	t.Run("six answered decisions park it and five do not", func(t *testing.T) {
+		cfg := workflowCfg(t, selfLoopAgents())
+		router := loopingRouter(t)
+		cfg.Docker.ModelBaseURL = router.url()
+
+		const id = "loop-1a2b3c4d"
+		workflowTicket(t, cfg.Mailbox.Blocked, headerOf(id, "coder"), "## loop\nwork", "still going")
+
+		for round := 1; round <= DefaultMaxHops; round++ {
+			header, dir := decidedRound(t, cfg, id)
+			if dir != cfg.Mailbox.Active {
+				t.Fatalf("round %d parked a ticket with %d decisions behind it", round, round-1)
+			}
+			if header.Decisions != round {
+				t.Fatalf("after %d answered decision(s) the ticket records %d", round, header.Decisions)
+			}
+		}
+		if n := router.asked(); n != DefaultMaxHops {
+			t.Errorf("the loop asked the model %d times, want %d", n, DefaultMaxHops)
+		}
+
+		// Six behind it now, so the next hand-off is refused without asking anyone.
+		logs := captureLog(t)
+		handOff(context.Background(), cfg, cfg.Agents["coder"], backToBlocked(t, cfg, id))
+		if mailboxHas(cfg.Mailbox.Active, id+".md") {
+			t.Errorf("a ticket with %d answered decisions behind it was handed on again: %v",
+				DefaultMaxHops, listing(cfg.Mailbox.Active))
+		}
+		if !logs.has("a model has already decided what happens to it",
+			strconv.Itoa(DefaultMaxHops), "agent.maxHops") {
+			t.Errorf("the refusal does not say what was counted and against what:\n%s", strings.Join(logs.lines(), "\n"))
+		}
+		if n := router.asked(); n != DefaultMaxHops {
+			t.Errorf("the capped hand-off asked the model %d more time(s)", n-DefaultMaxHops)
+		}
+	})
+
+	// The count sits in the frontmatter the run itself rewrites when it finishes, so a
+	// trip round the loop cannot reset it: appending the history entry has to leave the
+	// number the last decision wrote.
+	t.Run("a run writing its own history keeps the count", func(t *testing.T) {
+		cfg := workflowCfg(t, selfLoopAgents())
+		router := loopingRouter(t)
+		cfg.Docker.ModelBaseURL = router.url()
+
+		const id = "recorded-1a2b3c4d"
+		workflowTicket(t, cfg.Mailbox.Blocked, headerOf(id, "coder"), "## recorded\nwork", "still going")
+
+		for round := 1; round <= 3; round++ {
+			header, _ := decidedRound(t, cfg, id)
+			if header.Decisions != round {
+				t.Fatalf("round %d recorded %d decisions, want %d", round, header.Decisions, round)
+			}
+			now := time.Now().UTC()
+			path := filepath.Join(cfg.Mailbox.Active, id+".md")
+			if err := recordHistory(path, task.HistoryEntry{Agent: "coder", Run: "run-2", Start: now, End: now, Exit: 0}); err != nil {
+				t.Fatalf("recording the run that followed: %v", err)
+			}
+			if got := ticketHeader(t, cfg.Mailbox.Active, id); got.Decisions != round {
+				t.Errorf("a run appending its history left the ticket recording %d decisions, want %d",
+					got.Decisions, round)
+			}
+		}
+		if got := ticketHeader(t, landedIn(t, cfg, id), id); len(got.History) == 0 {
+			t.Errorf("the history this test wrote is gone, so the count is the only record left:\n%+v", got)
+		}
+	})
+
+	// A person sending the ticket is the ticket changing hands with nothing decided, so
+	// sending it between every two decisions changes nothing about the count.
+	t.Run("a send between decisions counts for nothing", func(t *testing.T) {
+		cfg := workflowCfg(t, selfLoopAgents())
+		router := loopingRouter(t)
+		cfg.Docker.ModelBaseURL = router.url()
+
+		const id = "sent-loop-1a2b3c4d"
+		workflowTicket(t, cfg.Mailbox.Blocked, headerOf(id, "coder"), "## sent loop\nwork", "still going")
+
+		for round := 1; round <= 3; round++ {
+			header, _ := decidedRound(t, cfg, id)
+			if header.Decisions != round {
+				t.Fatalf("round %d recorded %d decisions, want %d", round, header.Decisions, round)
+			}
+			sentByHand(t, cfg, id, "coder")
+		}
+
+		header := ticketHeader(t, landedIn(t, cfg, id), id)
+		if header.Decisions != 3 {
+			t.Errorf("three decisions and three sends left %d decisions on the ticket, want 3", header.Decisions)
+		}
+		if n := router.asked(); n != 3 {
+			t.Errorf("three rounds and three sends asked the model %d times, want 3", n)
+		}
+	})
+
+	// And the same hand at the cap's own number: a ticket a person has sent six times
+	// and no model has ever been asked about has not looped once, so its first decision
+	// is its first and the cap has nothing to say about it.
+	t.Run("six sends by hand and never a decision leave it uncapped", func(t *testing.T) {
+		cfg := workflowCfg(t, selfLoopAgents())
+		router := loopingRouter(t)
+		cfg.Docker.ModelBaseURL = router.url()
+
+		const id = "handed-round-1a2b3c4d"
+		workflowTicket(t, cfg.Mailbox.Blocked, headerOf(id, "coder"), "## handed round\nwork", "still going")
+
+		for send := 1; send <= DefaultMaxHops; send++ {
+			sentByHand(t, cfg, id, "coder")
+		}
+		if got := ticketHeader(t, cfg.Mailbox.Active, id); got.Decisions != 0 {
+			t.Fatalf("%d sends left %d decisions on a ticket no model was ever asked about",
+				DefaultMaxHops, got.Decisions)
+		}
+
+		header, dir := decidedRound(t, cfg, id)
+		if dir != cfg.Mailbox.Active {
+			t.Errorf("a ticket sent %d times and decided once should still move: %v", DefaultMaxHops, listing(dir))
+		}
+		if header.Decisions != 1 {
+			t.Errorf("%d sends and one decision left %d decisions, want 1", DefaultMaxHops, header.Decisions)
+		}
+		if n := router.asked(); n != 1 {
+			t.Errorf("the six sends and the one decision asked the model %d times, want one", n)
+		}
+	})
+
+	// `task approve` is the other hand a person has: it takes a draft off the queue and
+	// names the agent for it. It rewrites the header the same one field at a time as
+	// send does, so a ticket that has been approved five times and decided twice has
+	// been decided twice.
+	t.Run("an approve between decisions counts for nothing", func(t *testing.T) {
+		cfg := workflowCfg(t, selfLoopAgents())
+		router := loopingRouter(t)
+		cfg.Docker.ModelBaseURL = router.url()
+
+		const id = "approved-loop-1a2b3c4d"
+		workflowTicket(t, cfg.Mailbox.Blocked, headerOf(id, "coder"), "## approved loop\nwork", "still going")
+
+		for round := 1; round <= 3; round++ {
+			decidedRound(t, cfg, id)
+
+			// Back to blocked and into draft, which is the file approve exists for.
+			backToBlocked(t, cfg, id)
+			plain := filepath.Join(cfg.Mailbox.Blocked, id+".md")
+			draft := plain + task.DraftSuffix
+			if err := os.Rename(plain, draft); err != nil {
+				t.Fatalf("drafting %s: %v", id, err)
+			}
+			if _, err := approveTask(cfg, id, "coder"); err != nil {
+				t.Fatalf("approving %s: %v", id, err)
+			}
+			if got := ticketHeader(t, cfg.Mailbox.Active, id); got.Decisions != round {
+				t.Fatalf("after an approve the ticket records %d decisions, want %d", got.Decisions, round)
+			}
+		}
+	})
+
+	// The ticket the cap was found on: seven entries of history, six of them a timeout,
+	// a run with nothing in its log, a kill and two cancels, and one honest hand-off
+	// among them. The history is the record of the runs, not the count of the decisions.
+	t.Run("a cancelled run, a timed out run and a dead run count for nothing", func(t *testing.T) {
+		cfg := workflowCfg(t, selfLoopAgents())
+		router := loopingRouter(t)
+		cfg.Docker.ModelBaseURL = router.url()
+
+		history := historyEntries(7)
+		history[0].Timeout, history[0].Exit = 4*time.Hour, 143 // outlived agents.coder.timeout
+		history[1].Exit = 1                                    // the run with a zero-byte log
+		history[2].Exit = 137                                  // killed mid-edit
+		history[3].Cancelled, history[3].Exit = true, 143      // the run that looped on `echo submit`
+		history[5].Cancelled, history[5].Exit = true, 143      // the review stopped ten seconds in
+
+		const id = "interrupted-1a2b3c4d"
+		workflowTicket(t, cfg.Mailbox.Blocked,
+			task.Header{ID: id, Agent: "coder", History: history}, "## interrupted\nwork", "results")
+
+		header, dir := decidedRound(t, cfg, id)
+		if dir != cfg.Mailbox.Active {
+			t.Errorf("a ticket interrupted seven times and decided once should still move: %v", listing(dir))
+		}
+		if header.Decisions != 1 {
+			t.Errorf("one answered model call over %d runs left %d decisions, want 1",
+				len(history), header.Decisions)
+		}
+	})
+
+	// One candidate is taken as it stands and no model is asked, so a ticket going round
+	// a chain nobody had to decide anything about never runs into the cap.
+	t.Run("a single candidate hand-off counts for nothing", func(t *testing.T) {
+		cfg := workflowCfg(t, map[string]AgentSpec{
+			"coder":  {Provider: "p", Model: "m", Next: map[string]string{"review": ""}},
+			"review": {Provider: "p", Model: "m", Next: map[string]string{"coder": ""}},
+		})
+		router := newDecisionRouter(t, http.StatusOK, choice("review", map[string]float64{"review": 1}))
+		cfg.Docker.ModelBaseURL = router.url()
+
+		const id = "quiet-loop-1a2b3c4d"
+		workflowTicket(t, cfg.Mailbox.Blocked, headerOf(id, "coder"), "## quiet loop\nwork", "results")
+
+		agent := "coder"
+		for round := 1; round <= 2*DefaultMaxHops; round++ {
+			handOff(context.Background(), cfg, cfg.Agents[agent], backToBlocked(t, cfg, id))
+			dir := landedIn(t, cfg, id)
+			agent = ticketAgent(t, dir, id)
+			if got := ticketHeader(t, dir, id); got.Decisions != 0 {
+				t.Fatalf("round %d of a chain no model was asked about recorded %d decisions",
+					round, got.Decisions)
+			}
+		}
+		if n := router.asked(); n != 0 {
+			t.Errorf("a chain of single candidates asked the model %d times, want nothing asked of it", n)
+		}
+
+		// An untouched count stays out of the frontmatter rather than being written as
+		// zero: a person reading the ticket is not told it has been decided nothing.
+		data, err := os.ReadFile(filepath.Join(cfg.Mailbox.Active, id+".md"))
+		if err != nil {
+			t.Fatalf("reading %s: %v", id, err)
+		}
+		if strings.Contains(string(data), "decisions:") {
+			t.Errorf("a ticket no model was asked about carries a count:\n%s", data)
+		}
+	})
+
+	// An answer under agent.decision.threshold is not a decision the workflow acted on,
+	// so it is not one to count either.
+	t.Run("an answer under the threshold counts for nothing", func(t *testing.T) {
+		cfg := workflowCfg(t, selfLoopAgents())
+		router := newDecisionRouter(t, http.StatusOK, choice("coder", map[string]float64{"coder": 0.2, stageBlocked: 0.8}))
+		cfg.Docker.ModelBaseURL = router.url()
+
+		const id = "unsure-1a2b3c4d"
+		path := workflowTicket(t, cfg.Mailbox.Blocked, headerOf(id, "coder"), "## unsure\nwork", "results")
+		handOff(context.Background(), cfg, cfg.Agents["coder"], path)
+
+		if mailboxHas(cfg.Mailbox.Active, id+".md") {
+			t.Errorf("an answer under the threshold handed the ticket on: %v", listing(cfg.Mailbox.Active))
+		}
+		if got := ticketHeader(t, cfg.Mailbox.Blocked, id); got.Decisions != 0 {
+			t.Errorf("an answer under the threshold left %d decisions on the ticket, want none", got.Decisions)
+		}
+	})
+
+	// The judge answered, and answered blocked: nothing moves, so the count has no
+	// hand-off to travel on and is written where the ticket stands. Asked and answered
+	// is what the cap counts, whether the answer moved the ticket or parked it.
+	t.Run("an answered decision that parks the ticket counts as well", func(t *testing.T) {
+		cfg := workflowCfg(t, selfLoopAgents())
+		router := newDecisionRouter(t, http.StatusOK, choice(stageBlocked, map[string]float64{stageBlocked: 0.9, "coder": 0.1}))
+		cfg.Docker.ModelBaseURL = router.url()
+
+		const id = "parked-1a2b3c4d"
+		workflowTicket(t, cfg.Mailbox.Blocked, headerOf(id, "coder"), "## parked\nwork", "results")
+
+		for round := 1; round <= 2; round++ {
+			handOff(context.Background(), cfg, cfg.Agents["coder"], backToBlocked(t, cfg, id))
+			if mailboxHas(cfg.Mailbox.Active, id+".md") {
+				t.Fatalf("round %d queued a ticket the model left in %s", round, stageBlocked)
+			}
+			if got := ticketHeader(t, cfg.Mailbox.Blocked, id); got.Decisions != round {
+				t.Fatalf("round %d left %d decisions on a ticket the model parked, want %d",
+					round, got.Decisions, round)
+			}
+		}
+	})
+
+	// The other answer that leaves the ticket where it was is complete, and the count
+	// goes on before the completion is attempted rather than after: a ticket the
+	// completion refuses - one whose branch was never committed, so there is nothing to
+	// merge - was still decided by a model, and it is parked holding that decision.
+	t.Run("a decision to complete that the completion refuses counts as well", func(t *testing.T) {
+		if _, err := exec.LookPath("git"); err != nil {
+			t.Skip("git is not installed")
+		}
+		cfg := workflowCfg(t, map[string]AgentSpec{
+			"coder": {Provider: "p", Model: "m", Next: map[string]string{
+				stageComplete: "the work is done and can be merged",
+				stageBlocked:  "a person should read it first",
+			}},
+		})
+		repo := t.TempDir()
+		gitRepo(t, repo)
+		cfg.Docker.WorkDir = repo
+		cfg.Git.WorktreeDir = filepath.Join(t.TempDir(), "wt")
+
+		router := newDecisionRouter(t, http.StatusOK,
+			choice(stageComplete, map[string]float64{stageComplete: 0.9, stageBlocked: 0.1}))
+		cfg.Docker.ModelBaseURL = router.url()
+
+		const id = "no-branch-1a2b3c4d"
+		workflowTicket(t, cfg.Mailbox.Blocked, headerOf(id, "coder"), "## refused completion\nwork", "done")
+		logs := captureLog(t)
+		handOff(context.Background(), cfg, cfg.Agents["coder"],
+			filepath.Join(cfg.Mailbox.Blocked, id+".md"))
+
+		if !logs.has("complete") {
+			t.Errorf("the log should say the completion was attempted:\n%s", strings.Join(logs.lines(), "\n"))
+		}
+		if mailboxHas(cfg.Mailbox.Active, id+".md") {
+			t.Errorf("a refused completion queued the ticket: %v", listing(cfg.Mailbox.Active))
+		}
+		if mailboxHas(cfg.Mailbox.Complete, id+".md") {
+			t.Errorf("a refused completion finished the ticket: %v", listing(cfg.Mailbox.Complete))
+		}
+		if !mailboxHas(cfg.Mailbox.Blocked, id+".md") {
+			t.Fatalf("a refused completion should leave the ticket in %s: %v",
+				cfg.Mailbox.Blocked, listing(cfg.Mailbox.Blocked))
+		}
+		if got := ticketHeader(t, cfg.Mailbox.Blocked, id); got.Decisions != 1 {
+			t.Errorf("a decision to complete that the completion refused left %d decisions, want 1", got.Decisions)
+		}
+		if n := router.asked(); n != 1 {
+			t.Errorf("the decision to complete asked the model %d times, want one", n)
+		}
+	})
+
+	// A ticket typed by hand carries no count at all, which is a ticket no model has
+	// ever been asked about: its first decision is its first, not its seventh.
+	t.Run("a ticket written without the count is not capped on its first decision", func(t *testing.T) {
+		cfg := workflowCfg(t, selfLoopAgents())
+		router := loopingRouter(t)
+		cfg.Docker.ModelBaseURL = router.url()
+
+		const id = "handwritten-1a2b3c4d"
+		path := filepath.Join(cfg.Mailbox.Blocked, id+".md")
+		byHand := "---\nid: " + id + "\nagent: coder\npriority: 3\n---\n## handwritten\n\nwork\n\n---\n\n# coder - run-1\n\nresults\n"
+		if err := os.WriteFile(path, []byte(byHand), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		handOff(context.Background(), cfg, cfg.Agents["coder"], path)
+
+		header := ticketHeader(t, cfg.Mailbox.Active, id)
+		if header.Decisions != 1 {
+			t.Errorf("the first decision a hand written ticket ever had left %d decisions, want 1", header.Decisions)
+		}
+		if n := router.asked(); n != 1 {
+			t.Errorf("the hand written ticket asked the model %d times, want one", n)
+		}
+	})
+
+	// The count goes on the ticket when the decision is made, so a server that stops
+	// between the decision and the run that follows does not deal the ticket a fresh
+	// run of hops. The config is written down here because that is what a restart reads.
+	t.Run("the count outlives a restart", func(t *testing.T) {
+		router := loopingRouter(t)
+		cfg, path := decidedConfigFile(t, router.url(), DefaultMaxHops)
+
+		const id = "restart-1a2b3c4d"
+		workflowTicket(t, cfg.Mailbox.Blocked, headerOf(id, "coder"), "## restart\nwork", "still going")
+
+		// Five decisions on the server that started the ticket.
+		for round := 1; round <= DefaultMaxHops-1; round++ {
+			if header, _ := decidedRound(t, cfg, id); header.Decisions != round {
+				t.Fatalf("round %d recorded %d decisions, want %d", round, header.Decisions, round)
+			}
+		}
+
+		// A restart: the same file read by a server with nothing in its memory, over the
+		// same mailbox. Its first decision is the ticket's sixth, so it moves, and the
+		// round after it is the one the cap refuses.
+		restarted := loadDecidedConfig(t, path)
+		header, dir := decidedRound(t, restarted, id)
+		if dir != restarted.Mailbox.Active || header.Decisions != DefaultMaxHops {
+			t.Fatalf("a restarted server saw %d decisions in %s, want it to move the ticket to the sixth",
+				header.Decisions, dir)
+		}
+		handOff(context.Background(), restarted, restarted.Agents["coder"], backToBlocked(t, restarted, id))
+		if mailboxHas(restarted.Mailbox.Active, id+".md") {
+			t.Errorf("the restarted server handed on a ticket its own count says is capped: %v",
+				listing(restarted.Mailbox.Active))
+		}
+	})
+
+	// And a reload, which replaces the config a running server holds: it moves the cap
+	// and nothing else, because the count was never the config's to hold.
+	t.Run("the count outlives a reload", func(t *testing.T) {
+		router := loopingRouter(t)
+		cfg, path := decidedConfigFile(t, router.url(), DefaultMaxHops)
+		holder := newConfigHolder(path, cfg)
+
+		const id = "reload-5e6f7081"
+		workflowTicket(t, cfg.Mailbox.Blocked, headerOf(id, "coder"), "## reload\nwork", "still going")
+		for round := 1; round <= 2; round++ {
+			if header, _ := decidedRound(t, cfg, id); header.Decisions != round {
+				t.Fatalf("round %d recorded %d decisions, want %d", round, header.Decisions, round)
+			}
+		}
+
+		// The edit in the editor, then the reload that reads it: the cap comes down to
+		// the two decisions this ticket has behind it.
+		rewriteDecidedConfig(t, path, cfg, router.url(), 2)
+		if _, err := holder.reload(); err != nil {
+			t.Fatalf("reload: %v", err)
+		}
+		live := holder.current()
+		if got := live.Agent.HopLimit(); got != 2 {
+			t.Fatalf("the reloaded config caps at %d, want 2", got)
+		}
+
+		handOff(context.Background(), live, live.Agents["coder"], backToBlocked(t, live, id))
+		if mailboxHas(live.Mailbox.Active, id+".md") {
+			t.Errorf("a reload that capped at 2 let a ticket with 2 decisions move on: %v",
+				listing(live.Mailbox.Active))
+		}
+		if got := ticketHeader(t, live.Mailbox.Blocked, id); got.Decisions != 2 {
+			t.Errorf("the reload left the ticket recording %d decisions, want the 2 it had", got.Decisions)
+		}
+	})
+}
+
+// decidedConfigYaml is the workflow config written down: the loop above, the router the
+// test answers from, the mailbox the loaded config moves tickets in, and the hop cap
+// the test wants in force. It is a file so that a restart and a reload have something
+// to read.
+func decidedConfigYaml(cfg *OrcAiConfig, routerURL string, hops int) string {
+	return fmt.Sprintf(`agent:
+  maxHops: %d
+  decision:
+    model: decide-1
+
+docker:
+  modelBaseURL: %s
+
+mailbox:
+  blocked: %s
+  active: %s
+  complete: %s
+
+agents:
+  coder:
+    provider: p
+    model: m
+    next:
+      coder: there is more of this work to do
+      blocked: a person should read it
+`, hops, routerURL, cfg.Mailbox.Blocked, cfg.Mailbox.Active, cfg.Mailbox.Complete)
+}
+
+// decidedConfigFile makes a mailbox, writes that mailbox and this router into a config
+// file, and loads the file the way the server does. The config back is what a server
+// started on; the path is what a restart reads again and a reload re-reads.
+func decidedConfigFile(t *testing.T, routerURL string, hops int) (*OrcAiConfig, string) {
+	t.Helper()
+	cfg, _, _, _ := newMailbox(t)
+	writeGlobal(t, "server:\n  port: 0\n")
+	path := writeLocal(t, decidedConfigYaml(cfg, routerURL, hops))
+	return loadDecidedConfig(t, path), path
+}
+
+// loadDecidedConfig is a server starting up on the file: the second read of a restart.
+func loadDecidedConfig(t *testing.T, path string) *OrcAiConfig {
+	t.Helper()
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("loadConfig %s: %v", path, err)
+	}
+	return cfg
+}
+
+// rewriteDecidedConfig is the edit a person makes in the editor, which is what the
+// reload then reads: the same file and the same mailbox, with another hop cap.
+func rewriteDecidedConfig(t *testing.T, path string, cfg *OrcAiConfig, routerURL string, hops int) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(decidedConfigYaml(cfg, routerURL, hops)), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
 }
 
 // TestHandedOnTicketIsHeldByAnUnmetDependsOn: the hand-off queues the ticket and the
@@ -934,8 +1515,9 @@ func TestRunAgentHandsOnAfterAWellEndedRun(t *testing.T) {
 		t.Errorf("the ticket is in blocked/ as well as queued: %v", listing(blocked))
 	}
 
-	// The run it just made is in the history it hands on with, so the next stage
-	// reads what happened and the hop count has somewhere to come from.
+	// The run it just made is in the history it hands on with, so the next stage reads
+	// what happened. The history is not what the hop cap counts: this hand-off had one
+	// candidate, so nobody was asked anything and the ticket keeps no decisions.
 	data, err := os.ReadFile(filepath.Join(active, rpcTestID+".md"))
 	if err != nil {
 		t.Fatal(err)
@@ -946,6 +1528,10 @@ func TestRunAgentHandsOnAfterAWellEndedRun(t *testing.T) {
 	}
 	if len(header.History) != 1 || header.History[0].Run != rpcTestRun {
 		t.Errorf("history = %+v, want the run that just ended", header.History)
+	}
+	if header.Decisions != 0 {
+		t.Errorf("a hand-off with one candidate left %d decisions on the ticket, want none",
+			header.Decisions)
 	}
 }
 
@@ -1027,8 +1613,10 @@ func TestHandOffThatCannotPublishLeavesTheTicketWhereItWas(t *testing.T) {
 	}
 }
 
-// historyEntries is a ticket's history of n attempts, the shape the server writes:
-// the counter the hop cap reads.
+// historyEntries is a ticket's history of n attempts, the shape the server writes.
+// It is the record of the runs, and deliberately not the counter the hop cap reads:
+// the test that wants a ticket to look interrupted reaches for this, and the one that
+// wants it to look decided sets Header.Decisions.
 func historyEntries(n int) []task.HistoryEntry {
 	out := make([]task.HistoryEntry, 0, n)
 	for i := range n {

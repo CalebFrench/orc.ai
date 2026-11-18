@@ -105,6 +105,61 @@ func TestEncodeOmitsEmptyDependsOn(t *testing.T) {
 	}
 }
 
+// The decision count is what agent.maxHops is compared against, and it is the
+// ticket's record rather than the server's, so the write and the read have to carry
+// it unchanged.
+func TestEncodeRoundTripDecisions(t *testing.T) {
+	in := Header{ID: "looped-1a2b3c4d", Agent: "coder", Priority: 2, Decisions: 3}
+	body := []byte("body\n")
+
+	data, err := Encode(in, body)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if !strings.Contains(string(data), "decisions: 3") {
+		t.Errorf("a count the server wrote should be in the frontmatter a person reads:\n%s", data)
+	}
+
+	got, gotBody := decodeForTest(t, data)
+	if string(gotBody) != string(body) {
+		t.Errorf("body = %q, want %q", gotBody, body)
+	}
+	if got.Decisions != 3 {
+		t.Errorf("decisions = %d, want 3", got.Decisions)
+	}
+	if got.ID != in.ID || got.Agent != in.Agent || got.Priority != in.Priority {
+		t.Errorf("header = %+v, want %+v", got, in)
+	}
+}
+
+// A ticket typed by hand has no count in it. That is a ticket no model has ever been
+// asked about, which reads as no decisions rather than as a file that will not parse:
+// its first decision has to be countable as the first.
+func TestParseTicketWithoutDecisions(t *testing.T) {
+	in := []byte("---\nid: handwritten-1\nagent: coder\n---\nbody\n")
+
+	h, body, err := Parse(in)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if string(body) != "body\n" {
+		t.Errorf("body = %q", body)
+	}
+	if h.Decisions != 0 {
+		t.Errorf("a ticket written without the count reads as %d decisions, want none", h.Decisions)
+	}
+}
+
+func TestEncodeOmitsZeroDecisions(t *testing.T) {
+	data, err := Encode(Header{ID: "t-6", Agent: "human"}, []byte("b\n"))
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if strings.Contains(string(data), "decisions") {
+		t.Errorf("a ticket decided nothing by a model needs no decisions key:\n%s", data)
+	}
+}
+
 // decodeForTest reads a task file the way a reader would: ParseFrontmatter
 // fills the header (task.Parse itself is not implemented yet).
 func decodeForTest(t *testing.T, data []byte) (Header, []byte) {

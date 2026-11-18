@@ -190,6 +190,13 @@ func TestRunAgentStopsAContainerThatOutlivesItsTimeout(t *testing.T) {
 		t.Errorf("history timeout = %s, want the deadline %s", h.Timeout, timeout)
 	}
 
+	// A run that ran out of its time leaves its ticket in blocked for a person and
+	// adds nothing to its decision count: the cap is on the workflow deciding, not on
+	// the runs this ticket has been through.
+	if header.Decisions != 0 {
+		t.Errorf("a timed out run left %d decisions on the ticket, want none", header.Decisions)
+	}
+
 	// It stopped at the one deadline: no earlier, and no run longer than a
 	// deadline plus the stop.
 	if elapsed < timeout {

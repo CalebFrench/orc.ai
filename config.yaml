@@ -1,73 +1,47 @@
-# orc.ai drives agents for this repo out of tickets/. No secrets belong here: the
-# model's credentials stay in ~/.pi/agent/auth.json, which the container mounts.
+# orc.ai drives agents for this repo out of tickets/. No secrets belong here: the model's
+# credentials are ~/.pi/agent/auth.json, which the container mounts.
 #
-# Every setting is optional. Anything left out comes from
-# ~/.config/orc.ai/config.yaml and then the defaults built into cmd_orc.ai.
+# Every setting is optional: what is left out comes from ~/.config/orc.ai/config.yaml, then
+# from the defaults.
 #
-# A running server reads this file again on SIGHUP, or on POST /reload - the reload
-# rides the same listener as /mcp, so it is the server's own port (8765 unless
-# server.port says otherwise) and it answers only a request from the machine the server
-# runs on. Either one re-reads the layers the same way startup did, and says which
-# settings changed. A file that no longer validates is refused with the reason, and the
-# server carries on with the config it has.
-#
-# What changed reaches the work that starts after it. A run already going keeps the
-# config it claimed its ticket with - its prompt, its model, its mounts - and an agent's
-# max is the one setting with an effect in both directions: raising it lets a queued
-# ticket start on the next scan, lowering it stops new ones and disturbs nobody already
-# running.
-#
-# Five settings take a restart instead, because they are facts the process is committed
-# to rather than values it reads: server.port, docker.workDir, and mailbox.blocked,
-# active and complete. Move one and the reload names it, says what it changed from and
-# to, and publishes nothing.
+# SIGHUP or POST /reload (loopback only) re-reads the layers and names the settings that
+# changed; a file that no longer validates is refused and the live config keeps serving. A
+# change reaches the runs that start after it. Only server.port, docker.workDir and the
+# three mailbox directories need a restart.
 
 agent:
+  # The machine's cap on our containers, across agents and across servers, counted from
+  # their labels. Nothing enforces it yet (global-agent-limit); four is what the agents
+  # below can already add up to.
+  max: 4
   logDir: ./logs
-  # Every record's type in brackets, before whatever it says - including the ones the
-  # renderer drops. On while we are getting a feel for what pi does; off makes a run log
-  # readable again.
+  # pi's record types in the run log. Off makes a log readable.
   showEvents: false
-  # The model that picks a stage when an agent offers more than one. One setting for the
-  # server: choosing the next stage is infrastructure, not a stage's own work.
+  # The model that picks a stage when an agent offers more than one.
   decision:
     model: OpenJev-GGUF
-    # The decision model reads the ticket and the submission together, so the budget is
-    # split as it was before the judge was swapped about: 3000 of ticket, 3000 of the run's
-    # submission, and the question itself asked in what is left.
+    # Tokens of the ticket, then of the run's submission; the question is asked in what
+    # the two leave of limit.
     ticket: 3000
-    # The model's context, so a budget that outgrows it is refused when the file is
-    # loaded instead of by a router that cannot hold the prompt. 6000 of state leaves
-    # 2192 for the question.
+    # The model's context. A budget that outgrows it is refused when the file loads.
     limit: 8192
-    # The router wants a key on /v1/systemone and none on /v1/models. The file holds
-    # the key and nothing else; it is read when a decision is made and never logged.
+    # Read when a decision is made, never logged.
     keyFile: ~/.config/sops-nix/secrets/local-router/api-key
 
 docker:
   image: orc-ai:latest
-  # The router, as a container reaches it. Asked at startup for the models it has
-  # loaded, and the answer becomes the catalog pi reads as models.json.
+  # Asked at startup; the answer becomes pi's models.json.
   modelBaseURL: http://192.168.1.77:8192
-  # The host directory pi's agent directory is mounted from. The server writes its
-  # two generated files here at startup - mcp.json, the way back to this server,
-  # and models.json, the router's catalog - and the mount below makes it pi's
-  # default agent directory under the container's HOME=/tmp.
+  # Where mcp.json and models.json are written. The tmpfs mount below makes it pi's agent
+  # directory under the container's HOME=/tmp.
   agentDir: ./orc-agent
-  # What a container gets of the host besides /work, which workMode provides on its
-  # own: a type, a source, a target, and a mode that is ro unless it says rw. A relative
-  # source means inside the tree the run was given, so it is resolved against that task's
-  # worktree when the container is made; ~ and absolute sources are resolved at load.
+  # What a container gets of the host besides /work: type, source, target, and a mode that
+  # is ro unless it says rw. A relative source means inside the run's tree, so it is
+  # resolved against the task's worktree; ~ and absolute sources resolve at load.
   mounts:
-    # pi writes into its agent directory as it starts - a session directory, a trust lock -
-    # so it has to be writable. An in-memory directory is the only thing that gives it that
-    # without handing a container write access to the host: everything written there is gone
-    # with the run. The three files pi reads are mounted read-only on top of it.
-    #
-    # The two generated files are absolute on purpose. A relative source means "inside the
-    # task's tree", and these belong to the supervisor, not to a ticket's worktree: they are
-    # written where docker.agentDir points, which is resolved against the server's working
-    # directory. `agentDir: ./orc-agent` above is why the paths below are this project's.
+    # pi writes a session directory and a trust lock as it starts, so this has to be
+    # writable without giving a container write access to the host: tmpfs is gone with the
+    # run. The files pi reads are mounted read-only on top of it.
     - {type: tmpfs, target: /tmp/.pi/agent}
     - {source: /home/cfrench/src/orc.ai/orc-agent/models.json, target: /tmp/.pi/agent/models.json}
     - {source: /home/cfrench/src/orc.ai/orc-agent/mcp.json, target: /tmp/.pi/agent/mcp.json}
@@ -77,16 +51,10 @@ agents:
   coder:
     provider: llama.cpp
     model: Qwen3.8-Flash-Next
-    # The one agent here that changes the tree. Anything else gets /work read-only.
+    # The one agent that changes the tree; anything else gets /work read-only.
     workMode: rw
-    # Two coder runs may be in the tree at once, each in its own worktree, so a queue of
-    # coder work no longer waits behind one slow run to start.
     max: 2
-    # A coder goes straight to review: there is always something to look at, and the review
-    # is what decides whether it is any good.
     next: {review: ""}
-    # A long run is not a stuck one: tonight's slowest coder took eighty minutes, so four
-    # hours is the point where waiting stops being cheaper than starting over.
     timeout: 4h
     prompt: |
       Implement the task that follows.
@@ -102,13 +70,10 @@ agents:
     model: Qwen3.8-Flash-Next
     max: 2
     timeout: 4h
-    # A review either sends the work back to the coder or leaves the ticket for a person. It
-    # never commits: that is the commit agent's job, and it is not in the chain yet.
     next:
       coder: there are defects to fix
       blocked: the work stands as it is, and a person decides what happens next
-    # workMode left at its default: a reviewer that cannot edit the code it is judging
-    # is a mount, not an instruction.
+    # Read-only by default: a reviewer that cannot edit what it judges.
     prompt: |
       You are reviewing one task, not doing it.
 
@@ -142,12 +107,10 @@ agents:
     model: Qwen3.8-Flash-Next
     max: 1
     timeout: 4h
-    # It stages, commits and can resolve a conflict, so it writes the tree and needs the
-    # repository's git directory writable - the two things a coder has.
+    # Stages, commits and can resolve a conflict, so it needs the tree and the git
+    # directory writable.
     workMode: rw
     gitDir: true
-    # A commit is the end of the chain: it leaves the branch on main's tip with a clean tree,
-    # which is exactly what the completion needs.
     next: {complete: ""}
     prompt: |
       You are committing this task's work and putting its branch on top of main, and nothing else.
@@ -201,9 +164,7 @@ mailbox:
   blocked: ./tickets/blocked
   active: ./tickets/active
   complete: ./tickets/complete
-  # The scan interval for active. A task whose agent has a slot free is claimed
-  # on a scan - frozen and published as .wip at that moment, and only then; a
-  # task whose agent is at its max stays a bare file until a slot frees up, which is
-  # what a reload of that agent's max changes. A reload of the interval here is felt
-  # at once: the wait in progress is cut short rather than run out.
+  # The scan interval for active: a task with a slot free is frozen to .wip and claimed on a
+  # scan; one whose agent is at its max stays bare until a slot frees. A reload is felt at
+  # once, since the wait in progress is cut short.
   # poll: 500ms

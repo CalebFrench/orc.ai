@@ -117,7 +117,7 @@ func TestRunAgentStopsAContainerThatOutlivesItsTimeout(t *testing.T) {
 	defer func() { runContainer, stopRun = realRun, realStop }()
 
 	start := time.Now()
-	runAgent(context.Background(), cfg, agent, rpcTestRun, newSubmissions(), wip)
+	runAgent(context.Background(), cfg, agent, rpcTestRun, newSubmissions(), wip, planFor(t, cfg, agent, rpcTestRun, wip))
 	elapsed := time.Since(start)
 
 	select {
@@ -249,7 +249,7 @@ func TestRunAgentNudgesDoNotBuyAFreshDeadline(t *testing.T) {
 	defer func() { runContainer, stopRun = realRun, realStop }()
 
 	start := time.Now()
-	runAgent(context.Background(), cfg, agent, rpcTestRun, newSubmissions(), wip)
+	runAgent(context.Background(), cfg, agent, rpcTestRun, newSubmissions(), wip, planFor(t, cfg, agent, rpcTestRun, wip))
 	elapsed := time.Since(start)
 
 	select {

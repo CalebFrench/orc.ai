@@ -119,7 +119,7 @@ func runAgainstFakePi(t *testing.T, cfg *OrcAiConfig, agent AgentSpec, wip, scri
 	}
 	defer func() { runContainer = real }()
 
-	runAgent(context.Background(), cfg, agent, rpcTestRun, subs, wip)
+	runAgent(context.Background(), cfg, agent, rpcTestRun, subs, wip, planFor(t, cfg, agent, rpcTestRun, wip))
 	return gotSpec, commands
 }
 

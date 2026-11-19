@@ -1781,9 +1781,25 @@ func TestHandOffOfALongTicketStillAsksOnceAndMoves(t *testing.T) {
 // one at a time. The second stays queued under its plain name rather than going back
 // to blocked, which is where a person would look and find nothing wrong with it.
 func TestHandedOnTicketsWaitBehindTheAgentsMax(t *testing.T) {
-	// A container that sits in its first request, so a claim is visible long enough
-	// to say the other ticket was held rather than started.
-	delayedDocker(t, 600*time.Millisecond)
+	// A container that sits in its first request, so a claim is visible long enough to
+	// say the other ticket was held rather than started. The hold is the whole life of
+	// the run - this socket is the only thing that ever ends it - so it is the number
+	// that says how long the test has to look, and it has two bounds.
+	//
+	// The lower one is the gap between the claim and the last look at the directories: a
+	// run that fails inside it has already moved its own ticket to blocked, and the
+	// ticket that was waiting is the one a later tick claims, so the assertions read
+	// backwards. That gap is two file stats and a glob, and on a loaded suite with -race
+	// it runs to seconds rather than hundreds of milliseconds, which is what six hundred
+	// used to be.
+	//
+	// The upper one is the last phase's ten seconds. The run only starts ending when its
+	// request fails - on the watch stopping, or on this socket hanging up if that comes
+	// first - and then it still spends up to three seconds on the container hand-back a
+	// finished run is allowed against a daemon that answers nothing (docker.cleanupWait).
+	// Five seconds plus those three is the largest round hold that leaves that window
+	// asserting something rather than being the test's timeout.
+	delayedDocker(t, 5*time.Second)
 	cfg, active, blocked := queuedCfg(t, map[string]AgentSpec{
 		"coder":  {Provider: "p", Model: "m", Max: 2, Next: map[string]string{"review": ""}},
 		"review": {Provider: "p", Model: "m", Max: 1},

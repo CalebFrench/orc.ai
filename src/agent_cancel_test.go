@@ -109,7 +109,8 @@ func startRunAgent(t *testing.T, cfg *OrcAiConfig, agent AgentSpec, wip string) 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runAgent(context.Background(), cfg, agent, rpcTestRun, newSubmissions(), wip)
+		runAgent(context.Background(), cfg, agent, rpcTestRun, newSubmissions(), wip,
+			planFor(t, cfg, agent, rpcTestRun, wip))
 	}()
 	return func() {
 		select {

@@ -20,7 +20,10 @@ import (
 
 // runContainer is how a run is started and waited on: one container, the
 // prompt command on stdin, the event stream out on stdout, the exit code at
-// the end. A test replaces it with a process that speaks pi's rpc protocol,
+// the end. The spec carries the id of the container the capacity reservation
+// made for this run, and that is the one it starts; see planRun.
+//
+// A test replaces it with a process that speaks pi's rpc protocol,
 // so a run can be driven without a docker daemon; the framing, the rendering
 // and the history all run the same either way.
 var runContainer = docker.RunContainer
@@ -30,6 +33,150 @@ var runContainer = docker.RunContainer
 // cancelled run will make. A test replaces it with the stop of whatever stands
 // in for the container.
 var stopRun = docker.StopRun
+
+// runPlan is what one run is going to be, worked out before the ticket is claimed:
+// the container's spec, the tree mounted at /work and the prompt that goes into it.
+//
+// It is a step of its own because of how the machine's capacity is taken: the slot
+// is a container, reserved with a docker create that has to happen before the claim
+// so that a task waiting for room stays a bare <id>.md file. Everything a create
+// needs - the mounts, the labels, the environment, the prompt the run will be
+// handed - is therefore settled while the task is still unclaimed, and the plan is
+// how it reaches the run.
+type runPlan struct {
+	spec       docker.ContainerSpec
+	workSource string
+	prompt     string
+
+	// giveBack hands the reserved slot back to the machine. The claim sets it when it
+	// has created this run's container, and runAgent defers it, because a run that
+	// gives up between that create and the start would otherwise leave a created
+	// container holding one of agent.max's slots for ever with nothing in the log
+	// pointing at it.
+	//
+	// Nil means nothing was reserved: a plan made by hand in a test, or one whose
+	// caller never got as far as the reservation.
+	giveBack func()
+}
+
+// planRun works that plan up, or says why there is none. Every agent gets the
+// task's worktree at /work - <git.worktreeDir>/<task id> on a branch named after it -
+// and workMode decides only whether that mount is writable.
+//
+// The prompt is rendered first, before git is asked for anything: a template the config
+// got wrong fails every ticket in the mailbox the same way, and finding that out should
+// cost the reading of a ticket rather than a worktree and a branch apiece. The tree and
+// the repository come next, since the spec wants both in hand along with the prompt.
+//
+// A ticket with two problems is reported for the one it hits first, so the order is worth
+// knowing: a ticket whose template will not render and whose project is missing stays bare
+// for as long as the config is broken, and goes to the blocked directory - where its own
+// defect belongs - once the template renders again.
+//
+// A plan that cannot be made is a run that must not start, and the reason goes
+// where a person will find it: git's reason for a worktree that cannot be cut, and
+// for a mount whose source is missing, the ticket goes back to the blocked
+// directory, the same handback the mailbox makes for a task that names no agent.
+// A prompt that will not render leaves the ticket where it is, as it always has:
+// the file is fine, the template is not, and the next tick will fail the same way until
+// somebody edits the config - which is why that reason goes through failures rather than
+// straight to the log.
+//
+// What a plan costs a ticket that never runs is worth writing down, since the plan is
+// made before the claim: a ticket that plans and then finds no machine to run on keeps
+// its bare name and its new worktree, and the branch was cut when the ticket was first
+// attempted rather than when a run of it began. That tree is the ticket's own and not
+// stale, so nothing should sweep it as left behind: worktreeFor picks it up on the next
+// attempt, and the run writes in the same tree it was planned for.
+//
+// It costs a docker create's worth of thinking and no io to the daemon: the worktree
+// is made here, on the host, and the reservation is the caller's to make or hand
+// back.
+func planRun(cfg *OrcAiConfig, agent AgentSpec, run, taskPath string, failures *planFailures) (runPlan, bool) {
+	exts := cfg.Mailbox.TaskExt
+	id := task.Stem(taskPath, exts)
+
+	// blocked is the handback a run that cannot be given its tree makes: the reason
+	// to the log, the ticket where a person looks for it.
+	blocked := func(err error) {
+		log.Printf("agent[%s]: %v", id, err)
+		if _, err := moveTask(taskPath, cfg.Mailbox.Blocked, exts); err != nil {
+			log.Printf("agent[%s]: %v", id, err)
+		}
+	}
+
+	prompt, err := renderPrompt(cfg, agent, taskPath)
+	if err != nil {
+		// The ticket stays where it is: nothing about the file is wrong, and a later tick
+		// may find a config that renders. failures keeps that retry from being a line per
+		// tick per ticket.
+		failures.say(id, err)
+		return runPlan{}, false
+	}
+
+	repo, workSource, err := workSourceFor(cfg, agent, id)
+	if err != nil {
+		blocked(err)
+		return runPlan{}, false
+	}
+
+	spec, err := containerSpec(cfg, agent, run, id, repo, workSource, prompt)
+	if err != nil {
+		// A mount that cannot be made is a run that does not start, like a worktree
+		// that cannot be cut.
+		blocked(err)
+		return runPlan{}, false
+	}
+	failures.forget(id) // this ticket plans again, so a reason that comes back is news
+	return runPlan{spec: spec, workSource: workSource, prompt: prompt}, true
+}
+
+// planFailures is the reason a ticket's plan could not be made, remembered per task.
+//
+// Two kinds of reason come through here. One sends the ticket to the blocked directory,
+// which takes it out of the queue, so it is said once because there is no second tick
+// that looks at that ticket again. The other leaves the ticket exactly where it is, and
+// a prompt template the config got wrong is the one of those: it will not render on the
+// next tick either, or the one after, and every ticket in the mailbox is asked in every
+// walk now that a ticket which cannot start does not stop the walk. Said every time, that
+// is a line per ticket per poll forever, for a condition only an edit to the config ends;
+// said once per task and reason it is one line naming each ticket that is stuck, and a
+// reason that changes is still news.
+//
+// Only the polling goroutine plans, so like waitLog it takes no lock.
+type planFailures struct {
+	said map[string]string // task id -> the reason last logged for it
+}
+
+func newPlanFailures() *planFailures {
+	return &planFailures{said: map[string]string{}}
+}
+
+// say is the reason a plan could not be made, once per task and reason: the first "no"
+// for this ticket names it, a repeat of the same reason says nothing new, and a reason
+// that is not the one already said for this ticket is worth reading again. A nil
+// planFailures logs every reason as it comes, which is what a caller that makes one plan
+// and does not poll wants.
+func (f *planFailures) say(id string, err error) {
+	if f == nil {
+		log.Printf("agent[%s]: %v", id, err)
+		return
+	}
+	if f.said[id] == err.Error() {
+		return
+	}
+	f.said[id] = err.Error()
+	log.Printf("agent[%s]: %v", id, err)
+}
+
+// forget drops a ticket's last reason, so a plan that works now and fails again later is
+// said again rather than swallowed as the one already in the log.
+func (f *planFailures) forget(id string) {
+	if f == nil {
+		return
+	}
+	delete(f.said, id)
+}
 
 // runAgent runs one container for the claimed task file taskPath, using the agent
 // named in its header. The prompt goes in over stdin as one rpc command,
@@ -44,48 +191,37 @@ var stopRun = docker.StopRun
 // the slot and the ticket are let go, and the history records the run with the
 // code the kill produced.
 //
-// What the container gets of the project is settled first, because a run that cannot
-// be given its tree must not start: every agent gets the task's worktree at /work -
-// <git.worktreeDir>/<task id> on a branch named after it - and workMode decides only
-// whether that mount is writable. When it cannot be made, git's reason goes to the log
-// and the ticket goes back to the blocked directory, the same handback the mailbox uses
-// for a task that names no agent, so a person can read why nothing ran.
+// What the run starts is plan, made by planRun before the ticket was claimed: the
+// machine's capacity is reserved with a docker create of this very container, so
+// its tree, its prompt and its spec are settled while the task is still a bare
+// file. Everything here is the running of a container already made - except that a
+// run which never gets that far hands the slot back, so a run that gives up on its
+// own log file does not park one of agent.max's containers on the machine.
 //
 // The run is the middle phase: the task arrived already frozen, stamped and
 // published as <id>.md.wip, and it leaves frozen again while the attempt is written
 // to it, so the only writing that happens in the open is an agent's single
 // submission.
-func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string, submissions *submissions, taskPath string) {
+func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string, submissions *submissions, taskPath string, plan runPlan) {
 	exts := cfg.Mailbox.TaskExt
 	id := task.Stem(taskPath, exts)
 	defer submissions.release(run)
 
-	repo, workSource, err := workSourceFor(cfg, agent, id)
-	if err != nil {
-		log.Printf("agent[%s]: %v", id, err)
-		if _, err := moveTask(taskPath, cfg.Mailbox.Blocked, exts); err != nil {
-			log.Printf("agent[%s]: %v", id, err)
+	// The reservation is this run's to hand back until its container is being run.
+	// Everything between here and that call is fallible - the prompt command, the run
+	// log's path, its directory, the file itself - and a run that gives up on any of it
+	// has to give back the slot its container is holding, since a created container
+	// counts against agent.max on every server on this machine for as long as it is
+	// there. runContainer's own cleanup takes the job over from the line below, and
+	// removes the container whatever the run does with it.
+	reachedContainer := false
+	defer func() {
+		if !reachedContainer && plan.giveBack != nil {
+			plan.giveBack()
 		}
-		return
-	}
+	}()
 
-	prompt, err := renderPrompt(cfg, agent, taskPath)
-	if err != nil {
-		log.Printf("agent[%s]: %v", id, err)
-		return
-	}
-
-	spec, err := containerSpec(cfg, agent, run, id, repo, workSource, prompt)
-	if err != nil {
-		// A mount that cannot be made is a run that does not start, like a worktree
-		// that cannot be cut: the reason goes to the log and the ticket goes back
-		// where a person will find it.
-		log.Printf("agent[%s]: %v", id, err)
-		if _, err := moveTask(taskPath, cfg.Mailbox.Blocked, exts); err != nil {
-			log.Printf("agent[%s]: %v", id, err)
-		}
-		return
-	}
+	spec := plan.spec
 
 	// The transport is rpc: pi is a long-lived client, and the run ends when the
 	// process exits, so the process has to be told to exit. The protocol's orderly
@@ -112,7 +248,7 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 
 	// One command goes now, on its own goroutine because a pipe write waits for the
 	// reader and the container is not attached until runContainer is called.
-	command, err := promptCommand(run, prompt)
+	command, err := promptCommand(run, plan.prompt)
 	if err != nil {
 		log.Printf("agent[%s]: %v", id, err)
 		return
@@ -255,8 +391,12 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 		}
 	}()
 
-	log.Printf("agent[%s]: /work from %s", id, workSource)
-	log.Printf("agent[%s]: running %s on a %d byte prompt (%s)", id, agent.Name, len(prompt), dest)
+	log.Printf("agent[%s]: /work from %s", id, plan.workSource)
+	log.Printf("agent[%s]: running %s on a %d byte prompt (%s)", id, agent.Name, len(plan.prompt), dest)
+	// From this line the container is runContainer's, cleanup included: the deferred
+	// hand-back above stands down, because a container whose run has begun is removed
+	// by the run that is ending, not twice over.
+	reachedContainer = true
 	start := time.Now()
 	code, err := runContainer(ctx, spec, pw, os.Stderr)
 	// The container is gone: the protocol's orderly shutdown goes now. A nudge
@@ -615,7 +755,7 @@ func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, repo, workSource,
 	// abandoned work - tell our containers from anyone else's without parsing our
 	// state.
 	labels := map[string]string{
-		docker.LabelManagedBy: "orc-ai",
+		docker.LabelManagedBy: docker.ManagedBy,
 		docker.LabelRun:       run,
 		docker.LabelTask:      id,
 		docker.LabelAgent:     agent.Name,

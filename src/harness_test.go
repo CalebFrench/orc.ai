@@ -63,6 +63,33 @@ func writeTask(t *testing.T, dir string, header task.Header, body string) string
 	return path
 }
 
+// planFor is the run plan a test hands runAgent, made the way the poll makes it before
+// it claims anything: the tree, the prompt and the container together. A test that
+// calls runAgent directly is testing the run, and a run takes a plan the way a claim
+// does; a test that wants the plan to fail calls planRun itself and says so.
+func planFor(t *testing.T, cfg *OrcAiConfig, agent AgentSpec, run, taskPath string) runPlan {
+	t.Helper()
+	plan, ok := planRun(cfg, agent, run, taskPath, nil)
+	if !ok {
+		t.Fatalf("no run plan for %s: the tree, the prompt or the container could not be made",
+			filepath.Base(taskPath))
+	}
+	return plan
+}
+
+// emptyMachine stands in for the docker daemon's capacity calls for a test that is not
+// testing capacity: the daemon answers, and it answers that none of our containers are
+// up - whatever this server's own runs make of that, since a test's container is a
+// fiction. Every fixture that runs the poll without a daemon has to install it, because
+// a count the daemon will not answer is a tick skipped and a ticket left bare, which is
+// what a machine that cannot be reached really means.
+func emptyMachine(t *testing.T) {
+	t.Helper()
+	m := newFakeMachine()
+	m.ignoreWhatItHolds = true
+	m.install(t)
+}
+
 // eventually is the suite's only deadline loop: it polls pred until timeout and
 // then fails the test naming what it waited for, changing nothing itself.
 func eventually(t *testing.T, timeout time.Duration, what string, pred func() bool) {

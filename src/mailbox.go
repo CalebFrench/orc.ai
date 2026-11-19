@@ -30,18 +30,25 @@ var errCrossDevice = syscall.EXDEV
 // claimed, mentioned or touched.
 //
 // The loop polls the directory every cfg.Mailbox.Poll, and only while some
-// agent has a slot free: with every slot taken it does nothing to any task -
+// agent has a slot free and the machine has room for one more container: with
+// every slot taken, or the machine at agent.max, it does nothing to any task -
 // no read, no agent resolved, no run id minted, no rename - and a queued task
 // is exactly the bare file it was before the mailbox started, with no run
 // stamp and no suffix. .wip means a container is working on a file, and a
 // task that is hoping for a slot is not worked on, so a queued task may not
-// wear that name.
+// wear that name. A machine at its limit is waited out at a slower rate, and a
+// docker that will not answer is not scanned against at all.
 //
-// A tick scans the directory, orders it, and takes the first queued task whose
-// agent has a slot free. The order is the order work starts: lowest priority
-// first - 1 is highest, 5 what a missing, zero or negative priority settles to
-// - then oldest mtime, then name, so a task that arrives late with a better
-// priority jumps the line instead of waiting it out. A file is eligible only
+// A tick scans the directory, orders it, and starts the first queued task whose
+// agent has a slot free, whose agent has room on the machine and whose depends-on
+// are done. A ticket it cannot start is left exactly where it is and the walk goes
+// on to the next: the reason one ticket did not start is usually that ticket's own
+// - a prompt template that will not render, a slot the daemon would not take for
+// that one task - and the ticket behind it is a different question. The order is
+// the order work starts: lowest priority first - 1 is highest, 5 what a missing,
+// zero or negative priority settles to - then oldest mtime, then name, so a task
+// that arrives late with a better priority jumps the line instead of waiting it
+// out. A file is eligible only
 // while its name is bare, its mtime is older than two intervals, and its
 // frontmatter parses: a save that is still landing is seen whole, not half,
 // and a file that will not parse is skipped rather than sorted in at a default
@@ -51,7 +58,9 @@ var errCrossDevice = syscall.EXDEV
 // run id and the .wip name appear at the moment the slot is taken and the run
 // is about to start, and nothing earlier: a task that never gets a slot never
 // gets a run id, and a shutdown that finds one still waiting leaves a bare
-// file behind, with no history entry to write.
+// file behind, with no history entry to write. A tick starts at most one run; the
+// tickets behind the one it picked are the next tick's, a mailbox.poll away, or a
+// capacityPoll away once the machine has no room at all.
 //
 // The pick and the claim are the same act, done by the one goroutine that
 // polls, and nothing else claims: a second server watching the same directory
@@ -85,13 +94,22 @@ var errCrossDevice = syscall.EXDEV
 // waits, bare, until a slot of its opens. The slots are counted gates rather
 // than buffered channels, which is what lets max reload: raising it wakes the
 // queue, lowering it stops new claims without disturbing a single run, and
-// both take effect at the next claim. agent.max is not enforced here: it
-// is the global limit another piece of work will build, and enforcing it
-// half-way, within one server, would serialise agents that were meant to run
-// side by side. Tasks naming an agent that isn't configured go back to the
-// blocked directory, under the name they arrived with - which includes an
-// agent a reload took away: its running run keeps its gate until it ends, and
-// nothing else may claim it.
+// both take effect at the next claim.
+//
+// Both limits are then counted again across the whole machine, because a server
+// cannot see what its neighbours started: agent.max caps our containers wherever
+// they came from, and agents.<name>.max caps that agent's containers rather than
+// this server's runs of it. Both are counted from the containers the docker daemon
+// reports - created ones included, since a created container is a slot somebody has
+// taken - and a slot is reserved by creating the run's own container under a lock
+// every server on this machine takes, before the ticket that needs it is claimed.
+// That is what capacity.go and agentslock.go are for, and a run waiting on room
+// waits bare, under the name it arrived with.
+//
+// Tasks naming an agent that isn't configured go back to the blocked
+// directory, under the name they arrived with - which includes an agent a
+// reload took away: its running run keeps its gate until it ends, and nothing
+// else may claim it.
 //
 // The loop runs on the config the holder publishes, taking one snapshot per
 // tick and one per claimed run, so a reload reaches the next tick and the next
@@ -99,7 +117,9 @@ var errCrossDevice = syscall.EXDEV
 // serveMailbox never stops the server.
 func serveMailbox(ctx context.Context, holder *configHolder, root string, submissions *submissions) {
 	gates := holder.gates()
+	caps := newCapacity()
 	waits := newWaitLog()
+	plans := newPlanFailures()
 
 	cfg := holder.current()
 	gates.applyLimits(cfg)
@@ -128,14 +148,16 @@ func serveMailbox(ctx context.Context, holder *configHolder, root string, submis
 		cfg := holder.current()
 
 		// The next wait is the length this config says, which is the other half of
-		// mailbox.poll being live.
+		// mailbox.poll being live - or the longer one the last tick earned, since a
+		// machine at agent.max and a docker that will not answer each lengthen it and
+		// nothing else touches it.
 		if !tick.Stop() {
 			select {
 			case <-tick.C:
 			default:
 			}
 		}
-		tick.Reset(pollInterval(cfg))
+		tick.Reset(caps.nextWait(pollInterval(cfg)))
 
 		// max is live the same way: the limits in force are the ones this snapshot
 		// carries, whether they arrived with a reload or with the process.
@@ -146,7 +168,20 @@ func serveMailbox(ctx context.Context, holder *configHolder, root string, submis
 		if !gates.anyFree(cfg) {
 			continue
 		}
-		nextTick(ctx, cfg, root, gates, submissions, waits)
+
+		// Then the machine's own cap, counted from the containers the daemon says are
+		// up. A docker that will not answer skips the tick rather than counting
+		// nothing: a scan cannot tell an empty machine from an unreachable one, and
+		// starting a run on a count it does not have is the failure that distinction
+		// exists to avoid.
+		if _, err := caps.beginScan(ctx); err != nil {
+			continue
+		}
+		if caps.machineFull(cfg) {
+			continue
+		}
+
+		nextTick(ctx, cfg, root, gates, submissions, waits, caps, plans)
 	}
 }
 
@@ -257,14 +292,34 @@ func settledPriority(p int) int {
 }
 
 // nextTick does one pass over the active directory: it walks the eligible
-// tasks in order and starts the first whose agent has a slot free and whose
-// depends-on are all finished, leaving the rest where they are. A task whose
-// agent is at its max is read to learn that, and touched for nothing else; a
-// task whose dependencies are not finished waits, bare and logged once per
-// change of the set it waits on; a task that cannot be resolved at all, or
-// that depends on itself or on a cycle, is refused, because nothing else will
-// ever decide it.
-func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGateSet, submissions *submissions, waits *waitLog) {
+// tasks in order and starts the first whose agent has a slot free, whose agent
+// has room on the machine and whose depends-on are all finished.
+//
+// A ticket it cannot start is left exactly where it is and the walk goes on to the
+// next one, because the answer that stopped it is usually this ticket's own: a plan
+// that could not be made, a create the daemon turned down for this task, a claim
+// that found the file gone. A queue does not stop behind any of those, and the
+// ticket behind is asked its own question in the same walk.
+//
+// Two answers end a walk. A run having started is the ordinary one - one run per
+// tick, as it has always been - and the machine having said no to anything it could
+// be asked for is the other: agent.max reached, its lock held by a server that would
+// not give it up, its containers not countable, or the same create refusal having been
+// heard twice from two different tickets. One answer stops the walk for a single
+// agent: its room being gone on the count that decides, which is what its next ticket
+// would be told as well, so asking again on its behalf would cost a lock, a count and
+// maybe a create to be told what is already known.
+//
+// A task whose agent is at its max is read to learn that and touched for nothing
+// else; a task whose dependencies are not finished waits, bare and logged once per
+// change of the set it waits on; a task that cannot be resolved at all, or that
+// depends on itself or on a cycle, is refused, because nothing else will ever
+// decide it.
+func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGateSet, submissions *submissions, waits *waitLog, caps *capacity, plans *planFailures) {
+	// noRoom is the agents this walk has already been told have no room, on an answer
+	// their next ticket would get too. Only the polling goroutine writes it, the way
+	// waitLog is its own.
+	noRoom := map[string]bool{}
 	for _, path := range eligibleTasks(root, cfg.Mailbox.TaskExt, cfg.Mailbox.Poll) {
 		agent, ok := taskAgent(cfg, path)
 		if !ok {
@@ -298,16 +353,65 @@ func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGa
 			continue
 		}
 
+		if noRoom[agent.Name] {
+			// This walk has already been told this agent has no room for another of its
+			// containers. Its next ticket would be asked the same question and get the same
+			// answer from the same count, and every asking costs the machine lock and a
+			// create the daemon would refuse. A create that was turned down is not this
+			// answer - it may well be that ticket's own - which is why it marks nothing
+			// here. The wait for the next walk is stretched by whichever of them it was.
+			continue
+		}
 		if !gates.free(agent.Name) {
 			// The agent is at its max - or has left the config, and has no gate to
 			// take: the task stays where it is, bare, and is looked at again when a
 			// later tick finds its agent free.
 			continue
 		}
-		claimAndStart(ctx, cfg, root, gates, submissions, path, agent)
-		return
+		if caps.agentFull(cfg, agent.Name) {
+			// The same limit, counted across the machine this gate cannot see: another
+			// server may hold this agent's last slot. A wait and not a failure, so the
+			// task keeps its bare name and its turn, and the capacity gate has said as
+			// much in the log with the count behind it.
+			continue
+		}
+		switch claimAndStart(ctx, cfg, root, gates, submissions, path, agent, caps, plans) {
+		case claimStarted, claimTickOver:
+			return
+		case claimAgentWaits:
+			noRoom[agent.Name] = true
+		case claimLookOn:
+			// The reason was this ticket's own and says nothing about the ones behind
+			// it, and the ticket is still a bare file with its turn in a later walk.
+		}
 	}
 }
+
+// claimResult is what one attempt at one ticket leaves the walk with, and it exists
+// because the walk has to know how far to go. A yes or no would make every failure at
+// the head of the queue the whole mailbox's: the ticket that could not start stayed
+// bare, in first position, and nothing behind it was ever looked at.
+type claimResult int
+
+const (
+	// claimStarted: the ticket is a .wip name and its run is going. One run per tick.
+	claimStarted claimResult = iota
+
+	// claimLookOn: no run, for a reason that belongs to this ticket - a plan that could
+	// not be made, a create the daemon turned down for the first time in this walk, a
+	// claim that found the file gone. The tickets behind it are somebody else's question.
+	claimLookOn
+
+	// claimAgentWaits: this agent has no room for another of its containers, on the
+	// count that decides. Its next ticket would be told the same; another agent's might
+	// not be.
+	claimAgentWaits
+
+	// claimTickOver: the machine said no to anything this walk could ask it - it is at
+	// agent.max, its lock is held and nobody gave it up, its containers could not be
+	// counted, or no run id could be minted at all.
+	claimTickOver
+)
 
 // mailboxDirs is where a depends-on reference can point: the whole mailbox,
 // active, blocked and complete. A reference is resolved the same way in every
@@ -550,16 +654,29 @@ func (w *waitLog) forget(path string) {
 }
 
 // claimAndStart does the rest of the job for one task whose agent has a slot
-// free: take the slot, mint a run id, freeze, publish as in flight, and start
+// free: take the slot, mint a run id, work out what the run will be, take the
+// machine's room for it, freeze, publish as in flight, and start
 // the run. Everything up to the publish is the claim, and it happens on the
 // polling goroutine, where it cannot race itself: from the moment the file is
 // a .wip name, the run owns it, and the bare name nothing is queued under is
 // gone.
 //
+// The machine's room is taken before the claim and handed back if the claim then
+// fails, which is the only order that works: the reservation is the run's own
+// container, created under the machine lock, so a create that fails - or an agent
+// whose slots a neighbouring server filled in the meantime - leaves a bare ticket
+// behind rather than a .wip nothing is running. A claim that succeeds hands the
+// reservation to the run, which is what hands it back if it gives up before the
+// container is started; see runPlan.giveBack.
+//
 // The cfg the claim hands the run is the tick's snapshot of the config, and the
 // run keeps it to the end: a prompt, a model or a timeout a reload changes while
 // the run is up belongs to the runs that start after it, not to this one.
-func claimAndStart(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGateSet, submissions *submissions, path string, agent AgentSpec) {
+//
+// It answers a claimResult, which is how the walk knows whether to go on: every way
+// this can fail leaves the ticket exactly as it found it, bare and first in the order,
+// and a walk that stopped at the first of them would never reach the tickets behind it.
+func claimAndStart(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGateSet, submissions *submissions, path string, agent AgentSpec, caps *capacity, plans *planFailures) claimResult {
 	// The slot comes before the mint, because the run id and the .wip name
 	// belong to a run that is about to happen: a task that never gets a slot
 	// never gets a run id, and stays a bare file. The slot was found free a
@@ -570,24 +687,69 @@ func claimAndStart(ctx context.Context, cfg *OrcAiConfig, root string, gates *ag
 	if !ok {
 		// The limit moved or the agent left the config between the check and the
 		// take. The file is left bare, and a later tick, or a restart's backlog,
-		// picks it up again.
-		return
+		// picks it up again. The agent is the one with no slot, so it is the agent the
+		// rest of this walk stops asking for.
+		return claimAgentWaits
 	}
 
 	run, err := task.NewRunID()
 	if err != nil {
+		// A run id is minted for every claim there is, so a mint that fails is not this
+		// ticket's bad luck - nothing can be claimed this tick, and asking for the next
+		// id costs the same line for the same reason.
 		log.Printf("mailbox: %v", err)
 		release()
-		return
+		return claimTickOver
 	}
+
+	// What the run is going to be - its tree, its prompt, its container - settled
+	// before anything is claimed, because a ticket that cannot be given those must not
+	// be claimed in order to find that out, and a slot reserved for it costs the
+	// machine a container. planRun logs the reason and, for the ones that need it,
+	// sends the ticket to the blocked directory.
+	plan, ok := planRun(cfg, agent, run, path, plans)
+	if !ok {
+		// planRun said why, and sent the ticket to the blocked directory if that is what
+		// the reason called for. Either way the reason is this task's and the walk goes
+		// on: a ticket that plans fine behind it is not held by it.
+		release()
+		return claimLookOn
+	}
+
+	// The machine's room, taken by creating this run's container. The tick's count is
+	// stale by now; the one taken under the lock is the one that decides.
+	reserved, where := caps.reserve(ctx, cfg, agent, task.Stem(path, cfg.Mailbox.TaskExt), plan.spec)
+	if where != roomTaken {
+		// Full, or a lock nobody gave up, or a create that failed: reserve said which,
+		// and the ticket is still a bare file with its turn in a later tick. Room for
+		// this agent is its answer and the walk stops asking on its behalf; the machine
+		// having no room, or not being askable at all, is the walk's answer too.
+		release()
+		if where == roomLookOn {
+			return claimLookOn
+		}
+		if where == roomAgentFull {
+			return claimAgentWaits
+		}
+		return claimTickOver
+	}
+	plan.spec.ContainerID = reserved
+	// From here the reservation belongs to the run, and the run is responsible for
+	// handing it back if it never gets as far as starting that container. The two
+	// failures below are the claim's own, made before the run exists, so they hand the
+	// slot back themselves.
+	plan.giveBack = func() { caps.releaseReservation(reserved) }
 
 	frozen, err := freeze(path, root, run, cfg.Mailbox.TaskExt)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			log.Printf("mailbox: %v", err)
 		}
-		release() // gone before the slot came
-		return
+		release()                         // gone before the slot came
+		caps.releaseReservation(reserved) // and the container holding its room goes too
+		// Mostly another server winning the same rename, whose ticket is gone from this
+		// directory and whose agent may well have room for more. Go on.
+		return claimLookOn
 	}
 
 	// The file keeps the extension it arrived with: renaming a .task into a
@@ -596,7 +758,8 @@ func claimAndStart(ctx context.Context, cfg *OrcAiConfig, root string, gates *ag
 	if err != nil {
 		log.Printf("mailbox: %v", err)
 		release()
-		return
+		caps.releaseReservation(reserved)
+		return claimLookOn
 	}
 	log.Printf("mailbox: claimed %s", claimed)
 
@@ -605,8 +768,9 @@ func claimAndStart(ctx context.Context, cfg *OrcAiConfig, root string, gates *ag
 	// start in the same moment.
 	go func() {
 		defer release()
-		runAgent(ctx, cfg, agent, run, submissions, claimed)
+		runAgent(ctx, cfg, agent, run, submissions, claimed, plan)
 	}()
+	return claimStarted
 }
 
 // taskForRun is the file a run belongs to, and its header, which is where the

@@ -174,19 +174,29 @@ func serve(cfgPath string) {
 	// file at all is left where it landed.
 	go serveMailbox(ctx, holder, cfg.Mailbox.Active, submissions)
 
-	log.Printf("Polling %s every %s (max runs at once per agent: %s)",
-		cfg.Mailbox.Active, cfg.Mailbox.Poll, agentSlots(cfg))
+	log.Printf("Polling %s every %s (max runs at once per agent: %s; %s)",
+		cfg.Mailbox.Active, cfg.Mailbox.Poll, agentSlots(cfg), machineCapWord(cfg))
 
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
 }
 
+// machineCapWord is agent.max for the startup line: the number when the machine has one,
+// and the words for its not having one. A bare 0 would be read as nothing being allowed
+// to run, which is the opposite of what no cap means.
+func machineCapWord(cfg *OrcAiConfig) string {
+	if max := machineMax(cfg); max > 0 {
+		return fmt.Sprintf("agent.max %d across the machine", max)
+	}
+	return "no agent.max, so no machine-wide cap"
+}
+
 // agentSlots is the startup log's one statement of concurrency: what each agent
 // may run at once, spelled from the config the process started on. These are the
 // per-agent limits, agents.<name>.max, which the gates enforce and a reload can move;
-// agent.max, the intended global limit, is deliberately left out - it is not enforced,
-// so saying it would be advertising a limit the server does not keep.
+// the machine's own agent.max rides along in the line that calls this, since it is
+// counted from the containers rather than from any one server's gates.
 func agentSlots(cfg *OrcAiConfig) string {
 	if len(cfg.Agents) == 0 {
 		return "none configured"

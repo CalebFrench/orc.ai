@@ -480,6 +480,10 @@ func queuedCfg(t *testing.T, agents map[string]AgentSpec) (cfg *OrcAiConfig, act
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
 	}
+	// The machine lock lives under the config directory, so a test names one of its
+	// own: no test takes the lock the servers on this machine take, and a test that
+	// wants two servers sharing one lock sets it once for both of them.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	repo := t.TempDir()
 	gitRepo(t, repo)
 
@@ -490,6 +494,11 @@ func queuedCfg(t *testing.T, agents map[string]AgentSpec) (cfg *OrcAiConfig, act
 	cfg.Mailbox.TaskExt = []string{".md"}
 	cfg.Mailbox.Poll = 10 * time.Millisecond
 	cfg.Agents = agents
+	// The poll asks the machine how full it is on every tick it could start on, and a
+	// machine that will not answer is a tick skipped. These tests are about the gate and
+	// the ticket, so the machine answers "nothing of ours is up" and the gate alone is
+	// the limit. A test that wants the machine's answer makes one with newFakeMachine.
+	emptyMachine(t)
 	return cfg, mb.Mailbox.Active, mb.Mailbox.Blocked
 }
 

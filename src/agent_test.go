@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"log"
 	"os"
@@ -169,7 +168,11 @@ func TestRunAgentSendsAnUntreeableTaskBack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	runAgent(context.Background(), cfg, agent, run, newSubmissions(), wip)
+	// Planning is where a tree is asked for now, so this is where a ticket with no
+	// repository behind it stops - before a slot, before the claim is leaned on.
+	if _, ok := planRun(cfg, agent, run, wip, nil); ok {
+		t.Errorf("a task whose branch has no repository was planned anyway")
+	}
 
 	if _, err := os.Stat(wip); !os.IsNotExist(err) {
 		t.Errorf("%s is still in the active mailbox, want it moved out", wip)
@@ -194,7 +197,7 @@ func TestRunAgentSendsAnUntreeableTaskBack(t *testing.T) {
 // nobody chose. Now the run stops on the id: the ticket is back in blocked with a
 // line a person can act on, nothing above the worktrees root was made or changed,
 // and no branch was attempted.
-func TestRunAgentRefusesAHandDroppedIDThatIsNoBranch(t *testing.T) {
+func TestAHandDroppedIDThatIsNoBranchIsRefusedBeforeTheClaim(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
 	}
@@ -245,7 +248,12 @@ func TestRunAgentRefusesAHandDroppedIDThatIsNoBranch(t *testing.T) {
 	log.SetOutput(&out)
 	t.Cleanup(func() { log.SetOutput(oldLog) })
 
-	runAgent(context.Background(), cfg, agent, run, newSubmissions(), hand)
+	// The plan is what fails now, before the ticket is claimed and before any slot is
+	// asked for - which is the point of planning a run instead of starting one and
+	// finding out partway.
+	if _, ok := planRun(cfg, agent, run, hand, nil); ok {
+		t.Errorf("a task whose id walks out of the worktrees root was planned anyway")
+	}
 
 	// The line a person reads, naming the id and the reason rather than only the
 	// fact that nothing ran.
@@ -868,5 +876,56 @@ func TestGitEnvWorksInAWorktree(t *testing.T) {
 	}
 	if b, err := git(repo, "rev-parse", "refs/heads/"+other); err != nil || b != otherGit("rev-parse", "HEAD") {
 		t.Errorf("branch %s = %q (%v), want the other worktree's HEAD, moved by nothing", other, b, err)
+	}
+}
+
+// TestAPlanReasonIsSaidOncePerTicketAndReason is planFailures on its own: the reason a
+// ticket could not be planned is said once for that ticket, once more when it changes, and
+// once for each other ticket the same reason stops - which is the pair of things a "last
+// reason said" cannot both do.
+func TestAPlanReasonIsSaidOncePerTicketAndReason(t *testing.T) {
+	out := watchLog(t)
+	f := newPlanFailures()
+	const head, other = "plan-head-1a4b3c4d", "plan-other-2b5c4d5e"
+	boom := fmt.Errorf("agent.promptTemplate: no such field")
+
+	f.say(head, boom)
+	f.say(head, boom)
+	if got := linesWith(out, "agent.promptTemplate"); len(got) != 1 {
+		t.Fatalf("one reason for one ticket was said %d times, want once:\n%s", len(got), out.String())
+	}
+
+	// The same reason stopping a second ticket is a line of its own: the condition is one
+	// thing, the tickets it costs are several.
+	f.say(other, boom)
+	if got := linesWith(out, "agent.promptTemplate"); len(got) != 2 {
+		t.Errorf("lines = %d after a second ticket hit the same reason, want two:\n%s", len(got), out.String())
+	}
+
+	// A reason that changes is news about the ticket it changed for.
+	f.say(head, fmt.Errorf("agent.promptTemplate: a different breakage"))
+	if got := linesWith(out, head); len(got) != 2 {
+		t.Errorf("lines naming %s = %d, want its two reasons:\n%s", head, len(got), out.String())
+	}
+
+	// Forgetting is what a plan that works does, so a breakage that comes back later is
+	// said again rather than swallowed as the one already in the log.
+	f.forget(head)
+	f.say(head, fmt.Errorf("agent.promptTemplate: a different breakage"))
+	if got := linesWith(out, head); len(got) != 3 {
+		t.Errorf("lines naming %s after it was forgotten = %d, want three:\n%s", head, len(got), out.String())
+	}
+
+	// A reporter that is not there says every reason as it comes, which is what a caller
+	// that makes one plan and does not poll wants.
+	var none *planFailures
+	none.say("plan-once-3c6d5e6f", boom)
+	if got := linesWith(out, "plan-once-3c6d5e6f"); len(got) != 1 {
+		t.Errorf("a one-shot plan's reason was said %d times, want once:\n%s", len(got), out.String())
+	}
+	none.say("plan-once-3c6d5e6f", boom)
+	if got := linesWith(out, "plan-once-3c6d5e6f"); len(got) != 2 {
+		t.Errorf("a one-shot plan said nothing the second time round, where every reason is news:\n%s",
+			out.String())
 	}
 }

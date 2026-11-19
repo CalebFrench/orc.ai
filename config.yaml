@@ -11,8 +11,12 @@
 
 agent:
   # The machine's cap on our containers, across agents and across servers, counted from
-  # their labels. Nothing enforces it yet (global-agent-limit); four is what the agents
-  # below can already add up to.
+  # their labels: a slot is taken by creating the run's own container under a lock every
+  # server on the machine waits behind, and a full machine leaves its tickets bare in
+  # active/. Four is what the agents below can already add up to, and the default: one
+  # would serialise the machine for every project that said nothing. The count is shared
+  # and the number is not, so a project that raises it is obeyed by its own servers only,
+  # and 0 means that project asks for no machine cap at all.
   max: 4
   logDir: ./logs
   # pi's record types in the run log. Off makes a log readable.

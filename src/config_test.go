@@ -71,7 +71,7 @@ func TestConfigLayers(t *testing.T) {
 server:
   port: 9000
 agent:
-  max: 4
+  max: 3
   preamble: from the machine
 agents:
   planner:
@@ -102,7 +102,9 @@ agents:
 	if cfg.Docker.Image != "local-image" {
 		t.Errorf("docker.image = %q, want it from %s", cfg.Docker.Image, local)
 	}
-	if cfg.Agent.Max != 4 || cfg.Agent.Preamble != "from the machine" {
+	// 3, and not the built-in 4: a machine layer that set the same number the defaults
+	// would have set proves nothing about which of the two the value came from.
+	if cfg.Agent.Max != 3 || cfg.Agent.Preamble != "from the machine" {
 		t.Errorf("agent = %+v, want the machine's max and preamble", cfg.Agent)
 	}
 
@@ -206,7 +208,11 @@ func TestBothFilesAreOptional(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	if cfg.Server.Port != 8765 || cfg.Docker.Image != "orc-ai" || cfg.Agent.Max != 1 {
+	// agent.max defaults to 4 and not to 1, because the number is machine-wide: a
+	// machine where two projects both said nothing would run one container in total,
+	// with each server waiting on the other's. See TestTheDefaultMachineCapDoesNot
+	// SerialiseTheMachine for what the number means to a poll.
+	if cfg.Server.Port != 8765 || cfg.Docker.Image != "orc-ai" || cfg.Agent.Max != 4 {
 		t.Errorf("cfg = %+v, want the built-in defaults", cfg)
 	}
 	// The preamble is a default like the rest: agents get told where they are and
@@ -224,6 +230,34 @@ func TestBothFilesAreOptional(t *testing.T) {
 	}
 	if cfg.Server.Port != 8765 {
 		t.Errorf("server.port = %d, want the default", cfg.Server.Port)
+	}
+}
+
+// The machine cap is counted across every server on this machine, which is what makes
+// the default worth a test of its own: a project whose config omits agent.max is now
+// obeying a number its neighbours chose too, so a default of one would have it run a
+// single container in the whole machine and wait on containers it did not start while it
+// did. Below one means no cap, which is the reading a config that defaulted nothing can
+// mean, and the reading machineMax already gives.
+func TestTheDefaultMachineCapDoesNotSerialiseTheMachine(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Chdir(t.TempDir())
+
+	cfg, err := loadConfig("")
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if got := machineMax(cfg); got < 2 {
+		t.Errorf("machineMax with no config at all = %d, want room for more than one container on the machine", got)
+	}
+
+	writeLocal(t, "agent:\n  max: 0\n")
+	cfg, err = loadConfig("")
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if got := machineMax(cfg); got != 0 {
+		t.Errorf("machineMax of agent.max 0 = %d, want 0, which is no cap rather than nothing allowed", got)
 	}
 }
 

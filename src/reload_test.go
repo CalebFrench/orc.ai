@@ -71,6 +71,7 @@ func reloadFixturePollFor(t *testing.T, agents, poll string) *reloadFixture {
 		t.Skip("git is not installed")
 	}
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // the machine's own layer sets nothing
+	emptyMachine(t)                          // these tests move the config, not the machine
 
 	_, active, blocked, complete := newMailbox(t)
 	f := &reloadFixture{

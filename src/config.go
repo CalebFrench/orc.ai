@@ -43,6 +43,12 @@ type AgentSpec struct {
 	// reload that raises it can let a queued ticket start on that tick and one that
 	// lowers it stops new claims while the runs already going finish. The limit is a
 	// count rather than a channel's capacity for exactly this reason; see agentGate.
+	//
+	// It is counted from this agent's containers on the whole machine, so what another
+	// server is running for the same agent is off this number too; see capacity.go.
+	// Unlike agent.max, which reads zero or less as "no cap", this one is floored at 1
+	// when the config is loaded: zero here means one run of this agent, not an
+	// unlimited number of them.
 	Max int `yaml:"max"`
 
 	// Nudges is how many times a run that stops without calling SubmitResults is told
@@ -271,14 +277,23 @@ type AgentSettings struct {
 	// record lines on for the next run, and off again, without a restart.
 	ShowEvents bool `yaml:"showEvents"`
 
-	// Max is the intended global limit on concurrent runs across all agents. It is
-	// still parsed and defaulted, but nothing enforces it yet: a limit counted by
-	// container label has to span servers, and that is the work that will build it
-	// (global-agent-limit). Until then it has no effect, and the only thing in force
-	// is each agent's own agents.<name>.max - which is live, and enforced.
+	// Max is the machine's limit on our containers at once, across agents and across
+	// the servers running them: the one cap that has to be counted from somewhere
+	// other than this process, which is why it is counted from the containers the
+	// docker daemon reports by their labels and reserved under a lock every server on
+	// the machine takes. See capacity.go.
 	//
-	// reload: nothing reads it yet, so a reload has nothing to apply; whatever
-	// enforces it later will read it the same way.
+	// It defaults to 4, which is deliberately not 1: the number is machine-wide now, so
+	// a default of one would mean every project whose config omits agent.max running a
+	// single container in the whole machine, and refusing to start anything at all while
+	// some other project's container happens to be up. Zero or less means no cap - the
+	// reading a config that defaulted nothing has to mean - and a project may still raise
+	// the number above its neighbours', which is what layering costs and this repo's own
+	// config.yaml spells out.
+	//
+	// reload: read on every tick, alongside each agent's own agents.<name>.max, so a
+	// reload that raises it can let a queued ticket start on the next tick and one
+	// that lowers it stops new claims while the runs already going finish.
 	Max int `yaml:"max"`
 
 	// Instance is the agent running the task a prompt is being built for. It
@@ -663,7 +678,10 @@ func loadConfig(path string) (*OrcAiConfig, error) {
 	cfg.Docker.WorkDir = "."
 	cfg.Docker.AgentDir = "./orc-agent"
 	cfg.Agent.ShowThinking = true
-	cfg.Agent.Max = 1
+	// 4 rather than 1: agent.max is counted across every server on the machine, so a
+	// default of one would serialise a machine whose configs said nothing, and leave one
+	// project waiting on another project's container. See AgentSettings.Max.
+	cfg.Agent.Max = 4
 	cfg.Agent.Preamble = defaultPreamble
 	cfg.Agent.PromptTemplate = defaultPromptTemplate
 	cfg.Agent.SubmitInstructions = defaultSubmitInstructions

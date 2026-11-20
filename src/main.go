@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -19,7 +21,7 @@ import (
 const usage = `orc.ai - an MCP server driving a pi agent in a container
 
 Usage:
-  orc.ai [flags]              serve the MCP server (default)
+  orc.ai serve [flags]        serve the MCP server
   orc.ai task new <name>      create a task draft
   orc.ai task send <ref> <who> hand a task to an agent
   orc.ai task cancel <ref>    stop the run for a task
@@ -43,47 +45,67 @@ func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
-// run is the dispatch of one command line: the leading word is the subcommand
-// - serving (the default, no subcommand), the file-level task commands, the
-// approve and the watch - and it returns the exit code the line ended with,
-// so a test can run it end to end the way a shell would, and assert the exit
-// status, without ending the test process. main is the one line that makes it
-// an exit.
+// run is the dispatch of one command line: the leading word is the subcommand -
+// serving, the file-level task commands, the approve and the watch - and the
+// words behind it are that command's own flags, which flag.Parse reads once the
+// word is stripped. It returns the exit code the line ended with, so a test can
+// run it end to end the way a shell would, and assert the exit status, without
+// ending the test process. main is the one line that makes it an exit.
+//
+// A server is started only by a line that says `serve`. A line that names no
+// command - nothing at all, or flags with nothing behind them - answers with the
+// help and ends 0; a line that cannot be read as a command line ends 2, the code
+// an unknown command ends with. Flags belong after their command word:
+// flag.Parse stops at the first non-flag word, so `orc.ai -config x serve` is not
+// a way of spelling `orc.ai serve -config x`, and it is refused rather than read.
 func run(args []string) int {
-	// A leading non-flag word is the subcommand; flags may come before or after
-	// it, so strip the subcommand first and let flag.Parse handle the rest.
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		cmd, rest := args[0], args[1:]
-		switch cmd {
-		case "help":
-			fmt.Print(usage)
-			return 0
-		case "serve":
-			args = rest
-		case "task":
-			runTask(rest)
-			return 0
-		case "approve":
-			return runApprove(rest)
-		case "complete":
-			runComplete(rest)
-			return 0
-		case "watch":
-			watchCommand(rest)
-			return 0
-		case "status":
-			runStatus(rest)
-			return 0
-		default:
-			fmt.Fprintf(os.Stderr, "orc.ai: unknown command %q\n\n", cmd)
-			fmt.Fprint(os.Stderr, usage)
-			return 2
-		}
+	// Silence is not a request to serve. It is a person at a terminal finding out
+	// what the program does, and the answer is the help below, with one line on
+	// stderr saying what the run found. That is decided before the flag set
+	// exists, so a line with no command word in it reads no config, binds no port
+	// and never reaches the mailbox.
+	if len(args) == 0 {
+		return noCommandWasGiven()
+	}
+	// A line that opens with a flag names no command either, but the words behind
+	// that flag get a say: one of them may be a command in the wrong place, or the
+	// flag may not be one this program has, and neither is a person asking what the
+	// program does.
+	if strings.HasPrefix(args[0], "-") {
+		return flagsBeforeACommand(args)
 	}
 
-	fs := flag.NewFlagSet("orc.ai", flag.ExitOnError)
-	cfgPath := fs.String("config", "", "config file")
-	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	// The leading non-flag word is the subcommand; strip it and let flag.Parse
+	// handle the rest of the line.
+	switch cmd, rest := args[0], args[1:]; cmd {
+	case "help":
+		fmt.Print(usage)
+		return 0
+	case "serve":
+		// The one command that falls through, and so the only way to the server.
+		args = rest
+	case "task":
+		runTask(rest)
+		return 0
+	case "approve":
+		return runApprove(rest)
+	case "complete":
+		runComplete(rest)
+		return 0
+	case "watch":
+		watchCommand(rest)
+		return 0
+	case "status":
+		runStatus(rest)
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "orc.ai: unknown command %q\n\n", cmd)
+		fmt.Fprint(os.Stderr, usage)
+		return 2
+	}
+
+	// The server's own flags, and the server. Reached by `serve` alone.
+	fs, cfgPath := serveFlagSet(os.Stderr, flag.ExitOnError)
 	fs.Parse(args)
 	if fs.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "orc.ai: unexpected argument %q\n\n", fs.Arg(0))
@@ -93,6 +115,74 @@ func run(args []string) int {
 
 	serve(*cfgPath)
 	return 0
+}
+
+// serveFlagSet is the flag set a server's command line is read with: one flag,
+// -config, and the usage that answers its help and follows its refusals. It is
+// built in one place because two places read a line with it and they want
+// different handling: the `serve` path above, where a refusal is the flag
+// package's own words on stderr and its ExitOnError is what ends the process;
+// and flagsBeforeACommand below, which only wants to know whether the words up to
+// the first non-flag one are real flags, and so takes a buffer for the output and
+// ContinueOnError, to keep the exit in that function and the words its own.
+func serveFlagSet(out io.Writer, handling flag.ErrorHandling) (*flag.FlagSet, *string) {
+	fs := flag.NewFlagSet("orc.ai", handling)
+	cfgPath := fs.String("config", "", "config file")
+	fs.SetOutput(out)
+	fs.Usage = func() { fmt.Fprint(out, usage) }
+	return fs, cfgPath
+}
+
+// noCommandWasGiven is the answer to a line that named nothing: one short line on
+// stderr saying what the run found, then exactly what `orc.ai help` prints, on
+// stdout, ending 0 - the code of a run that did what the line asked, which for
+// "what does this program do?" is the help itself.
+func noCommandWasGiven() int {
+	fmt.Fprintln(os.Stderr, "orc.ai: no command given")
+	fmt.Print(usage)
+	return 0
+}
+
+// flagsBeforeACommand answers the line that opens with a flag, which is three
+// different lines asking three different questions.
+//
+// Flags all the way down name no command, and get what the bare run gets; so does
+// -h, which is the same question asked out loud, and whose answer the flag
+// package would otherwise print on stderr and exit the process for.
+//
+// A word behind the flags that is not a flag is a command put in the wrong place:
+// `orc.ai -config x serve`. This dispatch does not read such a line - the command
+// comes first, because flag.Parse stops at it - and it must not end 0, because
+// whatever retried on the status could not tell it from a server that came up and
+// then exited. It is a line that started nothing, and ends like one.
+//
+// A flag this program does not have, and one that lost its value, are a broken
+// line rather than a person asking, so they keep the refusal the flag package
+// makes of them, word for word, with the usage, at 2.
+//
+// None of the three loads a config, binds a port or reads the mailbox. The parse
+// is of a set whose output is a buffer, so what the flag package says reaches the
+// terminal only as this function passes it on.
+func flagsBeforeACommand(args []string) int {
+	var refused bytes.Buffer
+	fs, _ := serveFlagSet(&refused, flag.ContinueOnError)
+	err := fs.Parse(args)
+
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+		return noCommandWasGiven()
+	case err != nil:
+		// The flag package's message and the usage, which it wrote to the buffer
+		// on its way to returning the error.
+		fmt.Fprint(os.Stderr, refused.String())
+		return 2
+	case fs.NArg() > 0:
+		fmt.Fprintf(os.Stderr, "orc.ai: %q is not a flag, and the command comes before its flags\n\n", fs.Arg(0))
+		fmt.Fprint(os.Stderr, usage)
+		return 2
+	default:
+		return noCommandWasGiven()
+	}
 }
 
 // serve runs the MCP server as the main loop, with the mailbox feeding agent

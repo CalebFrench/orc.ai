@@ -694,6 +694,40 @@ func TestReloadListsThePathsThatChanged(t *testing.T) {
 	}
 }
 
+// A mount list is a struct that carries a setting rather than two of them: its entries
+// and the merge tag they arrived under, which is a config's `docker.mounts` and nothing
+// a person reads as `docker.mounts.entries`. The diff says one path per list, the way a
+// list has always been one path, and it is the entries that decide it.
+func TestConfigDiffNamesAMountListAsOneSetting(t *testing.T) {
+	live := &OrcAiConfig{Agents: map[string]AgentSpec{
+		"coder": {Provider: "p", Model: "m", Mounts: mountListOf(Mount{Source: "/one", Target: "/one"})},
+	}}
+	live.Docker.Mounts = mountListOf(Mount{Type: mountTypeTmpfs, Target: "/tmp/one"})
+
+	next := &OrcAiConfig{Agents: map[string]AgentSpec{
+		"coder": {Provider: "p", Model: "m", Mounts: mountListOf(Mount{Source: "/two", Target: "/one"})},
+	}}
+	next.Docker.Mounts = mountListOf(Mount{Type: mountTypeTmpfs, Target: "/tmp/two"})
+
+	want := []string{"agents.coder.mounts", "docker.mounts"}
+	if got := configDiff(live, next); !slices.Equal(got, want) {
+		t.Errorf("changed = %v, want %v", got, want)
+	}
+
+	// Of the two halves, only the entries are the setting. The merge kind is how the
+	// layer wrote the list, and it stays on the loaded one, so comparing the whole
+	// struct would have a person who deleted !override and changed nothing else be
+	// told their mounts reloaded.
+	untagged := *live
+	untagged.Agents = map[string]AgentSpec{
+		"coder": {Provider: "p", Model: "m", Mounts: mountListOf(Mount{Source: "/one", Target: "/one"})},
+	}
+	untagged.Docker.Mounts = MountList{Merge: MergeOverride, Entries: live.Docker.Mounts.Entries}
+	if got := configDiff(live, &untagged); len(got) != 0 {
+		t.Errorf("changed = %v, want nothing: the same entries under another tag are the same mounts", got)
+	}
+}
+
 // TestReloadOfNothingChangedSaysSo keeps an empty answer distinguishable from a failed
 // one: it reloaded, and there was nothing to report.
 func TestReloadOfNothingChangedSaysSo(t *testing.T) {

@@ -297,7 +297,7 @@ func TestRelativeMountSourcesLiveInTheRunTree(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 
 	cfg := &OrcAiConfig{}
-	cfg.Docker.Mounts = []Mount{{Source: "./docs", Target: "/docs"}}
+	cfg.Docker.Mounts = mountListOf(Mount{Source: "./docs", Target: "/docs"})
 
 	one := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(one, "docs"), 0o755); err != nil {
@@ -340,7 +340,7 @@ func TestRelativeMountSourcesLiveInTheRunTree(t *testing.T) {
 	}
 
 	// Not in the tree: the run does not start, and the error says which source.
-	cfg.Docker.Mounts = []Mount{{Source: "./nowhere", Target: "/nowhere"}}
+	cfg.Docker.Mounts = mountListOf(Mount{Source: "./nowhere", Target: "/nowhere"})
 	if _, err := mountsFor(cfg, agent, one); err == nil {
 		t.Fatal("mountsFor with a source missing from the tree = nil, want an error")
 	} else if !strings.Contains(err.Error(), "./nowhere") {
@@ -390,7 +390,7 @@ func TestMountsFor(t *testing.T) {
 			agent: AgentSpec{
 				Name:     "coder",
 				WorkMode: WorkModeReadWrite,
-				Mounts:   []Mount{{Type: mountTypeTmpfs, Target: "/tmp/.pi/agent"}},
+				Mounts:   mountListOf(Mount{Type: mountTypeTmpfs, Target: "/tmp/.pi/agent"}),
 			},
 			source: "/worktree",
 			want: map[string]mounted{
@@ -432,7 +432,7 @@ func TestMountsFor(t *testing.T) {
 			agent: AgentSpec{
 				Name:     "coder",
 				WorkMode: WorkModeReadOnly,
-				Mounts:   []Mount{{Source: "/shared-mine", Target: "/shared"}},
+				Mounts:   mountListOf(Mount{Source: "/shared-mine", Target: "/shared"}),
 			},
 			source: "/workdir",
 			want: map[string]mounted{
@@ -450,7 +450,7 @@ func TestMountsFor(t *testing.T) {
 			agent: AgentSpec{
 				Name:     "coder",
 				WorkMode: WorkModeReadWrite,
-				Mounts:   []Mount{{Source: "/docs", Target: "/docs"}},
+				Mounts:   mountListOf(Mount{Source: "/docs", Target: "/docs"}),
 			},
 			source: "/worktree",
 			want: map[string]mounted{
@@ -464,7 +464,7 @@ func TestMountsFor(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &OrcAiConfig{}
-			cfg.Docker.Mounts = tc.common
+			cfg.Docker.Mounts = mountListOf(tc.common...)
 			got, err := mountsFor(cfg, tc.agent, tc.source)
 			if err != nil {
 				t.Fatalf("mountsFor: %v", err)
@@ -536,13 +536,13 @@ func TestContainerSpecIdentityAndPiState(t *testing.T) {
 	docs := t.TempDir()
 	// The whole filesystem a container gets, as the config says it, in the place
 	// pi looks under HOME=/tmp.
-	cfg.Docker.Mounts = []Mount{
-		{Source: agentDir, Target: "/tmp/.pi/agent"},
-		{Source: auth, Target: "/tmp/.pi/agent/auth.json"},
-	}
+	cfg.Docker.Mounts = mountListOf(
+		Mount{Source: agentDir, Target: "/tmp/.pi/agent"},
+		Mount{Source: auth, Target: "/tmp/.pi/agent/auth.json"},
+	)
 	cfg.Agents = map[string]AgentSpec{
 		"coder": {Provider: "p", Model: "m", WorkMode: WorkModeReadWrite,
-			Mounts: []Mount{{Source: docs, Target: "/docs"}}},
+			Mounts: mountListOf(Mount{Source: docs, Target: "/docs"})},
 	}
 	if err := cfg.validateAgents(); err != nil {
 		t.Fatalf("validateAgents: %v", err)

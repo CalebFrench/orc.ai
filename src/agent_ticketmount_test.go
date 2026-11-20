@@ -90,9 +90,12 @@ func ticketMounts(t *testing.T, in ticketRun) (map[string]mounted, string, strin
 	agent := in.agent
 	agent.Name = "coder"
 	agent.Provider, agent.Model = "p", "m"
-	agent.Mounts = in.own
+	// Both lists are written here as plain entries, so both arrive untagged: a case
+	// that wanted !override or !reset would say so in a config file, and none of these
+	// is about what one layer does to the lists below it.
+	agent.Mounts = mountListOf(in.own...)
 	if in.common != nil {
-		cfg.Docker.Mounts = in.common(repo)
+		cfg.Docker.Mounts = mountListOf(in.common(repo)...)
 	}
 	cfg.Agents = map[string]AgentSpec{"coder": agent}
 	if err := cfg.validateAgents(); err != nil {

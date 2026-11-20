@@ -649,13 +649,13 @@ func mountsFor(cfg *OrcAiConfig, agent AgentSpec, workSource string) ([]mount.Mo
 	add(mount.Mount{Type: mount.TypeBind, Source: workSource, Target: "/work",
 		ReadOnly: !agent.Writable()})
 
-	common, err := toMounts(cfg.Docker.Mounts, workSource) // every agent
+	common, err := toMounts(cfg.Docker.Mounts.Entries, workSource) // every agent
 	if err != nil {
 		return nil, err
 	}
 	add(common...)
 
-	own, err := toMounts(agent.Mounts, workSource) // this one
+	own, err := toMounts(agent.Mounts.Entries, workSource) // this one
 	if err != nil {
 		return nil, err
 	}

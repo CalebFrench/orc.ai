@@ -361,6 +361,18 @@ func configDiff(live, next *OrcAiConfig) []string {
 	return out
 }
 
+// mountListType is the one config value that is a struct and a setting at once: a
+// mount list carries its entries and the tag they arrived under, and a reload names
+// the list - docker.mounts, agents.coder.mounts - rather than a path per half of it.
+var mountListType = reflect.TypeOf(MountList{})
+
+// mountListChanged answers whether two mount lists give a container anything different.
+// The tag is not part of the answer: it says how the layer wrote the list, and a file
+// that drops its !override over a list nobody else touched still mounts what it did.
+func mountListChanged(a, b MountList) bool {
+	return !sameValue(reflect.ValueOf(a.Entries), reflect.ValueOf(b.Entries))
+}
+
 func diffValue(a, b reflect.Value, path string, out *[]string) {
 	for a.Kind() == reflect.Pointer {
 		if a.IsNil() || b.IsNil() {
@@ -374,6 +386,12 @@ func diffValue(a, b reflect.Value, path string, out *[]string) {
 
 	switch a.Kind() {
 	case reflect.Struct:
+		if a.Type() == mountListType {
+			if mountListChanged(a.Interface().(MountList), b.Interface().(MountList)) {
+				*out = append(*out, path)
+			}
+			return
+		}
 		for i := 0; i < a.NumField(); i++ {
 			field := a.Type().Field(i)
 			name, ok := configFieldName(field)

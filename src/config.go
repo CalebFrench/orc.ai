@@ -102,10 +102,17 @@ type AgentSpec struct {
 	// source and mode alike, rather than field by field - the rule agent entries
 	// already use. See Mount.
 	//
+	// Layers append: an entry list this agent's own layer writes joins the list the
+	// layers below it accumulated for the same agent, replacing the entries at the
+	// targets it names, so a project that differs from the machine by one path names
+	// that path and keeps the rest. !override and !reset say otherwise. See MountList.
+	// An agent the layer goes on to name without any mounts therefore inherits the
+	// ones below it named; only !reset leaves it with none.
+	//
 	// reload: as a list it is read whole when a run's container is built, so it
 	// reaches the runs that start after the reload. The sources are checked when the
 	// config is published, not when a container fails to start.
-	Mounts []Mount `yaml:"mounts"`
+	Mounts MountList `yaml:"mounts"`
 
 	// Next is what follows this agent's run: a map from the stage that may come
 	// next to the question that picks it.
@@ -244,6 +251,167 @@ type Mount struct {
 	Source string `yaml:"source"` // reload: with the list it belongs to
 	Target string `yaml:"target"` // reload: with the list it belongs to
 	Mode   string `yaml:"mode"`   // reload: with the list it belongs to
+}
+
+// MergeKind is what one config layer's mount list does to the lists the layers below
+// it accumulated. A list with no tag appends, which is the vocabulary Compose uses
+// for the same problem: a project whose only difference from the machine is two
+// generated files should add those two rather than repeat every entry it wanted to
+// keep, as replacing wholesale made it do.
+type MergeKind int
+
+const (
+	// MergeAppend is a list with no tag: its entries join the ones below, and an entry
+	// at a target one of them already holds replaces it.
+	MergeAppend MergeKind = iota
+	// MergeOverride is !override: the list is exactly these entries, and what the
+	// layers below accumulated is gone.
+	MergeOverride
+	// MergeReset is !reset: the list is empty. The sequence has to be empty, because
+	// "clear it, then add these" is what !override means, and accepting entries here too
+	// would make the two tags one tag. So the clearing is written as the empty sequence,
+	// !reset []: a bare !reset has no sequence to merge, and is refused as one.
+	MergeReset
+)
+
+// The two tags a mount list may carry, spelled as Compose spells them. The tag sits on
+// the sequence it fronts:
+//
+//	mounts: !override
+//	  - {source: ./orc-agent, target: /tmp/.pi/agent}
+const (
+	mergeTagOverride = "!override"
+	mergeTagReset    = "!reset"
+)
+
+// MountList is a mount list as one layer writes it: the entries, and beside them what
+// they do to the layers below. docker.mounts and agents.<name>.mounts are of this type
+// and nothing else is: every other list in the config still replaces wholesale.
+//
+// Saying nothing and saying none are different writings. A list with no entries and no
+// tag - `mounts:`, or `mounts: []` - says nothing, and what the layers below accumulated
+// stands; `!reset []` is the one that empties it.
+type MountList struct {
+	Merge   MergeKind
+	Entries []Mount
+}
+
+// UnmarshalYAML reads the sequence and the tag in front of it. The tag is the reason the
+// type exists: a []Mount would lose it, and the merge cannot be done until the layers
+// below are beside it, which is where mergeMountLists and applyMountLists are.
+//
+// An anchored list and an alias naming it arrive as one node: the decoder follows the
+// alias to the sequence it points at before it asks a type to read one, so a list
+// written once and referenced twice is read the same way both times and nothing here has
+// to follow anything.
+//
+// The entries are decoded with the same field checking as the rest of the config, so a
+// typo inside an entry is refused rather than read as an empty field.
+//
+// A tag with no sequence after it reaches this as a value of its own and is refused: the
+// tag belongs to a sequence, and a merge with nothing to merge has said which list it
+// meant without naming one. An untagged nothing never gets here at all, because the
+// decoder answers a setting with no value before it asks the type, and leaves it alone.
+func (l *MountList) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.SequenceNode {
+		if node.Tag == mergeTagOverride || node.Tag == mergeTagReset {
+			// The tag arrived with nothing after it. It belongs to a sequence, and the
+			// sequence is what is missing, so the answer says that rather than describing
+			// a tag as though it were a mount entry.
+			return fmt.Errorf("%s fronts the sequence it merges: %s [] clears a list, and %s with entries under it replaces one",
+				node.Tag, mergeTagReset, mergeTagOverride)
+		}
+		return errors.New("a mount list is a sequence of entries, a source and a target each")
+	}
+	merge := MergeAppend
+	switch node.Tag {
+	case "", "!!seq":
+	case mergeTagOverride:
+		merge = MergeOverride
+	case mergeTagReset:
+		merge = MergeReset
+		if len(node.Content) > 0 {
+			return fmt.Errorf("%s clears the list and takes no entries of its own: %s is the one that replaces a list with the entries it names",
+				mergeTagReset, mergeTagOverride)
+		}
+	default:
+		return fmt.Errorf("a mount list is untagged (append), %s or %s; got %q",
+			mergeTagOverride, mergeTagReset, node.Tag)
+	}
+	var entries []Mount
+	if err := node.Load(&entries, yaml.WithKnownFields(true)); err != nil {
+		return err
+	}
+	*l = MountList{Merge: merge, Entries: entries}
+	return nil
+}
+
+// mergeMountLists is what one layer's list does to the accumulated one: the whole of
+// the config's layering rule for mounts, and the only place MergeKind is read. It
+// applies to docker.mounts and to each agent's own list, and to no other list.
+//
+// Appending replaces at the target rather than adding a second entry there, which is how
+// one entry overrides one entry: a cross-layer duplicate is the merge's to resolve, and
+// it is resolved before validateMounts runs.
+//
+// What the merge does not resolve is a layer naming the same target twice. The second
+// entry is kept beside the first rather than merged into it, so the list the layers add
+// up to still reads as the duplicate it is and validateMounts refuses it: two entries at
+// one target in one layer's own writing is a mistake, not a merge to guess at.
+//
+// !reset answers with an empty list carrying no tag, which is what makes a layer that
+// said nothing about a list safe to fold again: folding the accumulated list into itself
+// changes nothing, whatever it came out of.
+func mergeMountLists(lower, layer MountList) MountList {
+	switch layer.Merge {
+	case MergeReset:
+		return MountList{} // the tag's own emptiness was checked where it was read
+	case MergeOverride:
+		return MountList{Merge: MergeOverride, Entries: cloneMounts(layer.Entries)}
+	}
+
+	merged := MountList{Entries: cloneMounts(lower.Entries)}
+	// The first accumulated entry at each target, and the targets this layer has already
+	// taken a slot in.
+	at := make(map[string]int, len(merged.Entries))
+	for i, m := range merged.Entries {
+		key := mountTargetKey(m.Target)
+		if _, seen := at[key]; !seen {
+			at[key] = i // the first accumulated entry at a target is the one holding the slot
+		}
+	}
+	taken := make(map[string]bool, len(layer.Entries))
+	for _, m := range layer.Entries {
+		key := mountTargetKey(m.Target)
+		if i, ok := at[key]; ok && !taken[key] {
+			taken[key] = true
+			merged.Entries[i] = m // whole: source and mode alike, not field by field
+			continue
+		}
+		merged.Entries = append(merged.Entries, m)
+	}
+	return merged
+}
+
+// cloneMounts is a list the merge can write into without reaching the layer's own.
+func cloneMounts(entries []Mount) []Mount {
+	if len(entries) == 0 {
+		return nil
+	}
+	return append([]Mount(nil), entries...)
+}
+
+// mountTargetKey is a target as the merge compares them: absolute and cleaned where
+// the entry says enough to tell, so /docs and docs name one mount, and exactly as
+// written where it does not. A target that needs the run's tree is resolved later, by
+// resolvePaths, and an empty one is refused by validateMounts rather than guessed at
+// here.
+func mountTargetKey(target string) string {
+	key, err := mountTarget(target)
+	if err != nil {
+		return target
+	}
+	return key
 }
 
 // AgentSettings is the agent block: settings shared by every run.
@@ -608,9 +776,15 @@ type OrcAiConfig struct {
 		// Mounts is what every agent's container gets of the host besides the
 		// automatic /work entry that workMode provides. See Mount.
 		//
+		// Layers append: what a project's file writes joins what this machine's
+		// accumulated, entry by entry and replacing at the target, so a project that
+		// differs by two generated files names those two instead of repeating every
+		// entry it wanted to keep. !override replaces the accumulated list with exactly
+		// its entries and !reset clears it. See MountList.
+		//
 		// reload: built per container, so the runs that start after it get the list
 		// as it now reads. Its sources are checked when the config is published.
-		Mounts []Mount `yaml:"mounts"`
+		Mounts MountList `yaml:"mounts"`
 	} `yaml:"docker"`
 
 	// Agent is the settings every run shares. reload, except agent.showEvents,
@@ -760,18 +934,29 @@ func globalConfigPath() (string, error) {
 // ends up running the machine's model instead of the project's.
 //
 // Blocks in the config struct merge field by field, which is what makes the layers
-// work at all. Maps and lists replace wholesale instead, so overriding one field of
-// an agent named in the machine's file means repeating the rest of it: an entry
-// written as agents.planner.model on its own drops that agent's provider, and
-// validateAgents then refuses the result rather than running something unspecified.
+// work at all. Maps replace per key, so overriding one field of an agent named in the
+// machine's file means repeating the rest of it: an entry written as
+// agents.planner.model on its own drops that agent's provider, and validateAgents then
+// refuses the result rather than running something unspecified. A plain list replaces
+// wholesale too.
 //
-// Nothing removes a key. A lower layer's value has to be shadowed, and there is no
-// syntax for "the machine defined an agent I don't want".
+// A mount list is the exception, and the only one: it layers per entry the way its
+// tag says, which is mergeMountLists and applyMountLists, done here rather than in
+// yaml's decoding order so a layer's list meets the ones below it.
+//
+// Nothing removes a key. A lower layer's scalar has to be shadowed, and there is no
+// syntax for "the machine defined an agent I don't want"; a list is the one place a
+// layer can say "not these", with !reset.
 func decodeConfig(path string, cfg *OrcAiConfig) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
+
+	// What the layers below accumulated, taken before this one decodes over it: the
+	// decode leaves a mount list holding exactly what this layer wrote, tag included,
+	// and folding is what turns that into the list the layers together mean.
+	lower := cfg.accumulatedMounts()
 
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -783,7 +968,37 @@ func decodeConfig(path string, cfg *OrcAiConfig) error {
 		}
 		return fmt.Errorf("%s: %w", path, err)
 	}
+	cfg.applyMountLists(lower)
 	return nil
+}
+
+// accumulatedMounts is the two places a layer may name a mount list, held aside while
+// the next layer decodes: what the layers read so far mean, entry for entry.
+type accumulatedMounts struct {
+	docker MountList
+	agents map[string]MountList
+}
+
+// accumulatedMounts reads the lists a config has gotten to so far. Take it before a
+// layer decodes, and hand it to applyMountLists after.
+func (c *OrcAiConfig) accumulatedMounts() accumulatedMounts {
+	lower := accumulatedMounts{docker: c.Docker.Mounts, agents: make(map[string]MountList, len(c.Agents))}
+	for name, agent := range c.Agents {
+		lower.agents[name] = agent.Mounts
+	}
+	return lower
+}
+
+// applyMountLists folds the list each entry now holds - the one the layer just decoded
+// wrote, and nothing else - into what the layers below it had accumulated. An agent the
+// layer never named still holds the accumulated list, and folding a list into itself is
+// what mergeMountLists leaves alone.
+func (c *OrcAiConfig) applyMountLists(lower accumulatedMounts) {
+	c.Docker.Mounts = mergeMountLists(lower.docker, c.Docker.Mounts)
+	for name, agent := range c.Agents {
+		agent.Mounts = mergeMountLists(lower.agents[name], agent.Mounts)
+		c.Agents[name] = agent
+	}
 }
 
 // resolvePaths turns the configured directories into absolute paths, relative to
@@ -814,14 +1029,14 @@ func (c *OrcAiConfig) resolvePaths() error {
 	// Mount entries come after docker.workDir, because a relative source resolves
 	// against it: <workDir>/source no matter where the server was started from, so
 	// the config names the same container from any directory.
-	for i := range c.Docker.Mounts {
-		if err := c.resolveMount(&c.Docker.Mounts[i]); err != nil {
+	for i := range c.Docker.Mounts.Entries {
+		if err := c.resolveMount(&c.Docker.Mounts.Entries[i]); err != nil {
 			return fmt.Errorf("config: docker.mounts[%d]: %w", i, err)
 		}
 	}
 	for name, agent := range c.Agents {
-		for i := range agent.Mounts {
-			if err := c.resolveMount(&agent.Mounts[i]); err != nil {
+		for i := range agent.Mounts.Entries {
+			if err := c.resolveMount(&agent.Mounts.Entries[i]); err != nil {
 				return fmt.Errorf("config: agents.%s.mounts[%d]: %w", name, i, err)
 			}
 		}
@@ -984,7 +1199,9 @@ func (c *OrcAiConfig) validateAgents() error {
 // not create, so it is refused at load with the target named rather than at
 // container creation with Docker's reason. The same target in docker.mounts and an
 // agent's own list is not a conflict - the agent's entry replaces the common one
-// whole, which mountsFor says.
+// whole, which mountsFor says - and neither is the same target in two layers:
+// mergeMountLists resolves that before this runs. A list that still repeats a target
+// was written that way by one layer, and no merge is to guess at it.
 func (c *OrcAiConfig) validateMounts() error {
 	validate := func(what string, mounts []Mount) error {
 		at := map[string]bool{}
@@ -1028,7 +1245,7 @@ func (c *OrcAiConfig) validateMounts() error {
 		return nil
 	}
 
-	if err := validate("docker", c.Docker.Mounts); err != nil {
+	if err := validate("docker", c.Docker.Mounts.Entries); err != nil {
 		return err
 	}
 	names := make([]string, 0, len(c.Agents))
@@ -1037,7 +1254,7 @@ func (c *OrcAiConfig) validateMounts() error {
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		if err := validate("agents."+name, c.Agents[name].Mounts); err != nil {
+		if err := validate("agents."+name, c.Agents[name].Mounts.Entries); err != nil {
 			return err
 		}
 	}
@@ -1067,7 +1284,7 @@ func (c *OrcAiConfig) checkMountSources() error {
 		}
 		return nil
 	}
-	for _, m := range c.Docker.Mounts {
+	for _, m := range c.Docker.Mounts.Entries {
 		if err := check(m); err != nil {
 			return err
 		}
@@ -1078,7 +1295,7 @@ func (c *OrcAiConfig) checkMountSources() error {
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		for _, m := range c.Agents[name].Mounts {
+		for _, m := range c.Agents[name].Mounts.Entries {
 			if err := check(m); err != nil {
 				return err
 			}

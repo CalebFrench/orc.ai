@@ -53,6 +53,12 @@ func writeGlobal(t *testing.T, text string) string {
 	return path
 }
 
+// mountListOf is a mount list written in Go rather than read from a config file: the
+// entries, with no merge tag in front of them, which is what a list with no tag is.
+func mountListOf(entries ...Mount) MountList {
+	return MountList{Entries: entries}
+}
+
 func writeLocal(t *testing.T, text string) string {
 	t.Helper()
 
@@ -525,25 +531,25 @@ docker:
 		t.Fatalf("loadConfig: %v", err)
 	}
 
-	if cfg.Docker.Mounts[0].Source != "./orc-agent" {
+	if cfg.Docker.Mounts.Entries[0].Source != "./orc-agent" {
 		t.Errorf("relative source = %q, want it left as written for the run to resolve",
-			cfg.Docker.Mounts[0].Source)
+			cfg.Docker.Mounts.Entries[0].Source)
 	}
-	if want := filepath.Join(home, ".pi", "agent", "auth.json"); cfg.Docker.Mounts[1].Source != want {
+	if want := filepath.Join(home, ".pi", "agent", "auth.json"); cfg.Docker.Mounts.Entries[1].Source != want {
 		t.Errorf("~ source = %q, want it under the home directory: %q",
-			cfg.Docker.Mounts[1].Source, want)
+			cfg.Docker.Mounts.Entries[1].Source, want)
 	}
-	if cfg.Docker.Mounts[2].Source != "/absolute/source" {
-		t.Errorf("absolute source = %q, want it untouched", cfg.Docker.Mounts[2].Source)
+	if cfg.Docker.Mounts.Entries[2].Source != "/absolute/source" {
+		t.Errorf("absolute source = %q, want it untouched", cfg.Docker.Mounts.Entries[2].Source)
 	}
 	// A target is a path in the container: absolute and cleaned, a bare name under
 	// the root.
-	if cfg.Docker.Mounts[2].Target != "/docs" {
-		t.Errorf("target = %q, want /docs", cfg.Docker.Mounts[2].Target)
+	if cfg.Docker.Mounts.Entries[2].Target != "/docs" {
+		t.Errorf("target = %q, want /docs", cfg.Docker.Mounts.Entries[2].Target)
 	}
 	// An entry without a mode settles to read-only, like an agent's workMode does.
-	if cfg.Docker.Mounts[0].Mode != WorkModeReadOnly {
-		t.Errorf("unset mode settled to %q, want %q", cfg.Docker.Mounts[0].Mode, WorkModeReadOnly)
+	if cfg.Docker.Mounts.Entries[0].Mode != WorkModeReadOnly {
+		t.Errorf("unset mode settled to %q, want %q", cfg.Docker.Mounts.Entries[0].Mode, WorkModeReadOnly)
 	}
 }
 
@@ -696,10 +702,15 @@ agents:
 	})
 }
 
-// Mount lists layer the way agent entries do: a list the project writes is the
-// whole list, not a patch on the machine's, and an agent keeps what its layer gave
-// it - the machine's reviewer keeps its own mount the project never named.
-func TestMountListsReplaceWholeAcrossLayers(t *testing.T) {
+// !override on a mount list is the way to say "the machine's list does not apply":
+// the project's entries are the whole of it, and what the layers below accumulated is
+// gone. Without the tag the same two lists would be a union, which is
+// TestMountListsLayerAcrossLayers.
+//
+// An agent entry is still replaced whole apart from its mounts, so the project names
+// planner in full, and an agent the project never mentions keeps what its layer gave
+// it - the machine's reviewer keeps its own mount.
+func TestMountListsOverrideReplacesWholeAcrossLayers(t *testing.T) {
 	writeGlobal(t, `
 docker:
   mounts:
@@ -717,13 +728,13 @@ agents:
 `)
 	writeLocal(t, `
 docker:
-  mounts:
+  mounts: !override
     - {source: /local-one, target: /local-one}
 agents:
   planner:
     provider: p
     model: m
-    mounts:
+    mounts: !override
       - {source: /planner, target: /planner}
 `)
 
@@ -733,17 +744,317 @@ agents:
 	}
 
 	// The project's list is the whole of docker.mounts: one entry, not three.
-	if len(cfg.Docker.Mounts) != 1 || cfg.Docker.Mounts[0].Source != "/local-one" {
-		t.Errorf("docker.mounts = %+v, want the project's list, not the machine's patched",
+	if len(cfg.Docker.Mounts.Entries) != 1 || cfg.Docker.Mounts.Entries[0].Source != "/local-one" {
+		t.Errorf("docker.mounts = %+v, want the project's list and none of the machine's",
 			cfg.Docker.Mounts)
 	}
 	// planner was named in full, so it is the project's, own mount and all.
-	if got := cfg.Agents["planner"].Mounts; len(got) != 1 || got[0].Source != "/planner" {
+	if got := cfg.Agents["planner"].Mounts; len(got.Entries) != 1 || got.Entries[0].Source != "/planner" {
 		t.Errorf("planner mounts = %+v, want the project's", got)
 	}
 	// The project said nothing about reviewer: the machine's agent stands, mount included.
-	if got := cfg.Agents["reviewer"].Mounts; len(got) != 1 || got[0].Source != "/reviewer" {
+	if got := cfg.Agents["reviewer"].Mounts; len(got.Entries) != 1 || got.Entries[0].Source != "/reviewer" {
 		t.Errorf("reviewer mounts = %+v, want the machine's left in place", got)
+	}
+}
+
+// The two places a config names a mount list, and enough of the rest of a layer for it
+// to load. Entries are given in flow style, so a case says one line and the tag it
+// carries lands beside it: `[{source: /a, target: /a}]`, `!override [...]`, `!reset []`.
+// Empty entries means the layer does not write the key at all.
+var mountListPlaces = []struct {
+	name  string
+	layer func(entries string) string
+	read  func(*OrcAiConfig) MountList
+}{
+	{
+		name: "docker.mounts",
+		layer: func(entries string) string {
+			if entries == "" {
+				return "docker:\n  image: orc-ai\n"
+			}
+			return "docker:\n  mounts: " + entries + "\n"
+		},
+		read: func(cfg *OrcAiConfig) MountList { return cfg.Docker.Mounts },
+	},
+	{
+		name: "agents.<name>.mounts",
+		layer: func(entries string) string {
+			if entries == "" {
+				return "agents:\n  planner:\n    provider: p\n    model: m\n"
+			}
+			return "agents:\n  planner:\n    provider: p\n    model: m\n    mounts: " + entries + "\n"
+		},
+		read: func(cfg *OrcAiConfig) MountList { return cfg.Agents["planner"].Mounts },
+	},
+}
+
+// mountEntries spells a merged list out as a source and a mode per entry, in the order
+// it holds them, which is what every case below is about: which entries survived the
+// merge, where they sit, and whether one that was replaced left its mode behind. The
+// modes are the settled ones, since loadConfig validates before it answers.
+func mountEntries(list MountList) string {
+	out := make([]string, 0, len(list.Entries))
+	for _, m := range list.Entries {
+		out = append(out, m.Source+" "+m.Mode)
+	}
+	return strings.Join(out, " ")
+}
+
+// Mount lists are the one list in the config that layers rather than replaces: a
+// project that differs from the machine by one path should name that path, not repeat
+// every entry it wanted to keep. The vocabulary is Compose's - no tag appends,
+// !override replaces, !reset clears - and the rule is mergeMountLists, applied to
+// docker.mounts and to an agent's own list alike and to nothing else.
+func TestMountListsLayerAcrossLayers(t *testing.T) {
+	const (
+		globalTwo  = "[{source: /global-one, target: /one, mode: rw}, {source: /global-two, target: /two}]"
+		projectOne = "[{source: /project-one, target: /project-one}]"
+	)
+
+	for _, place := range mountListPlaces {
+		for _, tc := range []struct {
+			name   string
+			global string
+			local  string
+			want   []string
+		}{
+			{
+				// The union, in layer order: the machine's entries first, the
+				// project's after them.
+				name:   "no tag appends to what the layers below accumulated",
+				global: globalTwo,
+				local:  projectOne,
+				want:   []string{"/global-one rw", "/global-two ro", "/project-one ro"},
+			},
+			{
+				// The whole point of appending: one entry of the machine's list,
+				// replaced at its target, the other still there. The replacement is
+				// the entry whole, so the writable mount of the machine's is not
+				// left behind as a mode on the project's source.
+				name:   "an entry at a target the layer below set replaces it",
+				global: globalTwo,
+				local:  "[{source: /project-one, target: /one}]",
+				want:   []string{"/project-one ro", "/global-two ro"},
+			},
+			{
+				// !override is TestMountListsOverrideReplacesWholeAcrossLayers;
+				// here it is the same rule seen as a union that did not happen.
+				name:   "!override discards the list the layers below accumulated",
+				global: globalTwo,
+				local:  "!override " + projectOne,
+				want:   []string{"/project-one ro"},
+			},
+			{
+				name:   "!reset leaves none",
+				global: globalTwo,
+				local:  "!reset []",
+				want:   nil,
+			},
+			{
+				// The target the merge compares is the one the entry becomes: the
+				// machine wrote a bare name and the project wrote it absolute, and
+				// they are still one mount, so the project's takes the slot rather
+				// than adding a second entry that validateMounts would refuse.
+				name:   "an entry at a target the layer below spelled otherwise replaces it",
+				global: "[{source: /global-docs, target: docs}, {source: /global-two, target: /two}]",
+				local:  "[{source: /project-docs, target: /docs}]",
+				want:   []string{"/project-docs ro", "/global-two ro"},
+			},
+			{
+				// Nothing below to extend: appending to nothing is the project's
+				// list, and only that.
+				name:   "a project naming mounts against a machine that named none",
+				global: "",
+				local:  projectOne,
+				want:   []string{"/project-one ro"},
+			},
+			{
+				// An empty list of its own is another way of saying nothing, not a
+				// way of saying none: !reset [] is the one that empties the list.
+				name:   "an untagged empty list leaves the list alone",
+				global: globalTwo,
+				local:  "[]",
+				want:   []string{"/global-one rw", "/global-two ro"},
+			},
+			{
+				// The other half of appending: a layer that says nothing about the
+				// list leaves the one below standing, entry for entry. An agent
+				// named again in full without a mounts key inherits its mounts, so
+				// saying none is not a way of saying none.
+				name:   "a layer that says nothing leaves the list alone",
+				global: globalTwo,
+				local:  "",
+				want:   []string{"/global-one rw", "/global-two ro"},
+			},
+		} {
+			t.Run(place.name+": "+tc.name, func(t *testing.T) {
+				writeGlobal(t, place.layer(tc.global))
+				writeLocal(t, place.layer(tc.local))
+
+				cfg, err := loadConfig("")
+				if err != nil {
+					t.Fatalf("loadConfig: %v", err)
+				}
+				if got, want := mountEntries(place.read(cfg)), strings.Join(tc.want, " "); got != want {
+					t.Errorf("merged list = %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
+// An anchor written on a mount list and a reference to it are one list. The decoder
+// follows the alias to the sequence before it asks MountList to read one, so the hook
+// never sees the alias itself - an anchored list and a reference to it are read the same
+// way, tag and entries alike.
+func TestMountListAliasIsFollowedToItsSequence(t *testing.T) {
+	writeGlobal(t, "docker:\n  image: orc-ai\n")
+	writeLocal(t, `
+docker:
+  mounts: &shared
+    - {source: /shared, target: /shared}
+agents:
+  coder:
+    provider: p
+    model: m
+    mounts: *shared
+`)
+
+	cfg, err := loadConfig("")
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	const want = "/shared ro"
+	if got := mountEntries(cfg.Docker.Mounts); got != want {
+		t.Errorf("docker.mounts = %q, want %q", got, want)
+	}
+	if got := mountEntries(cfg.Agents["coder"].Mounts); got != want {
+		t.Errorf("coder's own mounts = %q, want %q", got, want)
+	}
+}
+
+// A tag belongs to a sequence, so a tag with nothing after it is refused with the
+// sequence it wants named, rather than read as a value of its own. An untagged nothing is
+// the old thing it always was: a setting with no value, left alone, because the decoder
+// answers that before it asks the type what to do with one.
+func TestMountListTagWithoutItsSequenceIsRefused(t *testing.T) {
+	for _, tag := range []string{"!reset", "!override"} {
+		t.Run(tag, func(t *testing.T) {
+			writeGlobal(t, "docker:\n  mounts: [{source: /global-one, target: /one}]\n")
+			writeLocal(t, "docker:\n  mounts: "+tag+"\n")
+
+			_, err := loadConfig("")
+			if err == nil || !strings.Contains(err.Error(), "fronts the sequence it merges") {
+				t.Errorf("err = %v, want a bare %s refused for the sequence it wants", err, tag)
+			}
+		})
+	}
+
+	t.Run("no tag and no value is left alone", func(t *testing.T) {
+		writeGlobal(t, "docker:\n  mounts: [{source: /global-one, target: /one}]\n")
+		writeLocal(t, "docker:\n  mounts:\n")
+
+		cfg, err := loadConfig("")
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		if got, want := mountEntries(cfg.Docker.Mounts), "/global-one ro"; got != want {
+			t.Errorf("docker.mounts = %q, want %q: a null says nothing about the list", got, want)
+		}
+	})
+}
+
+// Folding the accumulated list into itself is what a layer that said nothing about its
+// mounts does, so it has to leave the list alone rather than double it or drop it. !reset
+// is not carried into the accumulated list, which is what keeps that true of a list that
+// came out of a clear.
+func TestMergeMountListsOfAListIntoItself(t *testing.T) {
+	list := MountList{Entries: []Mount{
+		{Source: "/a", Target: "/a"},
+		{Source: "/b", Target: "/b", Mode: WorkModeReadWrite},
+	}}
+	for _, kind := range []struct {
+		name string
+		kind MergeKind
+	}{{"untagged", MergeAppend}, {"!override", MergeOverride}} {
+		list.Merge = kind.kind
+		if got, want := mountEntries(mergeMountLists(list, list)), mountEntries(list); got != want {
+			t.Errorf("%s list folded into itself = %q, want %q", kind.name, got, want)
+		}
+	}
+	if cleared := mergeMountLists(list, MountList{Merge: MergeReset}); len(cleared.Entries) != 0 ||
+		cleared.Merge != MergeAppend {
+		t.Errorf("!reset left %+v, want an empty list carrying no tag", cleared)
+	}
+}
+
+// Two entries at one target inside one layer's own list are not a duplicate for the merge
+// to guess at: they reach the merged list as written, and validateMounts refuses them
+// there. What the merge resolves is one layer taking a target another layer holds.
+func TestMountListDuplicateTargetInOneLayerIsStillRefused(t *testing.T) {
+	for _, place := range mountListPlaces {
+		t.Run(place.name, func(t *testing.T) {
+			writeGlobal(t, place.layer("[{source: /global-one, target: /one}]"))
+			writeLocal(t, place.layer(
+				"[{source: /project-one, target: /two}, {source: /project-two, target: /two}]"))
+
+			_, err := loadConfig("")
+			if err == nil || !strings.Contains(err.Error(), "two mounts at /two") {
+				t.Errorf("err = %v, want the merged list refused for mounting /two twice", err)
+			}
+		})
+	}
+}
+
+// The mount list is the one list in the config that layers. mailbox.taskExt is a list
+// too, and nobody has needed to layer it: a project's list is still the whole list, and
+// the machine's entries are gone with the layer below.
+func TestTaskExtStillReplacesAcrossLayers(t *testing.T) {
+	writeGlobal(t, "mailbox:\n  taskExt: [.md, .txt]\n")
+	writeLocal(t, "mailbox:\n  taskExt: [.org]\n")
+
+	cfg, err := loadConfig("")
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if got, want := strings.Join(cfg.Mailbox.TaskExt, " "), ".org"; got != want {
+		t.Errorf("mailbox.taskExt = %q, want %q: only mount lists append", got, want)
+	}
+}
+
+// !reset clears a list and takes no entries of its own, because "clear them, then use
+// these" is what !override already means; a tag that meant both would make the two
+// tags one tag. A tag nobody invented is refused beside it, so a misspelling of
+// !override does not quietly become an append.
+func TestMountListMergeTagsAreRefused(t *testing.T) {
+	for _, place := range mountListPlaces {
+		for _, tc := range []struct {
+			name  string
+			local string
+			want  string
+		}{
+			{
+				name:  "!reset with entries",
+				local: "!reset [{source: /project-one, target: /one}]",
+				want:  "!reset",
+			},
+			{
+				name:  "a tag that is neither",
+				local: "!keep [{source: /project-one, target: /one}]",
+				want:  `got "!keep"`,
+			},
+		} {
+			t.Run(place.name+": "+tc.name, func(t *testing.T) {
+				writeGlobal(t, place.layer("[{source: /global-one, target: /one}]"))
+				writeLocal(t, place.layer(tc.local))
+
+				_, err := loadConfig("")
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("err = %v, want it refusing %s", err, tc.name)
+				}
+			})
+		}
 	}
 }
 
@@ -758,12 +1069,12 @@ func TestCheckMountSources(t *testing.T) {
 
 	present := t.TempDir()
 	missing := filepath.Join(t.TempDir(), "does-not-exist")
-	cfg.Docker.Mounts = []Mount{{Source: present, Target: "/present"}}
+	cfg.Docker.Mounts = mountListOf(Mount{Source: present, Target: "/present"})
 	coder := cfg.Agents["coder"]
-	coder.Mounts = []Mount{
-		{Source: present, Target: "/again"}, // same source, another target: checked once
-		{Source: missing, Target: "/missing"},
-	}
+	coder.Mounts = mountListOf(
+		Mount{Source: present, Target: "/again"}, // same source, another target: checked once
+		Mount{Source: missing, Target: "/missing"},
+	)
 	cfg.Agents["coder"] = coder
 	err := cfg.checkMountSources()
 	if err == nil || !strings.Contains(err.Error(), missing) {

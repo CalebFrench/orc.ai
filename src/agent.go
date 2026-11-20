@@ -695,12 +695,105 @@ func toMounts(entries []Mount, tree string) ([]mount.Mount, error) {
 	return mounts, nil
 }
 
+// ticketGuard is one mailbox directory a writable mount would otherwise leave
+// writable inside the container, and the read-only mount that closes it: where the
+// directory is seen in the container, the host directory that path comes from, and
+// the container target of the writable mount that exposes it.
+type ticketGuard struct {
+	target string // the container path of the directory, e.g. /work/tickets/blocked
+	source string // the host directory that path comes from inside the parent mount
+	via    string // the target of the writable mount that would leave it writable
+}
+
+// ticketGuards is the pass over a container's finished mount list that works out
+// which of the three ticket directories the run would be able to write, and so
+// which read-only mounts close them.
+//
+// The tickets are the part of the tree the supervisor owns rather than the ticket,
+// and they are writable only because a parent of them is mounted: /work for a
+// writable agent, and for any agent a configured mount whose source happens to hold
+// the tree. So the question is asked of the mounts that exist rather than of
+// workMode, which names /work and nothing else. Every writable bind that exposes a
+// directory gives up the host directory behind that path, and each is mounted
+// read-only over itself: the run sees the same files and can no longer write them.
+//
+// Every one, and not just the first: two writable mounts can reach the same
+// directory by two paths - a coder with /work and a config that also mounts the
+// repository read-write somewhere else - and closing one while the other stays open
+// leaves the directory writable, which is the thing this exists to stop.
+//
+// The path a guard is added at is that directory's own path in the container, which
+// is the mount's target with the directory's path relative to the repository root
+// below it: the mailbox is configured by host path, and the tree repeats the
+// repository's layout, so the same depth is what a mount of it exposes. A mailbox
+// outside the repository is outside every tree, and gets no guard from anyone.
+//
+// Three things leave a directory unmounted, which is what keeps this from adding
+// anything a writable parent would not otherwise have exposed:
+//
+//   - no writable mount reaches it. A read-only /work, or a tree with no tickets/ in
+//     it, needs nothing, and the container's mounts are the ones it already had.
+//   - that container path is already mounted. docker.mounts or agents.<name>.mounts
+//     that names it said so deliberately, read-only or read-write, and a mount
+//     somebody wrote down outranks an inference about what they meant.
+//   - the directory is not in that tree. Nothing is created on a run's behalf - the
+//     daemon must not leave a root-owned tickets/ inside a host worktree - so a
+//     directory that is not there is skipped and the next writable mount is asked.
+func ticketGuards(cfg *OrcAiConfig, repo string, mounts []mount.Mount) []ticketGuard {
+	// Where each ticket directory sits in the tree, worked out once: the same
+	// repository layout every mount of it repeats.
+	var rels []string
+	for _, dir := range []string{cfg.Mailbox.Blocked, cfg.Mailbox.Active, cfg.Mailbox.Complete} {
+		if dir == "" {
+			continue
+		}
+		rel, err := filepath.Rel(repo, dir)
+		if err != nil || rel == "" || rel == "." || rel == ".." ||
+			strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue // not inside the repository, so not inside any run's tree either
+		}
+		rels = append(rels, rel)
+	}
+	if len(rels) == 0 {
+		return nil
+	}
+
+	// A target holds one mount, so a path already in the list is settled: whether
+	// by the config or by a guard added for an earlier directory, nothing here
+	// goes over it.
+	at := make(map[string]bool, len(mounts))
+	for _, m := range mounts {
+		at[m.Target] = true
+	}
+
+	var guards []ticketGuard
+	for _, rel := range rels {
+		for _, m := range mounts {
+			if m.Type != mount.TypeBind || m.ReadOnly || m.Source == "" {
+				continue // only a writable bind of somewhere leaves what is under it writable
+			}
+			target := filepath.Join(m.Target, rel)
+			if at[target] {
+				continue // mounted already, and deliberately
+			}
+			source := filepath.Join(m.Source, rel)
+			if !isDir(source) {
+				continue // not in this tree, and nothing is made for a run
+			}
+			at[target] = true
+			guards = append(guards, ticketGuard{target: target, source: source, via: m.Target})
+		}
+	}
+	return guards
+}
+
 // containerSpec describes the agent container: the image, the resolved agent's
 // provider and model, and the prompt waiting on stdin as one rpc command. Its
-// mounts are what mountsFor
-// says of the config - the automatic /work entry and whatever the config declares -
-// plus the repository's git directory, which is the supervisor's on every run. Nothing
-// else knows a path of its own: what pi reads arrives through the configured mounts.
+// mounts are what mountsFor says of the config - the automatic /work entry and
+// whatever the config declares - plus the repository's git directory, which is the
+// supervisor's on every run, plus the read-only ticket directories that ticketGuards
+// adds over any writable mount which exposes them. Nothing else knows a path of its
+// own: what pi reads arrives through the configured mounts.
 //
 // The source of /work is the caller's answer, not cfg.Docker.WorkDir: runAgent resolves
 // the task's worktree and passes it in, for every agent alike. The mount is still the
@@ -740,6 +833,16 @@ func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, repo, workSource,
 	mounts, err := mountsFor(cfg, agent, workSource)
 	if err != nil {
 		return docker.ContainerSpec{}, err
+	}
+	// The ticket directories, read-only over the mount that would otherwise leave them
+	// writable. A run works in its own tree and submits its results; rewriting the
+	// mailbox through its own /work is nobody's intent, and saying so here costs a
+	// mount and no staleness, since the files are the same ones it already saw.
+	for _, g := range ticketGuards(cfg, repo, mounts) {
+		mounts = append(mounts, mount.Mount{Type: mount.TypeBind, Source: g.source,
+			Target: g.target, ReadOnly: true})
+		log.Printf("agent[%s]: %s is mounted read-only at %s, which %s would otherwise leave writable",
+			id, g.source, g.target, g.via)
 	}
 	// The repository's git directory, on every run, and not a config entry: the mount and
 	// the GIT_DIR that names it are one decision, and a config that had one without the

@@ -41,7 +41,11 @@ docker:
   agentDir: ./orc-agent
   # What a container gets of the host besides /work: type, source, target, and a mode that
   # is ro unless it says rw. A relative source means inside the run's tree, so it is
-  # resolved against the task's worktree; ~ and absolute sources resolve at load.
+  # resolved against the task's worktree; ~ and absolute sources resolve at load. A layer's
+  # list adds to the one below it, entry by entry and replacing at the target, so
+  # overriding one mount of the machine's list does not mean repeating the rest; say
+  # !override on the sequence to replace the list, or !reset [] to clear it. A plain []
+  # is not the way to say none: it says nothing, and the list below it stands.
   mounts:
     # pi writes a session directory and a trust lock as it starts, so this has to be
     # writable without giving a container write access to the host: tmpfs is gone with the

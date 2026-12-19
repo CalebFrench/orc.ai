@@ -53,6 +53,12 @@ type reloadFixture struct {
 	complete  string
 	port      int
 	poll      string // the scan interval as the file spells it
+
+	// machinePath is the machine's own layer, the file that holds the server's
+	// settings - the port and the scan interval above all - since a project's file is
+	// refused for naming them. A test moves one of those two by moving the field and
+	// writing again, exactly as it moves a project setting.
+	machinePath string
 }
 
 // reloadFixtureFor leaves that on disk with the agents block the test asks for, and
@@ -70,8 +76,10 @@ func reloadFixturePollFor(t *testing.T, agents, poll string) *reloadFixture {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
 	}
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // the machine's own layer sets nothing
-	emptyMachine(t)                          // these tests move the config, not the machine
+	// The daemon's capacity stub, not a config layer: a fixture that runs the poll with no
+	// docker daemon behind it has to answer the capacity calls, or every tick is skipped
+	// and nothing is claimed. The machine's own config layer is written below.
+	emptyMachine(t)
 
 	_, active, blocked, complete := newMailbox(t)
 	f := &reloadFixture{
@@ -87,6 +95,9 @@ func reloadFixturePollFor(t *testing.T, agents, poll string) *reloadFixture {
 	}
 	gitRepo(t, f.repo)
 
+	// The machine's layer holds the server's settings and nothing else, so what these
+	// tests write to the project's file is only ever a project's own.
+	f.machinePath = writeGlobal(t, f.machineConfigYaml())
 	f.write(t, agents)
 	cfg, err := loadConfig(f.path)
 	if err != nil {
@@ -97,13 +108,11 @@ func reloadFixturePollFor(t *testing.T, agents, poll string) *reloadFixture {
 	return f
 }
 
-// configYaml is the file: the paths the fixture made, the scan interval it was made
-// with, and the agents block the test asked for.
+// configYaml is the project's file: the paths the fixture made and the agents block
+// the test asked for. The server's settings are not in it - the port and the scan
+// interval are the process's, and machineConfigYaml is where the fixture keeps them.
 func (f *reloadFixture) configYaml(agents string) string {
-	return fmt.Sprintf(`server:
-  port: %d
-
-docker:
+	return fmt.Sprintf(`docker:
   image: orc.ai
   workDir: %s
 
@@ -117,15 +126,29 @@ mailbox:
   blocked: %s
   active: %s
   complete: %s
-  poll: %s
 
-%s`, f.port, f.repo, f.worktrees, f.logs, f.blocked, f.active, f.complete, f.poll, agents)
+%s`, f.repo, f.worktrees, f.logs, f.blocked, f.active, f.complete, agents)
+}
+
+// machineConfigYaml is the machine's layer: the port this server listens on and the
+// cadence it scans on, which are the settings a process can only have one of.
+func (f *reloadFixture) machineConfigYaml() string {
+	return fmt.Sprintf(`server:
+  port: %d
+
+mailbox:
+  poll: %s
+`, f.port, f.poll)
 }
 
 // write leaves the config file saying this. It is the edit a person makes in an editor;
-// what happens next is the reload's job.
+// what happens next is the reload's job. The machine's layer is written from the same
+// fields, so it says the same thing every time and adds nothing to the diff.
 func (f *reloadFixture) write(t *testing.T, agents string) {
 	t.Helper()
+	if err := os.WriteFile(f.machinePath, []byte(f.machineConfigYaml()), 0o644); err != nil {
+		t.Fatalf("write %s: %v", f.machinePath, err)
+	}
 	f.writeRaw(t, f.configYaml(agents))
 }
 
@@ -565,6 +588,39 @@ func TestReloadRefusesABrokenConfigWithTheOldOneServing(t *testing.T) {
 	run := runs.next(t, 15*time.Second)
 	if got := run.prompt(t); !strings.Contains(got, "the prompt that keeps serving") {
 		t.Errorf("the mailbox is not running on the config that survived the refusals: %s", got)
+	}
+}
+
+// TestReloadRefusesAProjectFileThatSetsAServerSetting is the level check arriving in a
+// running server: the project's file has gained the machine's scan interval, and the
+// reload answers it the way it answers any config that would not have loaded at all -
+// 400, the setting and the file both named, the line in the log - with the config that
+// was serving still serving.
+func TestReloadRefusesAProjectFileThatSetsAServerSetting(t *testing.T) {
+	f := reloadFixtureFor(t, agentsBlock("the prompt that keeps serving", 1))
+	logged := captureLog(t)
+
+	// The edit a person makes when they want this project scanned faster. The scan
+	// cadence is the process's, so this file is not where it goes.
+	f.writeRaw(t, "mailbox:\n  poll: 10ms\n")
+
+	code, body := postReload(t, f.holder, "127.0.0.1:5555")
+	if code != http.StatusBadRequest || body.Reloaded {
+		t.Fatalf("reload: %d %+v, want 400 and not reloaded", code, body)
+	}
+	for _, want := range []string{"does not load", "mailbox.poll", f.path, "project's config"} {
+		if !strings.Contains(body.Error, want) {
+			t.Errorf("the reason says %q, want it to name %q", body.Error, want)
+		}
+	}
+	if !logged.has("reload: refused", "mailbox.poll") {
+		t.Errorf("the log does not carry the refusal: %s", strings.Join(logged.lines(), "\n"))
+	}
+	if got := f.holder.current(); got != f.cfg {
+		t.Errorf("the refused reload published something anyway")
+	}
+	if got, want := f.holder.current().Mailbox.Poll, f.cfg.Mailbox.Poll; got != want {
+		t.Errorf("the live mailbox.poll = %s, want the %s the server started on", got, want)
 	}
 }
 

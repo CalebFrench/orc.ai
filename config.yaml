@@ -2,13 +2,14 @@
 # image, the router, the judge, the machine's cap and the three agents, and this file adds
 # or overrides only what is about this repository.
 
-# No secrets belong here: the model's credentials are ~/.pi/agent/auth.json, which the
-# container mounts. Only server.port, docker.workDir and the mailbox directories need a
-# restart to change; SIGHUP or POST /reload re-reads the rest.
+# The five settings a process can only have one of are the machine's, so naming them here
+# is refused rather than ignored: server.port, server.projects, agent.max,
+# agent.showEvents and mailbox.poll. The port containers reach this server on, through
+# host.docker.internal, is one of them; so is the cap on how many containers are up.
 
-server:
-  # The port containers reach this server on, through host.docker.internal.
-  port: 8765
+# No secrets belong here: the model's credentials are ~/.pi/agent/auth.json, which the
+# container mounts. Only docker.workDir and the mailbox directories need a restart to
+# change; SIGHUP or POST /reload re-reads the rest.
 
 docker:
   workDir: .

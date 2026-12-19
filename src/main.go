@@ -29,6 +29,9 @@ Usage:
   orc.ai task rename <ref> <name> rename a task
   orc.ai approve <ref> [<who>] undraft a task; with <who>, send it to that agent
   orc.ai complete <id>        merge a finished task's branch and move the ticket on
+  orc.ai project add <path>   watch a project: put it in server.projects
+  orc.ai project remove <path> stop watching it; nothing else is touched
+  orc.ai project list         the projects the machine's config watches
   orc.ai watch <ref>          follow one task until it is no longer in flight
   orc.ai status [bucket]      what is in the mailbox, one line per non-empty bucket
   orc.ai help                 print this message
@@ -38,7 +41,8 @@ Every <ref> is the task's full id, or a pattern with *.
 Flags:
   -config path           config file (default: ./config.yaml)
 
-See "orc.ai task help" for the task commands.
+See "orc.ai task help" for the task commands, and "orc.ai project help" for the list of
+projects one server watches.
 `
 
 func main() {
@@ -98,6 +102,8 @@ func run(args []string) int {
 	case "status":
 		runStatus(rest)
 		return 0
+	case "project":
+		return runProject(rest)
 	default:
 		fmt.Fprintf(os.Stderr, "orc.ai: unknown command %q\n\n", cmd)
 		fmt.Fprint(os.Stderr, usage)
@@ -198,6 +204,13 @@ func serve(cfgPath string) {
 	} else {
 		log.Print("Loaded config: built-in defaults only")
 	}
+
+	// The projects this process watches are server.projects in the machine's config,
+	// and the absence of any is worth a line of its own: a server watching nothing is
+	// one nobody's tickets are reaching, and it should not read as one whose mailbox
+	// just happens to be empty. Nothing watches the list yet - the command that edits
+	// it is `orc.ai project`, and serving the list is the ticket after this one.
+	log.Printf("Watching %s", watchedProjects(cfg))
 
 	// pi finds us through this file; agents have no other way to submit.
 	if err := writeMCPConfig(cfg); err != nil {

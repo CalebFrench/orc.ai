@@ -45,7 +45,7 @@ func workflowTicket(t *testing.T, dir string, h task.Header, prose, results stri
 	t.Helper()
 	path := writeTask(t, dir, h, prose)
 	if results != "" {
-		if err := appendResults(path, h.Agent, "run-1", results); err != nil {
+		if err := appendResults(path, h.Agent, "run-1", results, false); err != nil {
 			t.Fatalf("appendResults %s: %v", path, err)
 		}
 	}
@@ -1435,7 +1435,7 @@ func TestHandedOnTicketIsHeldByAnUnmetDependsOn(t *testing.T) {
 	path := writeTask(t, blocked, task.Header{
 		ID: ticket, Agent: "coder", Priority: 5, DependsOn: []string{dep},
 	}, "## "+ticket+"\n")
-	if err := appendResults(path, "coder", "run-1", "the work"); err != nil {
+	if err := appendResults(path, "coder", "run-1", "the work", false); err != nil {
 		t.Fatalf("appendResults: %v", err)
 	}
 
@@ -1498,7 +1498,7 @@ func TestRunAgentHandsOnAfterAWellEndedRun(t *testing.T) {
 	// The submission the run made, claimed in the store the way the SubmitResults
 	// tool claims it: this is what makes a run one that ended well.
 	stub := newSubmissions()
-	if !stub.take(rpcTestRun) {
+	if !stub.take(rpcTestRun, true) {
 		t.Fatal("the first submission is never refused")
 	}
 	runAgainstFakePi(t, cfg, agent, wip, script, stub, "")
@@ -1808,7 +1808,7 @@ func TestHandedOnTicketsWaitBehindTheAgentsMax(t *testing.T) {
 	const first, second = "first-1a2b3c4d", "second-5e6f7081"
 	for _, id := range []string{first, second} {
 		path := writeTask(t, blocked, headerOf(id, "coder"), "## "+id+"\n")
-		if err := appendResults(path, "coder", "run-1", "the work"); err != nil {
+		if err := appendResults(path, "coder", "run-1", "the work", false); err != nil {
 			t.Fatalf("appendResults %s: %v", id, err)
 		}
 		handOff(context.Background(), cfg, cfg.Agents["coder"], path)

@@ -10,15 +10,23 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// submitResultsIn is the whole of the tool: results, and nothing else. The run
-// header says which run is calling, that run's <task id>.<run id>.md.wip file says
-// which task it is, and that file's header says which agent it was routed to, so
-// there is no identity left for a model to mistype and no argument left for it to
-// be refused over.
+// submitResultsIn is the whole of the tool: the results, and what the run makes of
+// them. The run header says which run is calling, that run's <task id>.<run id>.md.wip
+// file says which task it is, and that file's header says which agent it was routed
+// to, so there is no identity left for a model to mistype.
 //
 // This is the only reason the header exists.
+//
+// goal_completed is required, and it is a *bool rather than a bool because absent has
+// to mean absent: false is the run claiming its work is incomplete, and silence is not
+// that claim. A pointer with no omitempty is required by the schema, so a call that
+// leaves it out is refused by the schema before the handler runs, and the handler
+// refuses the null a pointer does allow. Both answer with an error naming the argument,
+// as a tool result the run can reply to, and neither writes anything.
 type submitResultsIn struct {
 	Results string `json:"results" jsonschema:"the results of this task stage, in markdown. Write no line of three dashes: that separates submissions in the task file, and one submission is appended at a time."`
+
+	GoalCompleted *bool `json:"goal_completed" jsonschema:"true when the run completed what the ticket asked for; false when it is handing in incomplete work - out of time, blocked, or a piece deliberately left out. Required: send true or false, and when false say in results what is missing."`
 }
 
 type submitResultsOut struct {
@@ -60,9 +68,20 @@ func submitResults(cfg *OrcAiConfig, run string, submissions *submissions, in su
 		return "", fmt.Errorf("submit: %s results are empty; say what happened, even if it is that the work could not be done", run)
 	}
 
+	// The schema asks for goal_completed on every call, so reaching here without one
+	// means a null got through it. Both are refused the same way, with the argument
+	// named, and nothing is written.
+	if in.GoalCompleted == nil {
+		return "", fmt.Errorf("submit: %s goal_completed is required; send true when the ticket's work is done and false when you are handing in less", run)
+	}
+
+	goalCompleted := *in.GoalCompleted
+
 	// One submission per run, which is also what keeps the open append in the
-	// running phase from ever having two writers.
-	if !submissions.take(run) {
+	// running phase from ever having two writers. The run's claim about its own work is
+	// recorded here, with the claim: the ticket's history entry is written when the run
+	// ends, not now, and asks this tracker for it then.
+	if !submissions.take(run, goalCompleted) {
 		return "", fmt.Errorf("submit: %s already submitted results; a run gets one", run)
 	}
 
@@ -75,7 +94,10 @@ func submitResults(cfg *OrcAiConfig, run string, submissions *submissions, in su
 		return "", fmt.Errorf("submit: %s is running %s, which names no agent; refusing to file results nobody owns", run, path)
 	}
 
-	if err := appendResults(path, agent, run, in.Results); err != nil {
+	// The heading carries the claim on its own, without waiting for the history entry:
+	// it is written now, so a server that stops between this submission and the run's
+	// end loses the frontmatter copy and never the one a person reads.
+	if err := appendResults(path, agent, run, in.Results, !goalCompleted); err != nil {
 		submissions.release(run) // the write failed, so let the run try again
 		return "", fmt.Errorf("submit: %s %w", run, err)
 	}

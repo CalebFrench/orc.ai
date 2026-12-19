@@ -788,7 +788,7 @@ func TestReloadSharesTheMCPListener(t *testing.T) {
 
 	// /mcp is served by the same listener and is still itself: a session opens, and a
 	// submission from a run nobody started is refused the way it always was.
-	if out := mcpSession(t, https.URL+"/mcp", "run-1a2b3c4d", "the work"); !strings.Contains(out, "nothing is running") {
+	if out := mcpSubmit(t, https.URL+"/mcp", "run-1a2b3c4d", "the work", true); !strings.Contains(out, "nothing is running") {
 		t.Errorf("the listener serving /reload did not answer as the MCP endpoint: %s", out)
 	}
 

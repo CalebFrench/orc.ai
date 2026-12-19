@@ -40,9 +40,15 @@ and nothing more.`
 // work back. agent.submitInstructions replaces it.
 const defaultSubmitInstructions = `## Submitting results
 
-When you are done, call the SubmitResults tool exactly once, with one argument:
+When you are done, call the SubmitResults tool exactly once, with two arguments:
 
   results: what you did, what you found, and what the next agent needs to know
+
+  goal_completed: true when the run did what the ticket asked for; false when you are
+      handing in incomplete work - you ran out of time, you were blocked, or you left
+      a piece out on purpose. It is required, and there is no default: a call that
+      leaves it out is refused with an error naming it, which you can answer in your
+      next turn. Say in results what is missing and what it needs.
 
 You do not say who you are or which task this is. The orchestrator knows both from
 the run you were started with, and files your results under that task alone.

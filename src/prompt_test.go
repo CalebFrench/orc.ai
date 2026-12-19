@@ -110,6 +110,34 @@ func TestRenderPromptDefaultPreamble(t *testing.T) {
 	}
 }
 
+// goal_completed is required, so a run that was never told about it fails its first
+// submission. The prompt is part of the same change as the schema for that reason: every
+// agent is told the argument exists, that it is required, and when to send false.
+func TestRenderPromptNamesTheGoalArgument(t *testing.T) {
+	cfg, agent, path := promptFixture(t)
+
+	out, err := renderPrompt(cfg, agent, path)
+	if err != nil {
+		t.Fatalf("renderPrompt: %v", err)
+	}
+
+	for _, want := range []string{
+		"two arguments",
+		"goal_completed",
+		"required",
+		"out of time",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the submit instructions should say %q:\n%s", want, out)
+		}
+	}
+	// Both answers, not one of them: the point of requiring it is that a run states
+	// which it means.
+	if i := strings.Index(out, "goal_completed"); i < 0 || !strings.Contains(out[i:], "true") {
+		t.Errorf("the instructions should name both answers:\n%s", out)
+	}
+}
+
 // A template of the user's own can reach the config and either flavour of task
 // text.
 func TestRenderPromptOverride(t *testing.T) {

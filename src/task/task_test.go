@@ -274,3 +274,52 @@ func TestEncodeRoundTripCancelled(t *testing.T) {
 		t.Errorf("history[1].Exit = %d, want 137", got.History[1].Exit)
 	}
 }
+
+// A run that handed in work it called incomplete leaves that on its history entry, so
+// "was this stage unfinished" is answerable from the frontmatter. False is the only
+// thing written: a run that finished, and a run that never said, both leave the entry
+// as it always was, which is what keeps every ticket written before the field from
+// reading as anything but finished.
+func TestEncodeRoundTripGoalCompleted(t *testing.T) {
+	start := time.Date(2026, 11, 6, 0, 14, 3, 0, time.UTC)
+	end := time.Date(2026, 11, 6, 0, 15, 5, 0, time.UTC)
+	yes, no := true, false
+
+	in := Header{
+		ID: "half-a-job-1a2b3c4d", Agent: "coder", Priority: 5,
+		History: []HistoryEntry{
+			{Agent: "planner", Start: start, End: end, Exit: 0},
+			{Agent: "coder", Start: end, End: end.Add(4 * time.Minute), Exit: 0, GoalCompleted: &no},
+			{Agent: "reviewer", Start: end, End: end.Add(time.Minute), Exit: 0, GoalCompleted: &yes},
+		},
+	}
+
+	data, err := Encode(in, []byte("body\n"))
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	s := string(data)
+	if !strings.Contains(s, "goal_completed: false") {
+		t.Errorf("the unfinished entry should carry goal_completed: false:\n%s", s)
+	}
+	if n := strings.Count(s, "goal_completed"); n != 1 {
+		t.Errorf("goal_completed appears %d times, want 1 - neither a plain entry nor a "+
+			"finished one claims it, and true writes nothing:\n%s", n, s)
+	}
+
+	got, _ := decodeForTest(t, data)
+	if len(got.History) != 3 {
+		t.Fatalf("history = %+v, want 3 entries", got.History)
+	}
+	if e := got.History[1]; e.GoalCompleted == nil || *e.GoalCompleted {
+		t.Errorf("history[1].GoalCompleted = %v, want false", e.GoalCompleted)
+	}
+	if got.History[0].GoalCompleted != nil {
+		t.Errorf("history[0].GoalCompleted = %v, want nothing on an entry that never said", *got.History[0].GoalCompleted)
+	}
+	// The third entry said true, which is what an absent field already means, so it
+	// reads back as absent rather than as a second word for the same thing.
+	if got.History[2].GoalCompleted != nil {
+		t.Errorf("history[2].GoalCompleted = %v, want true read back as absent", *got.History[2].GoalCompleted)
+	}
+}

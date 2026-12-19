@@ -71,7 +71,8 @@ const childDeadline = 45 * time.Second
 // config file to name with -config, and that config as loadConfig hands it over,
 // with the mailbox directories absolute and inside the directory. Two things are
 // added because the tests here ask about a server rather than about approve: a
-// port nothing else holds, named in the config so a test can say the line under
+// port nothing else holds, named in the machine's config - the port is the server's
+// setting, so a project's file may not say it - so a test can say the line under
 // test left it alone, and one queued ticket in the active directory.
 //
 // The port, the default agent directory (./orc-agent, so under that same root) a
@@ -94,16 +95,17 @@ func newUsageMailbox(t *testing.T) usageMailbox {
 	root := t.TempDir()
 	t.Chdir(root)
 
-	const body = `server:
-  port: %d
-agents:
+	const body = `agents:
   coder:
     provider: fake
     model: fake-model
 `
 	cfgPath := "config.yaml"
 	port := freePort(t)
-	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf(body, port)), 0o644); err != nil {
+	// The port is the server's setting, so the machine's layer is what names it: a
+	// project's file that does is refused.
+	writeGlobal(t, fmt.Sprintf("server:\n  port: %d\n", port))
+	if err := os.WriteFile(cfgPath, []byte(body), 0o644); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 

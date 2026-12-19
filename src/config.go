@@ -443,6 +443,9 @@ type AgentSettings struct {
 	//
 	// live: read per run, when that run's renderer is built, so a reload turns the
 	// record lines on for the next run, and off again, without a restart.
+	//
+	// server-level: one process renders every run's log the same way, so this is the
+	// machine's setting to make and a project's file naming it is refused.
 	ShowEvents bool `yaml:"showEvents"`
 
 	// Max is the machine's limit on our containers at once, across agents and across
@@ -451,13 +454,16 @@ type AgentSettings struct {
 	// docker daemon reports by their labels and reserved under a lock every server on
 	// the machine takes. See capacity.go.
 	//
-	// It defaults to 4, which is deliberately not 1: the number is machine-wide now, so
-	// a default of one would mean every project whose config omits agent.max running a
-	// single container in the whole machine, and refusing to start anything at all while
-	// some other project's container happens to be up. Zero or less means no cap - the
-	// reading a config that defaulted nothing has to mean - and a project may still raise
-	// the number above its neighbours', which is what layering costs and this repo's own
-	// config.yaml spells out.
+	// It defaults to 4, which is deliberately not 1: the number is machine-wide, so a
+	// default of one would mean a machine whose config said nothing running a single
+	// container in total, and refusing to start anything at all while some other
+	// server's container happens to be up. Zero or less means no cap - the reading a
+	// config that defaulted nothing has to mean.
+	//
+	// server-level: the cap counts the containers up on the machine, which is one
+	// number for the whole process and not one per tree, so a project's file naming it
+	// is refused. What a project may still set is its own agents', at
+	// agents.<name>.max, which caps one agent's runs within this cap.
 	//
 	// reload: read on every tick, alongside each agent's own agents.<name>.max, so a
 	// reload that raises it can let a queued ticket start on the next tick and one
@@ -652,6 +658,79 @@ func (d DecisionSettings) DecisionKey() (key, source string, err error) {
 	return "", "", nil
 }
 
+// The config is written at two levels, and every setting belongs to exactly one of
+// them.
+//
+// The server's are the ones a process can only have one of: the port it listens on,
+// the projects it watches, the cap on how many containers are up on the machine, how
+// it renders a log, and how often it scans. A project's file that names one is refused
+// rather than ignored: a second opinion on the port, the cap or the cadence would be
+// obeyed by nobody or by everybody, and a setting quietly dropped is worse than a file
+// that will not load.
+//
+// A project's are everything about a tree, a mailbox or an agent. The machine's file
+// may name those too, as the default every project inherits; a project that names one
+// uses its own for the runs it owns.
+//
+// serverSettings and settingLevel are the split, in one place, and the merge asks them
+// for every key a layer sets.
+type configLevel int
+
+const (
+	// projectLevel is a setting about one tree, one mailbox or one set of agents:
+	// the machine's value is the default, and a project's own value wins for that
+	// project.
+	projectLevel configLevel = iota
+	// serverLevel is a setting a process can only have one of, so only the
+	// machine's file may say it.
+	serverLevel
+)
+
+// String spells the level out: whose setting a path is, which is the question, and not
+// something 0 and 1 answer.
+func (l configLevel) String() string {
+	if l == serverLevel {
+		return "the server's"
+	}
+	return "a project's"
+}
+
+// serverSettings is the whole of the split: the settings a process can only have one
+// of, each with the reason it is the process's rather than the tree's. Everything the
+// config can set that is not in here is a project's, and the machine's value of it is
+// the default a project inherits.
+var serverSettings = map[string]string{
+	"server.port":      "a process binds one port, and every container it starts is told that one",
+	"server.projects":  "the projects one server watches belong to that process, not to a tree",
+	"agent.max":        "it holds to one number of containers up on this machine at once, counted across every project",
+	"agent.showEvents": "one process renders every log line the same way",
+	"mailbox.poll":     "a process scans on one cadence, and it cannot scan two",
+}
+
+// settingLevel answers, for a dotted setting path spelled the way configDiff spells
+// them - agent.decision.model, agents.coder.max - which level of the config owns it.
+// The server's five are all exact leaves, so everything below a name the file invents,
+// an agent's own max among them, is a project's.
+func settingLevel(path string) configLevel {
+	if _, ok := serverSettings[path]; ok {
+		return serverLevel
+	}
+	return projectLevel
+}
+
+// configLayer is one of the two files the config is read from: which of the two levels
+// a file writes at.
+type configLayer int
+
+const (
+	// machineLayer is this machine's own config, which holds the server's settings
+	// and the defaults for every project setting.
+	machineLayer configLayer = iota
+	// projectLayer is one project's file: the -config argument, ./config.yaml by
+	// default. Its server-level settings are refused.
+	projectLayer
+)
+
 // OrcAiConfig is the whole configuration, and the thing a reload replaces.
 //
 // Every setting in it is one of three kinds, and each field says which:
@@ -719,11 +798,26 @@ type OrcAiConfig struct {
 		// connect back to through host.docker.internal. Defaults to 8765, which is
 		// open to them.
 		//
+		// server-level: one process binds one port, so only the machine's file may
+		// name it, and a project's file that does is refused.
+		//
 		// restart: it is a bound socket. The listener is opened once, at startup, and
 		// the mcp.json the containers are handed names that port as the way back to
 		// this server - so a reload that moved it would leave the running server on
 		// one port and every future container told to reach another.
 		Port int16 `yaml:"port"`
+
+		// Projects is the list of the projects this server watches. An empty list is
+		// the default, and which project a process serves on its own is settled the
+		// way it always was: by the -config it was started with.
+		//
+		// server-level, like the port: a process watches one list, so this is the
+		// machine's setting to write and a project's file naming it is refused.
+		//
+		// Nothing reads it yet. The command that writes it and the server that watches
+		// it are later tickets; all this ticket does is make the key legal rather than
+		// an unknown one a layer is refused for.
+		Projects []string `yaml:"projects"`
 	} `yaml:"server"`
 
 	Docker struct {
@@ -815,6 +909,9 @@ type OrcAiConfig struct {
 
 		// Poll is how often the active directory is scanned.
 		//
+		// server-level: a process scans on one cadence, so this is the machine's
+		// setting to make and a project's file naming it is refused.
+		//
 		// live: the scan re-arms its own timer from the live config, so the wait
 		// after a reload is the new interval and a reload that made it shorter shows
 		// up on the next tick. Zero falls back to DefaultMailboxPoll.
@@ -840,6 +937,11 @@ type OrcAiConfig struct {
 // A yaml decoder only sets the keys a file mentions, so a project can override one
 // setting and inherit everything else from the machine. Blocks, maps and lists merge
 // and replace as decodeConfig describes.
+//
+// Each layer is read at its own level: the machine's file may set anything, and what
+// it sets of a project's settings is the default every project inherits, while a
+// project's file is refused for naming one of the server's settings - which is what
+// makes one machine config honest about what it shares. See settingLevel.
 //
 // Relative paths are resolved against the working directory, not the file they came
 // from, so the machine's file should hold absolute paths or nothing at all.
@@ -881,11 +983,12 @@ func loadConfig(path string) (*OrcAiConfig, error) {
 	for _, layer := range []struct {
 		file     string
 		optional bool
+		level    configLayer
 	}{
-		{global, true},
-		{path, defaulted},
+		{global, true, machineLayer},
+		{path, defaulted, projectLayer},
 	} {
-		if err := decodeConfig(layer.file, cfg); err != nil {
+		if err := decodeConfig(layer.file, cfg, layer.level); err != nil {
 			if layer.optional && errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
@@ -929,9 +1032,15 @@ func globalConfigPath() (string, error) {
 	return filepath.Join(home, ".config", "orc.ai", "config.yaml"), nil
 }
 
-// decodeConfig reads one layer over what cfg already holds. Unknown keys are an
-// error rather than a shrug, because a typo that is quietly ignored is how an agent
-// ends up running the machine's model instead of the project's.
+// decodeConfig reads one layer over what cfg already holds, at the level that layer
+// writes at. Unknown keys are an error rather than a shrug, because a typo that is
+// quietly ignored is how an agent ends up running the machine's model instead of the
+// project's.
+//
+// A project's layer is asked, once its keys are known, which level each of them is
+// written at, and is refused for naming one of the server's: see
+// refuseServerSettingsIn. The check is here rather than in validate because only the
+// layer knows the file it came from, which is the thing a refusal has to name.
 //
 // Blocks in the config struct merge field by field, which is what makes the layers
 // work at all. Maps replace per key, so overriding one field of an agent named in the
@@ -947,7 +1056,7 @@ func globalConfigPath() (string, error) {
 // Nothing removes a key. A lower layer's scalar has to be shadowed, and there is no
 // syntax for "the machine defined an agent I don't want"; a list is the one place a
 // layer can say "not these", with !reset.
-func decodeConfig(path string, cfg *OrcAiConfig) error {
+func decodeConfig(path string, cfg *OrcAiConfig, level configLayer) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -968,8 +1077,105 @@ func decodeConfig(path string, cfg *OrcAiConfig) error {
 		}
 		return fmt.Errorf("%s: %w", path, err)
 	}
+	// The document decoded, so every key in it is one the config knows and the only
+	// question left about its writing is which level it wrote at.
+	if err := refuseServerSettingsIn(path, level, data); err != nil {
+		return err
+	}
 	cfg.applyMountLists(lower)
 	return nil
+}
+
+// refuseServerSettingsIn is the level check the merge makes: a project's file may set
+// what is about its tree, its mailbox and its agents, and is refused for naming a
+// setting a process can only have one of. The port, the cap and the scan cadence are
+// the process's, and a second opinion on them would be obeyed by nobody or by
+// everybody - which is why the refusal names the setting, the file that wrote it and
+// the reason, rather than letting the value pass and stand for nothing.
+//
+// The machine's layer is not checked. It holds the server's settings, and what it
+// holds of a project's is the default every project inherits.
+//
+// A reload reports this the way it reports any other load failure, so the live config
+// keeps serving; see configHolder.reload.
+func refuseServerSettingsIn(path string, level configLayer, data []byte) error {
+	if level != projectLayer {
+		return nil
+	}
+	written, err := settingPathsIn(data)
+	if err != nil {
+		// The decode above read this same document, so there is nothing for this to
+		// find that it did not; name the file the way that one does.
+		return fmt.Errorf("%s: %w", path, err)
+	}
+
+	var bad []string
+	for _, setting := range written {
+		if settingLevel(setting) != serverLevel {
+			continue
+		}
+		bad = append(bad, fmt.Sprintf("%s, because %s", setting, serverSettings[setting]))
+	}
+	if len(bad) == 0 {
+		return nil
+	}
+	return fmt.Errorf("config: %s is a project's config, so it cannot set %s; the machine's config is where that belongs",
+		path, strings.Join(bad, "; "))
+}
+
+// settingPathsIn are the dotted setting paths one layer's document sets, in the order
+// it writes them, spelled the way configDiff spells them: server.port, agent.max,
+// agents.coder.model. A setting that is a list, or a map of values the file has no name
+// for, is reported as that setting - docker.mounts, agents.coder.next - since which
+// level owns a setting is settled by the setting and not by an entry of it.
+//
+// A merge key is followed to the node it merges, so a setting pulled in with `<<` is
+// one the file set too. An empty file, or one holding only comments, sets nothing.
+func settingPathsIn(data []byte) ([]string, error) {
+	var doc yaml.Node
+	if err := yaml.NewDecoder(bytes.NewReader(data)).Decode(&doc); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+		return nil, nil // a document holding no mapping sets no setting; decoding it says so
+	}
+	var out []string
+	collectSettingPaths(doc.Content[0], "", &out)
+	return out, nil
+}
+
+// collectSettingPaths walks one node of a config document, naming each leaf by the keys
+// above it. A mapping's own path is not a setting - `agent:` with `max:` under it sets
+// agent.max and nothing beside it - and anything else is a value, so its path is.
+func collectSettingPaths(node *yaml.Node, path string, out *[]string) {
+	if node.Alias != nil {
+		node = node.Alias // an alias is the node it points at, written twice
+	}
+	if node.Kind != yaml.MappingNode {
+		if path != "" {
+			*out = append(*out, path)
+		}
+		return
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		key, value := node.Content[i], node.Content[i+1]
+		if key.Tag == "!!merge" { // `<<: *base` sets base's keys here, at this path
+			collectSettingPaths(value, path, out)
+			continue
+		}
+		name := strings.TrimSpace(key.Value)
+		if name == "" {
+			continue
+		}
+		child := name
+		if path != "" {
+			child = path + "." + name
+		}
+		collectSettingPaths(value, child, out)
+	}
 }
 
 // accumulatedMounts is the two places a layer may name a mount list, held aside while

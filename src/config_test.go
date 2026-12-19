@@ -168,8 +168,11 @@ agents:
 	}
 }
 
-// A project raising a limit above the machine's is deliberate: the merged number is
-// what that server runs, and the lock (later) compares it against one shared count.
+// A project raising one of its own agents' caps above the machine's is deliberate: the
+// merged number is what that server runs, and the lock (see capacity.go) compares it
+// against one shared count. agent.max is not one of the numbers it may raise: the cap
+// holds to one count of containers on the machine, so it is the server's setting and
+// TestServerSettingsAreRefusedInAProjectConfig is that refusal.
 func TestProjectMayRaiseLimits(t *testing.T) {
 	writeGlobal(t, `
 agent:
@@ -184,8 +187,6 @@ agents:
 	// replacing wholesale costs; TestIncompleteAgentOverrideIsRefused is the other
 	// side of the same rule.
 	writeLocal(t, `
-agent:
-  max: 6
 agents:
   planner:
     provider: p
@@ -198,8 +199,10 @@ agents:
 		t.Fatalf("loadConfig: %v", err)
 	}
 
-	if cfg.Agent.Max != 6 {
-		t.Errorf("agent.max = %d, want the project's 6", cfg.Agent.Max)
+	// The machine's cap reaches the project as the number it runs on, since a project
+	// has no say in it.
+	if cfg.Agent.Max != 1 {
+		t.Errorf("agent.max = %d, want the machine's 1: it is the server's setting", cfg.Agent.Max)
 	}
 	if got := cfg.Agents["planner"].Max; got != 3 {
 		t.Errorf("agents.planner.max = %d, want the project's 3", got)
@@ -257,7 +260,8 @@ func TestTheDefaultMachineCapDoesNotSerialiseTheMachine(t *testing.T) {
 		t.Errorf("machineMax with no config at all = %d, want room for more than one container on the machine", got)
 	}
 
-	writeLocal(t, "agent:\n  max: 0\n")
+	// The cap is the server's setting, so it is the machine's file that says it.
+	writeGlobal(t, "agent:\n  max: 0\n")
 	cfg, err = loadConfig("")
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)

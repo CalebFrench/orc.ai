@@ -2,6 +2,13 @@
 // command that names a task resolves its reference here and nowhere else, so
 // every command accepts the same references - a full id, or a pattern with * -
 // and says the same thing when a reference does not name exactly one task.
+//
+// The directories handed in are always one project's. A command has picked its project
+// and split off any `<project>:` prefix before it gets here - see selectProject and
+// project.refProject - so what reaches resolveOne is a bare reference and the mailbox of
+// the project it belongs to, and "the same id is in two projects" is not a case this
+// resolver can see, never mind report. The paths it prints in a refusal are absolute, so
+// a refusal says which project was searched without needing a column for it.
 package main
 
 import (

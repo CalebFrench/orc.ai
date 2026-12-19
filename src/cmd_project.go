@@ -39,8 +39,10 @@ remove     drop <path> from the list and print the one it dropped. Nothing else:
            mailbox, its tickets, its worktrees, its branches and its logs stay exactly
            as they are. A path that is no longer watched is not a path that is being
            deleted, so this command never opens any of them - a project whose directory
-           has already been moved away can still be taken off the list. orc.ai task
-           remove <ref> is the command that takes a task's pieces away.
+           has already been moved away can still be taken off the list. An entry written
+           as a relative path means no directory, since the machine's file has none to
+           measure it from, and it is dropped by naming it exactly as the file spells
+           it. orc.ai task remove <ref> is the command that takes a task's pieces away.
 
 list       print the paths the file holds, one per line, in the order the file lists
            them. A file that lists none says so.

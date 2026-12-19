@@ -10,7 +10,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -36,14 +35,17 @@ const (
 )
 
 const watchUsage = `Usage:
-  orc.ai watch [-config file] [-timeout d] <ref>
+  orc.ai watch [-C dir] [-config file] [-timeout d] <ref>
   orc.ai watch help
 
 Follow one task through the mailbox until it is no longer in flight: which
 run it is, that it started, that it is still going, and how it ended. A task
 already finished prints its last run and returns.
 
-  <ref>  the task's full id, or a pattern with *
+  <ref>  the task's full id, or a pattern with *, in the project the command is
+         about - the directory it was run in, or the one -C names. Spell it
+         <project>:<ref> to follow another project's run without a cd; a bare
+         reference is looked for in that project alone.
 
 Exit codes:
   0    the run finished with exit 0
@@ -53,7 +55,9 @@ Exit codes:
   130  the watch was interrupted
 
 Flags:
-  -config path  config file (default ./config.yaml)
+  -C path       the project directory (default: the working directory)
+  -config path  the machine's config file - the server's port, cap and list of
+                projects (default ~/.config/orc.ai/config.yaml)
   -timeout d    give up after this long (default 0, wait forever)
 `
 
@@ -86,7 +90,7 @@ func watchCommand(args []string) {
 	}
 
 	fs := flag.NewFlagSet("orc.ai watch", flag.ExitOnError)
-	cfgPath := fs.String("config", "", "config file")
+	machineFile, projectDir := projectFlags(fs)
 	timeout := fs.Duration("timeout", 0, "give up after this long (0 waits forever)")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, watchUsage) }
 	fs.Parse(args)
@@ -95,12 +99,21 @@ func watchCommand(args []string) {
 		fs.Usage()
 		os.Exit(2)
 	}
-	ref := fs.Arg(0)
 
-	cfg, err := loadConfig(*cfgPath)
+	// The project says whose mailbox the task is in and whose runs the log directory
+	// holds, so both come from the selected one - including when the reference names
+	// another project outright.
+	sel, err := selectProject(*machineFile, *projectDir)
 	if err != nil {
-		log.Fatal(err)
+		fmt.Fprintf(os.Stderr, "orc.ai watch: %v\n", err)
+		os.Exit(2)
 	}
+	proj, ref, err := sel.refProject(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "orc.ai watch: %v\n", err)
+		os.Exit(2)
+	}
+	cfg := proj.cfg
 
 	// Ctrl-C ends the wait, the same as it ends the server.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

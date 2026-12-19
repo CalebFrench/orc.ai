@@ -11,6 +11,16 @@
 # container mounts. Only docker.workDir and the mailbox directories need a restart to
 # change; SIGHUP or POST /reload re-reads the rest.
 
+# `orc.ai serve` does not read this file. A server is a machine's process: it comes up on
+# the built-in defaults plus ~/.config/orc.ai/config.yaml and nothing else, so until the
+# ticket that makes a server read each project it lists lands, anything a *server* needs
+# belongs in that machine's file, not here. For this repository that is agent.logDir and
+# the two docker.mounts below - a run this server starts would have no log directory and no
+# way to reach the model provider or to submit. The commands that work on one project
+# (`task`, `approve`, `complete`, `watch`, `status`) do read this file: it is this project's
+# config, found by the directory it sits in, and `-C .` - or no flag at all, here - is what
+# points a command at it.
+
 docker:
   workDir: .
   agentDir: ./orc-agent

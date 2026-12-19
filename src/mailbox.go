@@ -437,7 +437,11 @@ func finished(m task.Match, complete string) bool {
 // matches nothing names work that does not exist yet: it contributes no id,
 // holds the waiting task to no one, and nothing is refused or logged for it.
 // A reference that matches several tasks contributes all of them, so a
-// pattern waits for everything it touches.
+// pattern waits for everything it touches. One reference is not asked about at
+// all: a `<project>:` on the front of it can match nothing in this mailbox by
+// construction, and dependencyGate refuses that ticket before it gets here, so
+// "matches nothing" keeps meaning "that ticket is not written yet" rather than
+// "that ticket was written against another project".
 func dependencyMatches(cfg *OrcAiConfig, refs []string) map[string]bool {
 	done := map[string]bool{}
 	for _, ref := range refs {
@@ -469,9 +473,11 @@ func unmetIDs(done map[string]bool) []string {
 // dependencyGate is the depends-on check for a task the claim is about to
 // make, before the run gets a slot: it answers what the ticket waits on -
 // the ids its references resolve to that are not yet finished - or an error
-// when the ticket will never become claimable: a self-dependency or a cycle
-// in the graph. A ticket with no depends-on waits on nothing, and the check
-// reads the mailbox only: it moves no file and starts no run.
+// when the ticket will never become claimable: a self-dependency, a cycle in
+// the graph, or a reference with another project's name on the front of it,
+// which matches nothing here and so would wait for nobody. A ticket with no
+// depends-on waits on nothing, and the check reads the mailbox only: it moves
+// no file and starts no run.
 func dependencyGate(cfg *OrcAiConfig, path string) (unmet []string, err error) {
 	data, rerr := os.ReadFile(path)
 	if rerr != nil {
@@ -484,10 +490,31 @@ func dependencyGate(cfg *OrcAiConfig, path string) (unmet []string, err error) {
 	if len(header.DependsOn) == 0 {
 		return nil, nil
 	}
+	// A reference with a `<project>:` on the front of it can never be answered here: a task
+	// id holds no colon, and a dependency reaches only this project's mailbox. Left to the
+	// resolver it matches nothing, and "matches nothing" is this gate's answer for "waits on
+	// nobody" - the ticket would run early, with no word said about the wait it was written
+	// to have. So it is refused where the reason can be given, the way a self-dependency is
+	// refused below, and the ticket goes back to blocked for a person to fix.
+	for _, ref := range header.DependsOn {
+		if strings.Contains(ref, refProjectSep) {
+			return nil, impossibleDependency(task.Stem(path, cfg.Mailbox.TaskExt), ref)
+		}
+	}
 	if loop := dependencyLoop(cfg, task.Stem(path, cfg.Mailbox.TaskExt)); loop != nil {
 		return nil, loopError(loop)
 	}
 	return unmetIDs(dependencyMatches(cfg, header.DependsOn)), nil
+}
+
+// impossibleDependency is a depends-on reference that no ticket in this mailbox can ever
+// answer, because it carries another project's name on the front of it. The refusal says
+// what to do instead - name the ticket here, or drop the line - because the alternative,
+// letting a reference that matches nothing stand, is not an answer anyone reads: the gate
+// would wait for nobody and the ticket would run as though it had no dependency at all.
+func impossibleDependency(id, ref string) error {
+	return fmt.Errorf("%s: depends-on %q has a project on the front of it, and a dependency reaches no other project: no ticket here can ever match it, so the line would hold %s to nothing. Drop the project from the reference and name a ticket in this mailbox, or drop the line - see \"orc.ai task help\"",
+		id, ref, id)
 }
 
 // dependencyLoop reports the loop the expanded depends-on graph holds that

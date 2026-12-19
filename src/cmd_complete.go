@@ -21,7 +21,7 @@ import (
 )
 
 const completeUsage = `Usage:
-  orc.ai complete [-config file] <id>
+  orc.ai complete [-C dir] [-config file] <id>
   orc.ai complete help
 
 Finish a blocked ticket from its branch: merge the branch into main with a
@@ -32,7 +32,10 @@ pushed, and nothing about a run is touched - no ticket frozen, no history
 entry, no container.
 
   <id>  the task name, its full id, or its filename, as long as it is unique
-        among the blocked tasks
+        among the blocked tasks of the project the command is about - the
+        directory it was run in, or the one -C names. <project>:<id> names
+        another project's ticket; a bare one is never looked for outside the
+        project, and the merge lands in that project's repository.
 
 A failure is a refusal that removes nothing:
 
@@ -69,7 +72,9 @@ Exit codes:
   2  usage
 
 Flags:
-  -config path  config file (default ./config.yaml)
+  -C path       the project directory (default: the working directory)
+  -config path  the machine's config file - the server's port, cap and list of
+                projects (default ~/.config/orc.ai/config.yaml)
 `
 
 // runComplete is the top-level "complete" subcommand: the one a person runs
@@ -86,7 +91,7 @@ func runComplete(args []string) {
 	}
 
 	fs := flag.NewFlagSet("orc.ai complete", flag.ExitOnError)
-	cfgPath := fs.String("config", "", "config file")
+	machineFile, projectDir := projectFlags(fs)
 	fs.Usage = func() { fmt.Fprint(os.Stderr, completeUsage) }
 	fs.Parse(args)
 	if fs.NArg() != 1 {
@@ -95,12 +100,21 @@ func runComplete(args []string) {
 		os.Exit(2)
 	}
 
-	cfg, err := loadConfig(*cfgPath)
+	// The project decides which repository main is in, which is the one thing about a
+	// completion nobody wants guessed at.
+	sel, err := selectProject(*machineFile, *projectDir)
 	if err != nil {
-		log.Fatal(err)
+		fmt.Fprintf(os.Stderr, "orc.ai complete: %v\n", err)
+		os.Exit(2)
 	}
+	proj, ref, err := sel.refProject(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "orc.ai complete: %v\n", err)
+		os.Exit(2)
+	}
+	cfg := proj.cfg
 
-	code, err := completeTask(cfg, fs.Arg(0), os.Stdout)
+	code, err := completeTask(cfg, ref, os.Stdout)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "orc.ai complete: %v\n", err)
 	}

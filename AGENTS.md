@@ -3,6 +3,33 @@
 Go MCP server plus a mailbox watcher that runs `pi` agents in Docker against tasks it
 finds in `tickets/`. The module lives in `src/`.
 
+## Which config a command reads
+
+A project is a directory holding a `config.yaml`. The commands that work on one project
+(`task`, `approve`, `complete`, `watch`, `status`) read the machine's file -
+`~/.config/orc.ai/config.yaml`, or whatever `-config` names - and that project's
+`config.yaml` over it, with the project's directory as the base for every relative path in
+either. The project is the directory the command was run in, or the one `-C` names; a task
+reference resolves inside it, and `<project>:<ref>` is the only way to name another
+project's ticket.
+
+A directory holding no `config.yaml` is no project, and the two ways of getting there are
+answered differently on purpose: `-C` pointed at one is refused, because `-C` promises a
+project, while a command run in one works on the tickets under that directory, which is what
+a mailbox with no project's config over it has always been. Neither reads `server.projects`
+as the project underfoot; the list is what `<project>:<ref>`, `status -all` and `serve` use.
+A name is the base name of the project's directory through every symlink, so two projects
+with one directory name cannot be told apart by name - the refusal says so, and `-C <dir>`
+is the way to pick one.
+
+`serve`, and `project add|remove|list`, are about the machine: none of them offers `-C`,
+and none reads the working directory as a project. A server comes up on the built-in
+defaults plus the machine's file and reads no `./config.yaml` at all. That costs this
+checkout something today: `agent.logDir` and the two `docker.mounts` in this repository's
+`config.yaml` are settings the runs a server starts need, so until the ticket that makes a
+server read each project in `server.projects` lands, they have to be in
+`~/.config/orc.ai/config.yaml` for `orc.ai serve` to work from here.
+
 ## Building and testing without writing to the tree
 
 Whether your run can write here depends on which agent you are, so check before you rely

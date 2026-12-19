@@ -657,6 +657,46 @@ func TestStatusRefusesAnUnknownBucket(t *testing.T) {
 	}
 }
 
+// The bucket names live in three places that have to agree: the order the summary prints,
+// the argument position that decides whether a word is a bucket or a project, and the
+// switch in named that answers a name with its tasks. A state added to one and not to
+// another is a bucket the report prints and the command line refuses, or one the command
+// line offers and the report answers with "no bucket", and only a test notices which. So
+// every name in the list is asked of one mailbox that holds a task in each of them.
+func TestStatusAnswersEveryBucketItNames(t *testing.T) {
+	cfg := statusTestCfg(t)
+	now := time.Now().Truncate(time.Second)
+	setupStatusMailbox(t, cfg, now)
+
+	// Every label the summary prints is a name the argument position takes, which is the
+	// direction that leaves somebody reading a bucket they cannot ask for.
+	code, summary, err := report(t, cfg, "", now)
+	if err != nil || code != 0 {
+		t.Fatalf("status: code %d, err %v\n%s", code, err, summary)
+	}
+	for _, line := range strings.Split(summary, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue // the blank at the end of the output, and any line that is no count
+		}
+		// The first word only: `executing coder` is the bucket plus its agent, and the
+		// argument position decides on the word in front.
+		if !isStatusBucket(fields[0]) {
+			t.Errorf("the summary prints bucket %q, which `status %s` would read as a project or refuse:\n%s", fields[0], fields[0], summary)
+		}
+	}
+
+	// And every name the argument position takes is answered here, not refused as a name
+	// nothing knows. The two-word forms ride along: `executing <agent>` is the same switch.
+	for _, name := range append(append([]string{}, statusBucketNames...), "executing coder", "executing review") {
+		code, got, err := report(t, cfg, name, now)
+		if code != 0 || err != nil {
+			t.Errorf("status %q on a mailbox holding every state: code %d, err %v. a name in statusBucketNames that the report cannot answer is the drift, not this fixture.\n%s",
+				name, code, err, got)
+		}
+	}
+}
+
 // An empty mailbox prints one line saying so rather than nothing, and it is
 // still a 0: printing buckets - even the line that there are none - is
 // success.

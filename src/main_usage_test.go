@@ -66,6 +66,18 @@ const (
 // read the moment this runs out rather than at the package timeout ten minutes on.
 const childDeadline = 45 * time.Second
 
+// serveUp is the ceiling on the wait for a line that is *meant* to become a server, and
+// serveWitnessPoll is how often its witness is asked on the way. The witness is the port,
+// which is bound a fraction of a second after the line starts, so the answer is there well
+// inside the ceiling and asking for it is what keeps a test that wants to know a server came
+// up from spending childDeadline finding out. A line that answers and returns - a serve that
+// refused its config, or one that died on the way to the listener - comes back inside the
+// ceiling, and the parent tells the two apart by whether the child is still up.
+const (
+	serveUp          = 5 * time.Second
+	serveWitnessPoll = 50 * time.Millisecond
+)
+
 // usageMailbox is one test mailbox a command line can be pointed at, and the
 // sibling of newApproveMailbox in main_test.go: its own working directory, a
 // config file to name with -config, and that config as loadConfig hands it over,
@@ -193,16 +205,45 @@ type childLine struct {
 	// dispatch can only mean it went into serve.
 	returned bool
 
-	// heldPort is what the port witness said at the moment the parent gave up on
-	// the line - the only moment that answer means anything, since after the kill
-	// the kernel hands the number back. Unset for a line that came back, which
-	// assertServedNothing checks for itself.
+	// heldPort is what the port witness said about a child the parent did not see come
+	// back - read while it was still up, whether the parent gave up at the deadline or a
+	// poll found the port held under it. It has to be read then: after the kill the kernel
+	// hands the number back. Unset for a line that came back, which assertServedNothing
+	// checks for itself.
 	heldPort bool
 }
 
 // runLine runs one command line in a child copy of this test binary, in the
 // fixture's directory, and waits childDeadline for it to finish.
 func (m usageMailbox) runLine(t *testing.T, args ...string) childLine {
+	t.Helper()
+
+	// The witness a live child leaves is the port: a line that has gone into serve holds
+	// it, and after the kill the kernel hands the number back.
+	return runLineInChild(t, m.root, func() bool { return !m.portFree() }, args...)
+}
+
+// runLineInChild is one command line run in a child copy of this test binary, started in
+// dir and waited on for childDeadline.
+//
+// A child rather than a call to run, because a command that ends the process ends it: the
+// task commands finish with os.Exit, which in the test binary would take the whole run down
+// with it, and so does the refusal a flag set running in ExitOnError mode gives - which is
+// how `serve` refuses a flag it does not take. What such a line read is legible only from
+// outside: the exit code, the two streams, and what the tree looks like afterwards.
+//
+// atDeadline is what the parent reads off a child still up when the deadline goes, before
+// stopping it - the witnesses that need a live process. It may be nil, for a line with no
+// such witness and no reason to hang. Nothing asks it before the deadline here: see
+// runLineWaitingInChild for the one line that has a witness worth polling.
+func runLineInChild(t *testing.T, dir string, atDeadline func() bool, args ...string) childLine {
+	t.Helper()
+	return runLineWaitingInChild(t, dir, childDeadline, 0, atDeadline, args...)
+}
+
+// runLineWaitingInChild is runLineInChild with the wait named: childDeadline for a line
+// that must come back, serveUp for the one line whose answer is that it is still running.
+func runLineWaitingInChild(t *testing.T, dir string, wait, poll time.Duration, atDeadline func() bool, args ...string) childLine {
 	t.Helper()
 
 	line, err := json.Marshal(args)
@@ -215,8 +256,8 @@ func (m usageMailbox) runLine(t *testing.T, args ...string) childLine {
 	// started a server has a log to write. Files also let the parent read what is
 	// there the moment it gives up on the child, with no copying goroutine in the
 	// way of it.
-	dir := t.TempDir()
-	outPath, errPath := filepath.Join(dir, "stdout"), filepath.Join(dir, "stderr")
+	capture := t.TempDir()
+	outPath, errPath := filepath.Join(capture, "stdout"), filepath.Join(capture, "stderr")
 	out, err := os.Create(outPath)
 	if err != nil {
 		t.Fatalf("create the stdout capture: %v", err)
@@ -229,7 +270,7 @@ func (m usageMailbox) runLine(t *testing.T, args ...string) childLine {
 	cmd := exec.Command(os.Args[0], "-test.run=^"+usageChildTest+"$", "-test.timeout=2m")
 	cmd.Env = append(os.Environ(),
 		usageChildArgsEnv+"="+string(line),
-		usageChildRootEnv+"="+m.root)
+		usageChildRootEnv+"="+dir)
 	cmd.Stdout, cmd.Stderr = out, errf
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start a child on %v: %v", args, err)
@@ -248,17 +289,48 @@ func (m usageMailbox) runLine(t *testing.T, args ...string) childLine {
 		got     childLine
 		heldNow bool
 	)
-	select {
-	case <-done:
-		got.returned = true
-		got.code = cmd.ProcessState.ExitCode()
-	case <-time.After(childDeadline):
-		// Still up, so read the witnesses that need a live process before stopping
-		// it. The rest - the tree, the ticket - are read afterwards like every
-		// other test's, and they are what says whether this line wrote anything.
-		heldNow = !m.portFree()
-		_ = cmd.Process.Kill()
-		<-done
+
+	// Two ways this wait ends. Coming back is the one every line but `serve` takes. The
+	// other is the witness saying the line got as far as it was meant to and stopped there,
+	// which is what a server does: it does not come back. A caller with a witness that is
+	// cheap to ask about passes a poll interval and is let go the moment the witness says
+	// so; the lines that have nothing to watch before they return - the only news they can
+	// send is that they did not send it - wait the whole wait out, with the witness read
+	// once at the end.
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	var ticks <-chan time.Time
+	if poll > 0 && atDeadline != nil {
+		tick := time.NewTicker(poll)
+		defer tick.Stop()
+		ticks = tick.C
+	}
+
+wait:
+	for {
+		select {
+		case <-done:
+			got.returned = true
+			got.code = cmd.ProcessState.ExitCode()
+		case <-ticks:
+			if !atDeadline() {
+				continue wait
+			}
+			// Still up, and doing the thing it was started for. Read the witnesses that need
+			// a live process before stopping it. The rest - the tree, the ticket - are read
+			// afterwards like every other test's, and they are what says whether this line
+			// wrote anything.
+			heldNow = true
+			_ = cmd.Process.Kill()
+			<-done
+		case <-timer.C:
+			if atDeadline != nil {
+				heldNow = atDeadline()
+			}
+			_ = cmd.Process.Kill()
+			<-done
+		}
+		break wait
 	}
 
 	// Closed before the read, so what is on disk is all there was.
@@ -273,7 +345,8 @@ func (m usageMailbox) runLine(t *testing.T, args ...string) childLine {
 	return got
 }
 
-// TestUsageChildHelper is the child half of every command line in this file: with
+// TestUsageChildHelper is the child half of every command line this package runs in a
+// child - the usage lines here and the project-scoped ones in project_scope_test.go: with
 // ORC_USAGE_CHILD_ARGS set it moves to the fixture the parent made, runs the line
 // through the same dispatch main calls, and ends the process with the code that
 // came back. Run on its own - by `go test ./...`, or by a person - it is skipped.
@@ -306,13 +379,19 @@ func TestUsageChildHelper(t *testing.T) {
 
 // portFree answers whether the fixture's port can still be had. A server the line
 // started is the only thing that would be holding it.
-func (m usageMailbox) portFree() bool {
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", m.port))
+func (m usageMailbox) portFree() bool { return !portHeld(m.port) }
+
+// portHeld answers whether something is listening on port, which in these tests can only
+// be a server a child started: the port comes from a fixture's own machine config, from a
+// range freePort checked empty before the line ran. The probe is a bind of the same number
+// rather than a connect, because a bound port refuses it and nothing else answers it.
+func portHeld(port int) bool {
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
-		return false
+		return true
 	}
 	_ = ln.Close()
-	return true
+	return false
 }
 
 // assertServedNothing checks the three witnesses after a line that must not have
@@ -628,9 +707,40 @@ func TestUsagePresentsServeAsTheServerCommand(t *testing.T) {
 			t.Errorf("the server's line should not call anything the default, got %q", line)
 		}
 	}
-	// The flag's own default is a different thing and stays: -config really does
-	// read ./config.yaml when it is not given a path.
-	if !strings.Contains(usage, "-config path           config file (default: ./config.yaml)") {
-		t.Errorf("the -config line should still say what it defaults to, got:\n%s", usage)
+	// The two flags a project-scoped command takes, each with what it falls back to.
+	// -config names the machine's file and really does default to the one under
+	// ~/.config/orc.ai; -C names the project's directory and really does default to the
+	// working directory. Neither offers ./config.yaml any more, because a project is
+	// picked by the directory it lives in now, and not by a flag pointing at its file.
+	if !strings.Contains(usage, "-config path         the machine's config file (default: ~/.config/orc.ai/config.yaml)") {
+		t.Errorf("the -config line should say it names the machine's file and what that is, got:\n%s", usage)
+	}
+	if !strings.Contains(usage, "-C path              the project directory (default: the working directory)") {
+		t.Errorf("the -C line should say it names the project directory, got:\n%s", usage)
+	}
+	if strings.Contains(usage, "config file (default: ./config.yaml)") {
+		t.Errorf("no flag should still be described as defaulting to ./config.yaml:\n%s", usage)
+	}
+	// The two ways a directory with no config.yaml is answered, which the -C refusal makes
+	// a question: refused when -C names it, taken as the mailbox when the command stands in
+	// it. Two behaviours, so two sentences of help - and a person who has just been refused
+	// by one line of this program should not have to guess which line they are in.
+	if !strings.Contains(usage, "A directory with no config.yaml is no project.") {
+		t.Errorf("the usage should say what a directory with no %s is, got:\n%s", projectConfigName, usage)
+	}
+	// Both halves, asserted separately: a help that only says the refusal half leaves the
+	// person who was just refused with one answer (-C a project) when their line had another
+	// (stand in the directory, which works), and a help that only says the working half
+	// leaves them to discover the -C refusal by hitting it.
+	// Folded to single spaces, because these are sentences the help wraps over lines and a
+	// wrapped sentence is still the sentence.
+	spoken := strings.Join(strings.Fields(usage), " ")
+	for _, half := range []string{
+		"Pointing -C at one is refused",
+		"a command run in one works on the tickets under that directory",
+	} {
+		if !strings.Contains(spoken, half) {
+			t.Errorf("the usage should say %q, got:\n%s", half, usage)
+		}
 	}
 }

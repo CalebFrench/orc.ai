@@ -34,12 +34,31 @@ Usage:
   orc.ai project list         the projects the machine's config watches
   orc.ai watch <ref>          follow one task until it is no longer in flight
   orc.ai status [bucket]      what is in the mailbox, one line per non-empty bucket
+  orc.ai status -all [bucket] every project the machine's config lists, each with its path
   orc.ai help                 print this message
 
-Every <ref> is the task's full id, or a pattern with *.
+Every <ref> is the task's full id, or a pattern with *, in the project the command is
+about. Spell it <project>:<ref> - the name of another project's directory, one of the
+ones the machine's config lists - to reach that project's ticket without a cd.
 
-Flags:
-  -config path           config file (default: ./config.yaml)
+The project a command works on is the directory it was run in, or the one -C names: its
+config.yaml is the project's config, read over the machine's, and its tickets are the
+mailbox these commands move things around in.
+
+A directory with no config.yaml is no project. Pointing -C at one is refused, because
+naming a project is a promise; a command run in one works on the tickets under that
+directory, which is what a mailbox with no project's config over it has always been.
+
+Flags, after the command word:
+  -C path              the project directory (default: the working directory)
+  -config path         the machine's config file (default: ~/.config/orc.ai/config.yaml)
+
+serve, and project add, remove and list, are about the machine rather than about one
+project, so none of them takes -C and none of them cares what directory it was run in.
+Which projects a server watches is server.projects in the machine's file, which serve
+names with -config; it reads no project's config to start, since each project it watches
+is read from its own directory. project edits that same list, and takes no flag at all -
+the machine's file is the one at $XDG_CONFIG_HOME.
 
 See "orc.ai task help" for the task commands, and "orc.ai project help" for the list of
 projects one server watches.
@@ -100,8 +119,7 @@ func run(args []string) int {
 		watchCommand(rest)
 		return 0
 	case "status":
-		runStatus(rest)
-		return 0
+		return runStatus(rest)
 	case "project":
 		return runProject(rest)
 	default:
@@ -133,7 +151,10 @@ func run(args []string) int {
 // ContinueOnError, to keep the exit in that function and the words its own.
 func serveFlagSet(out io.Writer, handling flag.ErrorHandling) (*flag.FlagSet, *string) {
 	fs := flag.NewFlagSet("orc.ai", handling)
-	cfgPath := fs.String("config", "", "config file")
+	// The machine's file, never a project's: the server takes its project list from
+	// there, and the project it watches is not this flag's to say. See projectFlags
+	// for the commands that work on one project.
+	cfgPath := fs.String("config", "", "the machine's config file")
 	fs.SetOutput(out)
 	fs.Usage = func() { fmt.Fprint(out, usage) }
 	return fs, cfgPath
@@ -172,6 +193,12 @@ func noCommandWasGiven() int {
 func flagsBeforeACommand(args []string) int {
 	var refused bytes.Buffer
 	fs, _ := serveFlagSet(&refused, flag.ContinueOnError)
+	// -C is a flag of this program - every project-scoped command takes it - so a line that
+	// opens with it is a command put behind its flags, and it deserves the same answer
+	// `-config` gets there rather than "flag provided but not defined". It is added to this
+	// throwaway set alone: `serve` takes -config and nothing else, and a `-C` on a serve
+	// line is still refused, by serve's own set, from `run`.
+	fs.String("C", "", "the project directory")
 	err := fs.Parse(args)
 
 	switch {
@@ -191,11 +218,29 @@ func flagsBeforeACommand(args []string) int {
 	}
 }
 
+// serveConfig is the server's own load: defaults, then the machine's file -config named,
+// and nothing else. The working directory is not one of its inputs.
+//
+// There is no -C here and no project this command is about, which is the point. A server
+// watches server.projects in the machine's file as a list of paths and nothing more: it
+// reads none of those projects' own config.yaml yet, which is the ticket after this one
+// (projectMailboxDirs is where a project's three directories are worked out for the
+// commands that do read one), so a ./config.yaml under the
+// directory the server happened to be started in would be one project's settings quietly
+// becoming the defaults for every other project on the machine, which is the confusion
+// the rest of this change does away with. A directory holding no config.yaml is therefore
+// not a reason a server cannot start: it comes up, says it is watching nothing, and
+// answers the MCP port for the projects the machine's list does hold. Pointing one server
+// at one project of the list is the ticket after this one.
+func serveConfig(machineFile string) (*OrcAiConfig, error) {
+	return loadLayers(machineFile, "", "", projectConfigNone)
+}
+
 // serve runs the MCP server as the main loop, with the mailbox feeding agent
 // containers in the background. Containers never stop the server; only a
 // signal does.
 func serve(cfgPath string) {
-	cfg, err := loadConfig(cfgPath)
+	cfg, err := serveConfig(cfgPath)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -248,7 +293,10 @@ func serve(cfgPath string) {
 	// POST /reload can publish a new one while the server runs. The two writes above
 	// and the bind below are the startup-only parts: they belong to the config the
 	// process started on, and a reload that moves one of their settings is refused.
-	holder := newConfigHolder(cfgPath, cfg)
+	// The server's own holder, because -config named the machine's file: a reload re-reads
+	// that one file and nothing else, which is exactly what serveConfig started the process
+	// on. There is no ./config.yaml in either half - see serveConfig.
+	holder := newServerConfigHolder(cfgPath, cfg)
 	srv := newMCPServer(holder, submissions)
 
 	// Bind before the mailbox starts. A task lifted out of the backlog becomes a
@@ -277,8 +325,17 @@ func serve(cfgPath string) {
 	// file at all is left where it landed.
 	go serveMailbox(ctx, holder, cfg.Mailbox.Active, submissions)
 
+	// The directory that line names is the machine's own: mailbox.active out of the file
+	// -config named, or the ./tickets default beside it, since a server reads no project's
+	// config.yaml. A log that prints `Watching alpha, beta` and then `Polling
+	// /srv/machine/tickets/active` with nothing between them reads as though the second were
+	// the first's, so it says otherwise. Polling that list is the ticket after this one.
 	log.Printf("Polling %s every %s (max runs at once per agent: %s; %s)",
 		cfg.Mailbox.Active, cfg.Mailbox.Poll, agentSlots(cfg), machineCapWord(cfg))
+	if len(cfg.Server.Projects) > 0 {
+		log.Print("That mailbox is this machine's own: none of the projects named above is polled, " +
+			"and no project's config.yaml is read here")
+	}
 
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)

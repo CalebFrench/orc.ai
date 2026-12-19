@@ -404,7 +404,7 @@ func cloneMounts(entries []Mount) []Mount {
 // mountTargetKey is a target as the merge compares them: absolute and cleaned where
 // the entry says enough to tell, so /docs and docs name one mount, and exactly as
 // written where it does not. A target that needs the run's tree is resolved later, by
-// resolvePaths, and an empty one is refused by validateMounts rather than guessed at
+// resolvePathsIn, and an empty one is refused by validateMounts rather than guessed at
 // here.
 func mountTargetKey(target string) string {
 	key, err := mountTarget(target)
@@ -726,8 +726,10 @@ const (
 	// machineLayer is this machine's own config, which holds the server's settings
 	// and the defaults for every project setting.
 	machineLayer configLayer = iota
-	// projectLayer is one project's file: the -config argument, ./config.yaml by
-	// default. Its server-level settings are refused.
+	// projectLayer is one project's file: the config.yaml of the directory the command is
+	// about, which selectProject found and named for the load. It is never the -config
+	// argument - that names the machine's file, and has since a project became a directory
+	// rather than a file someone pointed at. Its server-level settings are refused.
 	projectLayer
 )
 
@@ -808,11 +810,17 @@ type OrcAiConfig struct {
 		Port int16 `yaml:"port"`
 
 		// Projects is the list of the projects this server watches. An empty list is
-		// the default, and which project a process serves on its own is settled the
-		// way it always was: by the -config it was started with.
+		// the default, and it is the whole of what a server of this build polls: the
+		// process reads no project's config.yaml to start - see serveConfig - so which
+		// project one server works on is not settled by a command line yet, and polling
+		// this list is the ticket after the one that made the list readable.
 		//
 		// server-level, like the port: a process watches one list, so this is the
 		// machine's setting to write and a project's file naming it is refused.
+		//
+		// Every entry is an absolute path, and a relative one is refused at load - see
+		// validateProjects. `orc.ai project add` writes the list through absProjectPath,
+		// so a file the tool edited already says so; the refusal is for a hand-written one.
 		//
 		// `orc.ai project add`, `remove` and `list` in cmd_project.go are what edit it,
 		// and a server says at startup which list it is watching. Watching the list -
@@ -922,7 +930,7 @@ type OrcAiConfig struct {
 		// mailbox.taskExt: a file is a task only if its name, once the state
 		// suffixes are removed, ends in one of these. Unset defaults to [.md]; an
 		// explicitly empty list is refused, because a mailbox that accepts nothing
-		// is never what anyone means, and it would fail silently. resolvePaths
+		// is never what anyone means, and it would fail silently. resolvePathsIn
 		// normalizes each entry to a lowercase dotted form.
 		//
 		// reload: the list is read on every scan and when a run names its own files,
@@ -933,7 +941,23 @@ type OrcAiConfig struct {
 }
 
 // loadConfig reads the configuration in three layers, each winning over the last
-// key by key: the defaults below, this machine's file, then the project's.
+// key by key: the defaults below, this machine's file, then the project's - the
+// project being the one at path, or the one the process is standing in when path is
+// empty.
+//
+// This is the shape a command line no longer has: `-config` names the machine's file,
+// not the project's, and the project is picked by the directory it lives in. A caller
+// with a command line in front of it goes through selectProject, which is where those
+// two are named apart, and the server's own load is serveConfig, which reads no project's
+// file at all.
+//
+// Which leaves this a function every caller of is a test. It stays because those tests
+// hold one project's file on disk and want the machine's default beside it - the reload
+// fixtures through newConfigHolder, and the config tests that name a project's config
+// directly - and a shim that says "this file is the project layer, the machine's own file
+// is wherever the machine keeps it" is the thing they are testing. No command reaches it:
+// a project is a directory now, and loadLayers, which the directory callers go through, is
+// where the two files are named apart.
 //
 // A yaml decoder only sets the keys a file mentions, so a project can override one
 // setting and inherit everything else from the machine. Blocks, maps and lists merge
@@ -947,6 +971,70 @@ type OrcAiConfig struct {
 // Relative paths are resolved against the working directory, not the file they came
 // from, so the machine's file should hold absolute paths or nothing at all.
 func loadConfig(path string) (*OrcAiConfig, error) {
+	path = strings.TrimSpace(path)
+	// A project's file the caller named has to be there. An empty path means the
+	// working directory's own ./config.yaml, which need not be.
+	if path == "" {
+		return loadLayers("", "", "", projectConfigOptional)
+	}
+	return loadLayers("", path, "", projectConfigRequired)
+}
+
+// configLayerFile is one file to read at one level of the layering, and optional says
+// this load can go on without it - which is a property of who asked, not of the file.
+type configLayerFile struct {
+	file     string
+	optional bool
+	level    configLayer
+}
+
+// projectConfigPolicy is what a load should do about the project's half of the layering,
+// which is a three-way question once a command line picks the project by its directory
+// rather than by a config file named on the command line:
+//
+//   - projectConfigRequired: the file is a project's config.yaml and had better exist,
+//     because the command line pointed at that directory - `-C <dir>`, `<project>:<ref>`,
+//     `status <project>` - and a person who typed a path has to be told when it is not a
+//     project. Nothing else is read in to fill the gap.
+//   - projectConfigOptional: the directory may hold no config.yaml, because it is the
+//     working directory and nobody promised it was a project. A scratch tree, and the
+//     directory a `task new` has always been able to run from.
+//   - projectConfigNone: there is no project to read at all, and no directory standing in
+//     for one. This is `serve`: a machine's process, whose working directory is not an
+//     input, whose projects are the list in the machine's file, and each of which is read
+//     from its own directory when its turn comes.
+type projectConfigPolicy int
+
+const (
+	projectConfigOptional projectConfigPolicy = iota
+	projectConfigRequired
+	projectConfigNone
+)
+
+// loadLayers is the same three layers with the two files named apart, which is what a
+// command line has once `-C` and `-config` mean what they now mean:
+//
+//   - serverFile is the machine's own config - what `-config` names - and "" is the one
+//     at globalConfigPath(). A file the caller named has to exist; the machine's own
+//     file may be missing, since a machine that never wrote one says nothing.
+//   - projectFile and policy say which project's config goes over the top of it, and how
+//     much to insist there is one. projectConfigNone reads no third layer whatever
+//     projectFile says, since a load with no project has no file to read.
+//   - base is the directory every relative setting in either file is meant against -
+//     the project's directory, so that `-C /srv/other` means that project's tickets and
+//     not the ones under the caller's feet. It is one base for the merged result rather
+//     than one per file, because the layers are merged before anything is resolved: a
+//     relative `mailbox.blocked: ./mb/blocked` written in the machine's file and read
+//     under a `-C` project lands in that project, not under the directory the command was
+//     typed in. "" says the working directory, which is what it has always been, and what
+//     it stays for a server: with no project to read, a server has no directory of its own
+//     either - the other reason its file should hold absolute paths or nothing at all.
+//
+// One list is deliberately left unmeasured by base: server.projects, which is the machine's
+// and so has no project to hang under. It is refused rather than resolved - see
+// validateProjects - and a list added to the walk above should be asked the same question
+// first: whose path is this, and whose directory measures it?
+func loadLayers(serverFile, projectFile, base string, policy projectConfigPolicy) (*OrcAiConfig, error) {
 	cfg := &OrcAiConfig{}
 	// 8765 because agent containers reach the MCP endpoint through
 	// host.docker.internal, and this is the port open to them.
@@ -967,28 +1055,29 @@ func loadConfig(path string) (*OrcAiConfig, error) {
 	cfg.Mailbox.Complete = "./tickets/complete"
 	cfg.Mailbox.Poll = DefaultMailboxPoll
 
-	path = strings.TrimSpace(path)
-	defaulted := path == ""
-	if defaulted {
-		path = "./config.yaml"
+	serverFile = strings.TrimSpace(serverFile)
+	serverGiven := serverFile != ""
+	if !serverGiven {
+		global, err := globalConfigPath()
+		if err != nil {
+			return nil, err
+		}
+		serverFile = global
+	}
+	// The machine's file always, and the project's over it unless this load has no
+	// project. A missing file that nobody asked for is skipped below; the rest are read.
+	layers := []configLayerFile{{serverFile, !serverGiven, machineLayer}}
+	if policy != projectConfigNone {
+		if strings.TrimSpace(projectFile) == "" {
+			projectFile = projectConfigDefault // the working directory's own, as ever
+		}
+		layers = append(layers, configLayerFile{projectFile, policy == projectConfigOptional, projectLayer})
 	}
 
-	global, err := globalConfigPath()
-	if err != nil {
-		return nil, err
-	}
-
-	// A missing global file is normal, and so is a missing ./config.yaml that nobody
+	// A missing machine file is normal, and so is a missing project file that nobody
 	// asked for. Anything else has to exist, and anything that exists has to read and
 	// parse: running on half a config is worse than not starting.
-	for _, layer := range []struct {
-		file     string
-		optional bool
-		level    configLayer
-	}{
-		{global, true, machineLayer},
-		{path, defaulted, projectLayer},
-	} {
+	for _, layer := range layers {
 		if err := decodeConfig(layer.file, cfg, layer.level); err != nil {
 			if layer.optional && errors.Is(err, fs.ErrNotExist) {
 				continue
@@ -998,7 +1087,10 @@ func loadConfig(path string) (*OrcAiConfig, error) {
 		cfg.loadedFrom = append(cfg.loadedFrom, layer.file)
 	}
 
-	if err := cfg.resolvePaths(); err != nil {
+	if err := cfg.resolvePathsIn(base); err != nil {
+		return nil, err
+	}
+	if err := cfg.validateProjects(serverFile); err != nil {
 		return nil, err
 	}
 	if err := cfg.validateMounts(); err != nil {
@@ -1208,12 +1300,30 @@ func (c *OrcAiConfig) applyMountLists(lower accumulatedMounts) {
 	}
 }
 
-// resolvePaths turns the configured directories into absolute paths, relative to
-// the working directory, so the server and the task commands agree no matter
-// where they were invoked from. Mount sources are the exception: they resolve
-// against docker.workDir, so the same config names the same container from any
-// directory; see resolveMountSource.
-func (c *OrcAiConfig) resolvePaths() error {
+// absIn is filepath.Abs with a base other than the working directory: an absolute path
+// stands as it is, and a relative one hangs under base. An empty base is the working
+// directory, so absIn("", path) is filepath.Abs(path).
+func absIn(base, path string) (string, error) {
+	if base == "" {
+		return filepath.Abs(path)
+	}
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path), nil
+	}
+	return filepath.Clean(filepath.Join(base, path)), nil
+}
+
+// resolvePathsIn turns the configured directories into absolute paths, so the server and
+// the task commands agree no matter where they were invoked from, with the directory the
+// relative settings are meant against named: the project's own directory once -C picks
+// one, so a project's tickets, its workdir and its agent directory hang under itself
+// whatever directory the command was typed in. An empty base is the working directory,
+// which is what every caller until -C existed meant, and what a server still means: it
+// has no project's directory to mean, reading none.
+//
+// Mount sources are the exception, as they have always been: they resolve against
+// docker.workDir, which took this same base on the way through.
+func (c *OrcAiConfig) resolvePathsIn(base string) error {
 	for _, dir := range []*string{
 		&c.Mailbox.Blocked, &c.Mailbox.Active, &c.Mailbox.Complete,
 		&c.Agent.LogDir, &c.Docker.WorkDir, &c.Docker.AgentDir,
@@ -1222,7 +1332,7 @@ func (c *OrcAiConfig) resolvePaths() error {
 		if strings.TrimSpace(*dir) == "" {
 			continue // agent.logDir may legitimately be unset
 		}
-		abs, err := filepath.Abs(*dir)
+		abs, err := absIn(base, *dir)
 		if err != nil {
 			return err
 		}
@@ -1276,6 +1386,39 @@ func (c *OrcAiConfig) resolvePaths() error {
 			ext = "." + ext
 		}
 		c.Mailbox.TaskExt[i] = ext
+	}
+	return nil
+}
+
+// validateProjects is the one rule server.projects has that resolvePathsIn cannot
+// settle, because it is the one list resolvePathsIn deliberately does not walk: every
+// entry has to be an absolute path.
+//
+// The rest of the merge has a base to measure a relative path against - the project's
+// directory - and this setting has none. It is the machine's list, read the same way for
+// every project on the machine, so the project in hand is the wrong base by definition;
+// the working directory is the wrong one too, since that is only where a person happened
+// to stand. A `./alpha` left as written would name one project when the command was typed
+// inside alpha and nothing anywhere else, and `status -all` would report the same project
+// twice under two spellings, one of them a path that is not a place. Refusing it is the
+// same rule loadLayers states about the machine's file as a whole: absolute paths, or
+// nothing at all.
+//
+// machineFile names which file the entry came from, because the advice has to be
+// followable. `orc.ai project add` writes every entry through absProjectPath, so this is
+// the shape a hand-edited file reaches, and `add` cannot fix one: it appends, and leaves
+// the bad entry standing. So the refusal says which file to open and which file to write,
+// and points at `project remove` with the entry exactly as that file spells it - the one
+// spelling that matches it, since a relative entry means no directory this program will
+// agree to resolve.
+func (c *OrcAiConfig) validateProjects(machineFile string) error {
+	for i, entry := range c.Server.Projects {
+		if strings.TrimSpace(entry) == "" {
+			return fmt.Errorf("config: server.projects[%d] in %s is empty: an empty path names no project. Write the whole path in that file, or drop the line from it", i, machineFile)
+		}
+		if !filepath.IsAbs(entry) {
+			return fmt.Errorf("config: server.projects[%d] in %s is %q, a relative path. server.projects is the machine's list, which has no directory to measure from: the same entry would name a different project depending on where a command was typed. Write the whole path in %s, or drop the entry with orc.ai project remove %s", i, machineFile, entry, machineFile, entry)
+		}
 	}
 	return nil
 }

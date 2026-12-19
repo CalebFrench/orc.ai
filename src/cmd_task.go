@@ -35,16 +35,29 @@ const (
 	defaultTaskPrio  = 5
 )
 
-// The usage texts all say a task reference is "the task's full id, or a
-// pattern with *" - the same sentence in each, on purpose: one resolver serves
-// every command, so every command takes the same references.
+// The usage texts all say a task reference is "the task's full id, or a pattern with *,
+// in the project the command is about" - the same sentence in each, on purpose: one
+// resolver serves every command, so every command takes the same references, and one
+// project picker decides where each of them is looked for. The prefix form is spelled out
+// once per usage rather than in every bullet: it is the same rule everywhere, and a
+// reference typed with a project on the front means that project's ticket in whichever
+// command it was typed into.
 const taskUsage = `Usage:
-  orc.ai task new [-config file] [-agent name] [-priority n] <name>
-  orc.ai task send [-config file] <ref> <agent>
-  orc.ai task cancel [-config file] <ref>
-  orc.ai task remove [-config file] [-f] <ref>
-  orc.ai task rename [-config file] <ref> <new name>
+  orc.ai task new [-C dir] [-config file] [-agent name] [-priority n] <name>
+  orc.ai task send [-C dir] [-config file] <ref> <agent>
+  orc.ai task cancel [-C dir] [-config file] <ref>
+  orc.ai task remove [-C dir] [-config file] [-f] <ref>
+  orc.ai task rename [-C dir] [-config file] <ref> <new name>
   orc.ai task help
+
+The project these commands work on is the directory they were run in, or the one -C
+names: its config.yaml is the project's config, its tickets are the mailbox. -config
+names the machine's own config file, never a project's. See "orc.ai help".
+
+Every <ref> is looked for in that project alone. Spell it <project>:<ref> - the name of
+another project's directory, one of the ones the machine's config lists - to work on that
+project's ticket from here; a bare reference that matches nothing locally is refused with
+the directories it searched, and never goes looking in another project.
 
 new        create <id><ext>.draft in the mailbox's blocked directory and print
            its path, where <id> is the name plus 8 random hex chars, <ext> the
@@ -93,8 +106,17 @@ Exit codes for rename: 0 renamed, and the new path printed, 1 refused or a step
 failed and what it had done was put back (the reason is named), 2 usage - which
 is also what a new name that task new would refuse gets.
 
+A depends-on: line in a ticket's frontmatter holds it until the tasks its references
+reach complete/, and a reference there names a ticket in this project's mailbox: no
+<project>: prefix makes another project's ticket waitable. A reference with one on the
+front of it matches nothing here, so the watcher refuses the ticket and hands it back to
+blocked rather than start it as though it waited on nobody. The gate says which references
+it is waiting on - see "orc.ai status waiting".
+
 Flags:
-  -config path       config file, for the mailbox directories (default ./config.yaml)
+  -C path            the project directory (default: the working directory)
+  -config path       the machine's config file - the server's port, cap and list of
+                     projects (default ~/.config/orc.ai/config.yaml)
   -agent string      first agent to run it (default "human")
   -priority int      priority, 1 is highest (default 5)
   -f                 task remove only: past every refusal, and ask nothing
@@ -104,15 +126,18 @@ Flags:
 // own: the reasons are worth reading before someone reaches for -f, so they are
 // all in one place rather than a paragraph compressed into taskUsage.
 const taskRemoveUsage = `Usage:
-  orc.ai task remove [-config file] [-f] <ref>
+  orc.ai task remove [-C dir] [-config file] [-f] <ref>
 
 Take a task and what belongs to it away: the ticket file, its log directory
 <agent.logDir>/<id>, its worktree <git.worktreeDir>/<id> and its branch <id>.
 A log directory that was never made is not an error and is not mentioned.
 
-<ref> is the task's full id, or a pattern with *, resolved across the mailbox's
-blocked, active and complete directories. A bare prefix or a bare hex tail
-matches nothing. A reference that matches more than one task is refused with
+<ref> is the task's full id, or a pattern with *, resolved across one project's
+mailbox - the project the command was run in, or the one -C names - and its
+blocked, active and complete directories. Spell it <project>:<ref> to reach another
+project's ticket without a cd; a bare reference is never looked for outside the
+project the command is about, so a bare prefix or a bare hex tail matches nothing. A
+reference that matches more than one task is refused with
 every id it matched, one per line: a remove is not a place to guess. A
 reference that matches nothing is an error naming the reference.
 
@@ -153,7 +178,10 @@ Exit codes:
   2  usage
 
 Flags:
-  -config path       config file, for the mailbox directories (default ./config.yaml)
+  -C path            the project directory (default: the working directory), which is
+                     where the mailbox, the worktree root and the logs are looked for
+  -config path       the machine's config file - the server's port, cap and list of
+                     projects (default ~/.config/orc.ai/config.yaml)
   -f                 past every refusal, and ask nothing
 `
 
@@ -163,7 +191,7 @@ Flags:
 // renames a ticket that has run, so they are here rather than compressed into
 // taskUsage - the shape task remove chose for the same reason.
 const taskRenameUsage = `Usage:
-  orc.ai task rename [-config file] <ref> <new name>
+  orc.ai task rename [-C dir] [-config file] <ref> <new name>
 
 Change a task's name where it stands. What changes is the file name, the id: in
 its frontmatter, and for a ticket that has run the branch <id> and the worktree
@@ -182,11 +210,13 @@ alone, to sign-in.md rather than to sign-in-login.md. Eight hex characters after
 the last dash is all that tells the two apart, so a hand-written id ending that
 way is read as a minted one and keeps its tail.
 
-<ref> is the task's full id, or a pattern with *, resolved across the mailbox's
-blocked and active directories. A bare prefix or a bare hex tail matches
-nothing. A reference that matches more than one task is refused with every id it
-matched, one per line: renaming the wrong ticket is the one mistake this command
-cannot make for you.
+<ref> is the task's full id, or a pattern with *, resolved across one project's
+mailbox - the project the command was run in, or the one -C names - and its blocked
+and active directories. Spell it <project>:<ref> to reach another project's ticket
+without a cd; a bare reference is never looked for outside the project the command is
+about, so a bare prefix or a bare hex tail matches nothing. A reference that matches
+more than one task is refused with every id it matched, one per line: renaming the
+wrong ticket is the one mistake this command cannot make for you.
 
 <new name> follows the same rule as task new - one word containing only
 [a-zA-Z0-9_-] - refused with the offending character named and never rewritten.
@@ -278,15 +308,19 @@ Exit codes:
      same way that argument-shaped refusal is answered at creation
 
 Flags:
-  -config path       config file, for the mailbox directories (default ./config.yaml)
+  -C path            the project directory (default: the working directory), which is
+                     where the mailbox, the worktree root and the logs are looked for
+  -config path       the machine's config file - the server's port, cap and list of
+                     projects (default ~/.config/orc.ai/config.yaml)
 `
 
 const approveUsage = `Usage:
-  orc.ai approve [-config file] <ref> <agent>
-  orc.ai approve [-config file] <ref>
+  orc.ai approve [-C dir] [-config file] <ref> <agent>
+  orc.ai approve [-C dir] [-config file] <ref>
 
-Take a task out of draft. <ref> is the task's full id, or a pattern with *. Both
-forms print the path the ticket ends up at, and nothing else.
+Take a task out of draft. <ref> is the task's full id, or a pattern with *, in the
+project the command was run in or the one -C names; <project>:<ref> names another
+project's ticket. Both forms print the path the ticket ends up at, and nothing else.
 
 With an agent - approved and sent: exactly a rename off .draft and task send one
 after the other, with nothing in between. The ticket lands in the mailbox's
@@ -310,7 +344,9 @@ Exit codes:
   2  usage
 
 Flags:
-  -config path       config file, for the mailbox directories (default ./config.yaml)
+  -C path            the project directory (default: the working directory)
+  -config path       the machine's config file - the server's port, cap and list of
+                     projects (default ~/.config/orc.ai/config.yaml)
 `
 
 // runTask is the "task" subcommand: file-level operations on tasks.
@@ -353,7 +389,7 @@ func runTask(args []string) {
 // was an unexpected argument.
 func runApprove(args []string) int {
 	fs := flag.NewFlagSet("orc.ai approve", flag.ContinueOnError)
-	cfgPath := fs.String("config", "", "config file")
+	machineFile, projectDir := projectFlags(fs)
 	fs.Usage = func() { fmt.Fprint(os.Stderr, approveUsage) }
 	// ContinueOnError, not ExitOnError: the exit belongs to main, and a flag set
 	// that exits takes the test process with it. The flag package has already
@@ -379,15 +415,22 @@ func runApprove(args []string) int {
 		fs.Usage()
 		return 2
 	}
-	ref := fs.Arg(0)
-
-	// A config that does not exist is a wrong command line, not a refused
-	// ticket: the ticket never came into question.
-	cfg, err := loadConfig(*cfgPath)
+	// The project first, then the reference within it: -C is resolved before any
+	// setting is read, so nothing below can have been measured against the directory
+	// the command happened to be typed in. A project that is not there and a config
+	// that will not read are wrong command lines, not refused tickets: the ticket
+	// never came into question.
+	sel, err := selectProject(*machineFile, *projectDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "orc.ai approve: %v\n", err)
 		return 2
 	}
+	proj, ref, err := sel.refProject(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "orc.ai approve: %v\n", err)
+		return 2
+	}
+	cfg := proj.cfg
 
 	// Two arguments undraft and send; one undrafts and leaves the ticket blocked.
 	// Either way the one thing printed is the path the ticket ends up at.
@@ -556,7 +599,7 @@ func agentNames(cfg *OrcAiConfig) []string {
 // taskNew creates one task draft from a name.
 func taskNew(args []string) {
 	fs := flag.NewFlagSet("orc.ai task new", flag.ExitOnError)
-	cfgPath := fs.String("config", "", "config file")
+	machineFile, projectDir := projectFlags(fs)
 	agent := fs.String("agent", defaultTaskAgent, "first agent to run it")
 	priority := fs.Int("priority", defaultTaskPrio, "priority, 1 is highest")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, taskUsage) }
@@ -577,10 +620,14 @@ func taskNew(args []string) {
 		os.Exit(2)
 	}
 
-	cfg, err := loadConfig(*cfgPath)
+	// The draft lands in the selected project's blocked directory, which is the whole
+	// point of -C here: a ticket written from anywhere is written to one project.
+	sel, err := selectProject(*machineFile, *projectDir)
 	if err != nil {
-		log.Fatal(err)
+		fmt.Fprintf(os.Stderr, "orc.ai task new: %v\n", err)
+		os.Exit(2)
 	}
+	cfg := sel.cfg
 
 	id, err := newTaskID(name)
 	if err != nil {
@@ -598,7 +645,7 @@ func taskNew(args []string) {
 // taskSend hands a blocked task to an agent.
 func taskSend(args []string) {
 	fs := flag.NewFlagSet("orc.ai task send", flag.ExitOnError)
-	cfgPath := fs.String("config", "", "config file")
+	machineFile, projectDir := projectFlags(fs)
 	fs.Usage = func() { fmt.Fprint(os.Stderr, taskUsage) }
 	fs.Parse(args)
 
@@ -607,12 +654,19 @@ func taskSend(args []string) {
 		fs.Usage()
 		os.Exit(2)
 	}
-	ref, agent := fs.Arg(0), fs.Arg(1)
+	arg, agent := fs.Arg(0), fs.Arg(1)
 
-	cfg, err := loadConfig(*cfgPath)
+	sel, err := selectProject(*machineFile, *projectDir)
 	if err != nil {
-		log.Fatal(err)
+		fmt.Fprintf(os.Stderr, "orc.ai task send: %v\n", err)
+		os.Exit(2)
 	}
+	proj, ref, err := sel.refProject(arg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "orc.ai task send: %v\n", err)
+		os.Exit(2)
+	}
+	cfg := proj.cfg
 
 	exts := cfg.Mailbox.TaskExt
 	m, err := resolveOne([]string{cfg.Mailbox.Blocked}, ref, exts)
@@ -798,7 +852,7 @@ var listTaskRuns = docker.TaskRuns
 // the line it prints says who stopped what, with the signal.
 func taskCancel(args []string) {
 	fs := flag.NewFlagSet("orc.ai task cancel", flag.ExitOnError)
-	cfgPath := fs.String("config", "", "config file")
+	machineFile, projectDir := projectFlags(fs)
 	fs.Usage = func() { fmt.Fprint(os.Stderr, taskUsage) }
 	fs.Parse(args)
 
@@ -807,12 +861,22 @@ func taskCancel(args []string) {
 		fs.Usage()
 		os.Exit(2)
 	}
-	ref := fs.Arg(0)
+	arg := fs.Arg(0)
 
-	cfg, err := loadConfig(*cfgPath)
+	sel, err := selectProject(*machineFile, *projectDir)
 	if err != nil {
-		log.Fatal(err)
+		fmt.Fprintf(os.Stderr, "orc.ai task cancel: %v\n", err)
+		os.Exit(2)
 	}
+	// A run belongs to the project its ticket is in, so `<project>:<ref>` stops the run
+	// over there - the container, the daemon and the mailbox all come from that
+	// project's config.
+	proj, ref, err := sel.refProject(arg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "orc.ai task cancel: %v\n", err)
+		os.Exit(2)
+	}
+	cfg := proj.cfg
 
 	// Ctrl-C ends the command the way it ends the watch. A stop already asked
 	// for keeps running in the daemon that received it, so the container is
@@ -902,7 +966,7 @@ func cancelTask(ctx context.Context, cfg *OrcAiConfig, ref string, out io.Writer
 // -f is the only thing that gets past them.
 func taskRemove(args []string) {
 	fs := flag.NewFlagSet("orc.ai task remove", flag.ExitOnError)
-	cfgPath := fs.String("config", "", "config file")
+	machineFile, projectDir := projectFlags(fs)
 	force := fs.Bool("f", false, "past every refusal, and ask nothing")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, taskRemoveUsage) }
 	fs.Parse(args)
@@ -913,12 +977,21 @@ func taskRemove(args []string) {
 		os.Exit(2)
 	}
 
-	cfg, err := loadConfig(*cfgPath)
+	sel, err := selectProject(*machineFile, *projectDir)
 	if err != nil {
-		log.Fatal(err)
+		fmt.Fprintf(os.Stderr, "orc.ai task remove: %v\n", err)
+		os.Exit(2)
 	}
+	// The worktree, the branch and the log directory are the ones that project's
+	// config names, so a prefixed reference takes the pieces of the project it names.
+	proj, ref, err := sel.refProject(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "orc.ai task remove: %v\n", err)
+		os.Exit(2)
+	}
+	cfg := proj.cfg
 
-	code, err := removeTask(cfg, fs.Arg(0), *force, os.Stdin, os.Stdout)
+	code, err := removeTask(cfg, ref, *force, os.Stdin, os.Stdout)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "orc.ai task remove: %v\n", err)
 	}
@@ -1245,7 +1318,7 @@ func taskLogDir(cfg *OrcAiConfig, id string) string {
 // reference in the mailbox can find. See taskRenameUsage for the whole of it.
 func taskRename(args []string) {
 	fs := flag.NewFlagSet("orc.ai task rename", flag.ExitOnError)
-	cfgPath := fs.String("config", "", "config file")
+	machineFile, projectDir := projectFlags(fs)
 	fs.Usage = func() { fmt.Fprint(os.Stderr, taskRenameUsage) }
 	fs.Parse(args)
 
@@ -1265,12 +1338,21 @@ func taskRename(args []string) {
 		os.Exit(2)
 	}
 
-	cfg, err := loadConfig(*cfgPath)
+	sel, err := selectProject(*machineFile, *projectDir)
 	if err != nil {
-		log.Fatal(err)
+		fmt.Fprintf(os.Stderr, "orc.ai task rename: %v\n", err)
+		os.Exit(2)
 	}
+	// A rename changes what every depends-on reference in that project can find, which
+	// is why it resolves in one project and no other.
+	proj, ref, err := sel.refProject(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "orc.ai task rename: %v\n", err)
+		os.Exit(2)
+	}
+	cfg := proj.cfg
 
-	to, err := renameTask(cfg, fs.Arg(0), fs.Arg(1))
+	to, err := renameTask(cfg, ref, fs.Arg(1))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "orc.ai task rename: %v\n", err)
 		os.Exit(1)

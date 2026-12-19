@@ -558,6 +558,13 @@ func removeProject(arg string) (string, error) {
 	}
 	dropped, ok := matchProject(current, dir)
 	if !ok {
+		// A list edited by hand can hold an entry that resolves nowhere - `./alpha`, which
+		// every loader refuses - and then there is no absolute path to compare it with.
+		// Comparing the two as written is the one way to name such an entry back, and
+		// remove is the command that ought to be able to clean up a machine's file.
+		dropped, ok = matchListedText(current, arg)
+	}
+	if !ok {
 		if len(current) == 0 {
 			return "", fmt.Errorf("%s is not listed, and nothing else is either: orc.ai project add <path> lists one", dir)
 		}
@@ -608,9 +615,49 @@ func matchProject(listed []string, path string) (string, bool) {
 	return "", false
 }
 
+// matchListedText is the lookup remove falls back to when resolving answered nothing:
+// does the list hold this path written the way the argument wrote it?
+//
+// It exists for the entry that resolves nowhere. `./alpha` in server.projects is refused
+// by every load (validateProjects), because a relative entry means a different project
+// from every directory, and absProjectPath therefore turns the argument into a path under
+// the working directory with nothing in common with what the file said - so a broken
+// entry, and only a broken entry, can be matched no other way. Cleaning both sides is
+// enough: two spellings of one relative path mean the same nowhere.
+//
+// `project add` never asks, and cannot be fooled by it: an entry this can match is one no
+// load accepts, and add compares the absolute path it is about to write.
+func matchListedText(listed []string, arg string) (string, bool) {
+	want := filepath.Clean(strings.TrimSpace(arg))
+	if want == "" {
+		return "", false
+	}
+	for _, entry := range listed {
+		if filepath.Clean(entry) == want {
+			return entry, true
+		}
+	}
+	return "", false
+}
+
 // projectIdentity is a path as the list compares them: what the name resolves through
 // every symlink to. A path that is not there - one listed for a directory since moved
 // away - answers as itself, cleaned, which is still the same answer as its own.
+//
+// Everything reaching this from a loaded config is absolute by the time it gets here:
+// loadLayers refuses a relative server.projects entry (validateProjects), and `-C`,
+// `status <path>` and `project add` all come through absProjectPath. That is not
+// decoration. EvalSymlinks resolves a relative path against the working directory of the
+// process, so a relative entry would compare equal to a project only from one directory
+// and to nothing from every other - a comparison that answers differently depending on
+// where a person typed the command, which is the one thing this function is for.
+//
+// The three commands that edit the list are the callers that do not go through the loader:
+// `project list`, `project add` and `project remove` read the machine's file as it stands
+// (openMachineConfig), so an entry reaching this from one of them can be the relative one
+// a load would have refused. That is why removeProject falls back to comparing the entries
+// as written (matchListedText) rather than answering "not listed" about an entry the
+// person can see in the file, and why nothing here pretends to resolve a relative path.
 func projectIdentity(path string) string {
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		return resolved
@@ -651,34 +698,20 @@ type mailboxSetup struct {
 // say at all.
 //
 // The project's config is read through the loader, so what its file says wins over what
-// this machine's file defaults it to - the layering every other setting has. And since
-// the loader resolves a relative path against the working directory, the project's own
-// directory has to be the working directory while it is read: `blocked: ./tickets`
-// means that project's tickets, whoever ran the command and from wherever they ran it.
+// this machine's file defaults it to - the layering every other setting has - and with
+// the project's own directory as the base the loader resolves relative paths against,
+// so `blocked: ./tickets` means that project's tickets whoever ran the command and from
+// wherever they ran it.
 //
-// That chdir is the process's own, which is why this helper puts it back before it
-// returns and why nothing else runs while it is held. Whoever wires the watcher next has
-// the same rule to keep, and a longer-lived version of it: a project's paths resolve
-// against that project, including a mailbox default that the machine's file names -
-// reading several projects in one process means resolving per project rather than
-// chdiring between them.
+// That base is why there is no chdir here. A chdir is the whole process's, which a
+// helper that reads one project on the way to a list of them should not be doing; the
+// rule the watcher has to keep as well - a project's paths resolve against that project,
+// including a mailbox default the machine's file names - is now a parameter rather than
+// a directory to stand in.
 func projectMailboxDirs(root string) (dirs []string, problem error) {
 	fallback := defaultProjectMailbox(root)
 
-	wd, err := os.Getwd()
-	if err != nil {
-		return fallback, err
-	}
-	if err := os.Chdir(root); err != nil {
-		return fallback, err
-	}
-	defer func() {
-		// Back where the command started: a chdir is the whole process's, and nothing
-		// after this should be reading the project's directory by accident.
-		_ = os.Chdir(wd)
-	}()
-
-	cfg, err := loadConfig("")
+	cfg, err := loadLayers("", filepath.Join(root, projectConfigName), root, projectConfigOptional)
 	if err != nil {
 		return fallback, err
 	}

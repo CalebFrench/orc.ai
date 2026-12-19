@@ -9,10 +9,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -27,12 +27,24 @@ import (
 )
 
 const statusUsage = `Usage:
-  orc.ai status             what is in the mailbox, one line per non-empty bucket
-  orc.ai status <bucket>    the tasks of one bucket, with each one's newest log
+  orc.ai status                 the project here, one line per non-empty bucket
+  orc.ai status <bucket>        the tasks of one bucket, with each one's newest log
+  orc.ai status -C <dir>        the same, for the project at that path
+  orc.ai status <project>       the same, for a named project
+  orc.ai status -all [bucket]   every project, each with its path
   orc.ai status help
 
-  <bucket>  executing, executing <agent>, queued, waiting, stuck, draft,
-            blocked or complete
+  <bucket>   executing, executing <agent>, queued, waiting, stuck, draft,
+             blocked or complete
+  <project>  the name of a project's directory, one of the ones the machine's
+             config lists, or such a path itself; <project> <bucket> is one
+             bucket of it. The report of a named project says its name and path
+             above the buckets, since it is not the one underfoot
+
+The project status reports is the directory it was run in, or the one -C names. It is the
+one command that can look at more than one project: -all reports the projects the
+machine's config lists along with this one, by name and path, and a per-task -all names
+the project on each row. A bare bucket name never reaches outside one project.
 
 The buckets, in the order the summary prints them:
 
@@ -55,51 +67,272 @@ is written - no ticket moves, no history entry, no container, no request to
 the server: the mailbox directories and the daemon's containers labelled
 managed-by=orc-ai are the whole input.
 
+The per-project view is the point of -all, so a project whose config will not read is
+reported with the reason rather than left out: a machine whose list holds a directory
+that moved is the case that needs saying.
+
 Exit codes:
-  0  the buckets were printed; an empty mailbox prints one line saying so
-  1  the named bucket names nothing; the buckets that do are listed
-  2  usage
+  0  the buckets were printed; an empty mailbox, and a -all with no project to
+     report, each print one line saying so
+  1  the named bucket names nothing; the buckets that do are listed. Under
+     -all that means no project printed a row: a -all that printed a project
+     which could not be read has printed the answer it was asked for, and ends
+     0 with the reason in that project's block
+  2  usage, and the project the line named: -C, <project> or a path it cannot
+     read is a wrong command line, not a mailbox with nothing in it
 
 Flags:
-  -config path  config file (default ./config.yaml)
+  -C path       the project directory (default: the working directory)
+  -config path  the machine's config file - the server's port, cap and list of
+                projects (default ~/.config/orc.ai/config.yaml)
+  -all          every project the machine's config lists, and this one
 `
 
 // runStatus is the top-level "status" subcommand: the glance at the mailbox
 // that replaces the five remembered commands - one directory read per state
-// and a label query per run.
-func runStatus(args []string) {
+// and a label query per run - of one project, or of every project the machine's
+// config holds.
+//
+// It answers with the exit code rather than exiting, the way approve does: -C and
+// -config can both be wrong before a bucket is ever named, and a command that reads a
+// project has to be able to say which one it failed on without taking the test process
+// - or the shell's last command - down with it.
+func runStatus(args []string) int {
 	// No arguments at all is the whole command: the glance, every bucket.
 	if len(args) > 0 && args[0] == "help" {
 		fmt.Print(statusUsage)
-		return
+		return 0
 	}
 
-	fs := flag.NewFlagSet("orc.ai status", flag.ExitOnError)
-	cfgPath := fs.String("config", "", "config file")
+	fs := flag.NewFlagSet("orc.ai status", flag.ContinueOnError)
+	machineFile, projectDir := projectFlags(fs)
+	all := fs.Bool("all", false, "every project the machine's config lists, and this one")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, statusUsage) }
-	fs.Parse(args)
-	if fs.NArg() > 2 {
-		fmt.Fprintln(os.Stderr, "orc.ai status: at most one bucket, executing <agent>")
+	// ContinueOnError, as approve does: the exit belongs to main, and -h is a request
+	// for the usage answered, not a usage error.
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	// The most a line can carry is one project and the two words of the narrowed bucket:
+	// `status beta executing coder`. The rest of the arity is checked once the project is
+	// off the front, since which word is the project is not known until it has been looked
+	// for - and a line over this limit is refused before anything is read.
+	if fs.NArg() > 3 {
+		fmt.Fprintln(os.Stderr, "orc.ai status: at most one project, then one bucket, executing <agent>")
 		fs.Usage()
-		os.Exit(2)
+		return 2
 	}
 	if fs.NArg() == 1 && fs.Arg(0) == "help" {
 		fmt.Print(statusUsage)
-		return
+		return 0
 	}
 
-	cfg, err := loadConfig(*cfgPath)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	// The two-argument form is the one bucket with an agent: executing coder.
-	bucket := strings.Join(fs.Args(), " ")
-	code, err := statusReport(context.Background(), cfg, bucket, statusOptions{}, os.Stdout)
+	sel, err := selectProject(*machineFile, *projectDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "orc.ai status: %v\n", err)
+		return 2
 	}
-	os.Exit(code)
+
+	// The first word is a bucket or a project, and a bucket wins: the names are the ones the
+	// summary prints, so a project called queued is the pathological case, and "status
+	// queued" has meant one thing here until now.
+	words := fs.Args()
+	subject := sel
+	// head names the project the line pointed at, on the one report that is not of the
+	// project underfoot. It is part of the report, so it is printed with it - see below.
+	var head string
+	if len(words) > 0 && !isStatusBucket(words[0]) {
+		named, found, err := sel.projectByName(words[0])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "orc.ai status: %v\n", err)
+			return 2
+		}
+		if found {
+			if *all {
+				// -all says which projects; a name says one of them. Both at once has no
+				// answer that is not a guess.
+				fmt.Fprintf(os.Stderr, "orc.ai status -all %s: the projects are the machine's list; name one of them without -all\n", words[0])
+				return 2
+			}
+			subject = named
+			// The bucket moves to the words behind it, which is the only place left for it -
+			// and `executing <agent>` is two words, so this is what lets a named project
+			// have one agent's runs reported.
+			words = words[1:]
+			if len(words) > 2 {
+				fmt.Fprintln(os.Stderr, "orc.ai status: at most one bucket, executing <agent>")
+				fs.Usage()
+				return 2
+			}
+			// The report of a project the argument named, rather than of the one underfoot,
+			// says which it is: `draft 3` on its own would be either project's answer, and the
+			// person asking about beta needs to see that they got beta. It goes in front of the
+			// report in the buffer below rather than straight at stdout, for the reason given
+			// there.
+			head = subject.name() + "  " + subject.dir + "\n"
+		}
+		// Not a project either: the word goes to the report as the bucket it is not,
+		// which is the refusal that lists the buckets that are.
+	}
+	bucket := strings.Join(words, " ")
+
+	// The report is rendered whole and printed only if it was answered, which is how `-all`
+	// has always rendered its blocks. A refusal prints nothing on stdout: a project heading
+	// standing above `no bucket "executing review"` reads as a report that lost its rows,
+	// and the refusal is meant to be the whole answer.
+	var buf strings.Builder
+	if head != "" {
+		buf.WriteString(head)
+	}
+	code, err := statusOne(context.Background(), subject, bucket, *all, statusOptions{}, &buf)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "orc.ai status: %v\n", err)
+		return code
+	}
+	fmt.Fprint(os.Stdout, buf.String())
+	return code
+}
+
+// statusBucketNames is what one argument can name as a state, which is also the answer
+// to "is this word a project or a bucket" - a bucket wins, because the seven of them are
+// the same words they have always been.
+//
+// It is summaryOrder with one name in front, and derived rather than spelled out again:
+// `executing` is the bucket the summary prints per agent, so it is not in the summary's
+// own order, and a list written twice is a list that drifts. A state added to one and not
+// the other is a bucket the report counts and the argument position refuses, or one the
+// argument position offers and the report has nothing to print.
+var statusBucketNames = append([]string{"executing"}, summaryOrder...)
+
+// isStatusBucket says whether word names a bucket, in the argument position where a
+// project's name could also stand.
+func isStatusBucket(word string) bool { return slices.Contains(statusBucketNames, word) }
+
+// statusOne is the report of one project, or of every project the machine's list holds
+// when -all said so.
+func statusOne(ctx context.Context, sel *project, bucket string, all bool, opts statusOptions, out io.Writer) (int, error) {
+	if !all {
+		return statusReport(ctx, sel.cfg, bucket, opts, out)
+	}
+	return statusAllProjects(ctx, sel, bucket, opts, out)
+}
+
+// statusAllProjects is `status -all`: one block per project - the one this command is
+// about first, since it is the one the person is standing in or pointed at, then the
+// rest of the machine's list - each headed by the project's name and its path.
+//
+// Every project is read before any of it is printed, because a bucket named across
+// projects has to answer "no such bucket here" for all of them together rather than
+// half a report, and because a project whose config will not read is reported with the
+// reason instead of dropped: a list that quietly loses entries is a list nobody trusts.
+//
+// The per-task form names the project on each row - the one thing a summary spread over
+// several projects cannot leave out, and the thing a single project's per-task view has
+// no use for.
+func statusAllProjects(ctx context.Context, sel *project, bucket string, opts statusOptions, out io.Writer) (int, error) {
+	dirs := knownProjects(sel)
+
+	// A machine with nothing to report is the one case -all used to answer with silence:
+	// a directory that holds no config.yaml, and a server's list with nothing in it. Plain
+	// `status` in the same spot prints "mailbox is empty", and a report that prints no line
+	// at all cannot be told from a command that was never run.
+	if len(dirs) == 0 {
+		fmt.Fprintln(out, "no projects to report: this directory holds no "+projectConfigName+
+			", and server.projects is empty. orc.ai project add <path> lists one")
+		return 0, nil
+	}
+
+	var (
+		blocks  []statusProjectBlock
+		refused error // the first bucket that named nothing, to quote if all of them did
+		printed int
+	)
+
+	for _, dir := range dirs {
+		// The heading is the name a reference spells plus the path that name is for, and
+		// a mark on the one the command was run in or pointed at: on a machine holding a
+		// list, which of these blocks is "here" is the first thing asked.
+		// One derivation of the name, for the heading and for the column the per-task rows
+		// carry: a block headed `alpha` whose rows say `alpha-link` is one project printed
+		// under two names, and only the heading's is the name a reference takes.
+		name := projectName(dir)
+		header := name + "  " + dir
+		if sameProject(sel.dir, dir) {
+			header += "  (in hand)"
+		}
+		b := statusProjectBlock{header: header}
+		p, err := openProject(sel.machineFile, dir, projectConfigRequired)
+		if err != nil {
+			b.problem = fmt.Sprintf("cannot be read: %v", err)
+			blocks = append(blocks, b)
+			continue
+		}
+		var buf strings.Builder
+		projectOpts := opts
+		projectOpts.Project = name
+		if _, err := statusReport(ctx, p.cfg, bucket, projectOpts, &buf); err != nil {
+			if refused == nil {
+				refused = err
+			}
+			blocks = append(blocks, b)
+			continue
+		}
+		b.body = buf.String()
+		blocks = append(blocks, b)
+	}
+
+	for _, b := range blocks {
+		// A per-task view of a project with nothing of that bucket adds a header over
+		// nothing; the summary of an empty project still says it is empty.
+		if bucket != "" && b.body == "" && b.problem == "" {
+			continue
+		}
+		if printed > 0 {
+			fmt.Fprintln(out)
+		}
+		fmt.Fprintln(out, b.header)
+		if b.problem != "" {
+			fmt.Fprintf(out, "  %s\n", b.problem)
+		} else {
+			fmt.Fprint(out, indentLines(b.body, "  "))
+		}
+		printed++
+	}
+
+	if bucket != "" && printed == 0 {
+		if refused != nil {
+			return 1, fmt.Errorf("%q in none of the %d projects: %w", bucket, len(blocks), refused)
+		}
+		return 1, fmt.Errorf("no bucket %q in any of the %d projects", bucket, len(blocks))
+	}
+	return 0, nil
+}
+
+// statusProjectBlock is one project's part of a `-all` report: the heading it is printed
+// under - name, path, and "(in hand)" on the one the command was run in or pointed at -
+// the buckets it printed, and the reason it printed none when there is one. A project that
+// cannot be read is a block with a problem and no body rather than a project missing from
+// the report.
+type statusProjectBlock struct {
+	header  string
+	body    string
+	problem string
+}
+
+// indentLines hangs prefix on every non-empty line of body, which is how a project's
+// buckets and rows sit under its heading without every printer learning about it.
+func indentLines(body, prefix string) string {
+	lines := strings.SplitAfter(body, "\n")
+	for i, l := range lines {
+		if l == "" || l == "\n" {
+			continue
+		}
+		lines[i] = prefix + l
+	}
+	return strings.Join(lines, "")
 }
 
 // statusRunState is the daemon's answer to "is this run live right now":
@@ -116,6 +349,11 @@ type statusOptions struct {
 	// Warn is where the report says what it could not answer - a label query
 	// that failed - rather than what it did; nil is os.Stderr.
 	Warn io.Writer
+
+	// Project names the project each row belongs to, which is only what `status -all`
+	// prints: one project's per-task view says the same thing in every row, so it says
+	// it in none of them. The summary takes the name from its heading instead.
+	Project string
 }
 
 // statusReport prints the mailbox: every non-empty bucket with its count when
@@ -142,7 +380,7 @@ func statusReport(ctx context.Context, cfg *OrcAiConfig, bucket string, opts sta
 	if err != nil {
 		return 1, err
 	}
-	printTasks(tasks, cfg, opts.Now(), out)
+	printTasks(tasks, cfg, opts.Now(), out, opts)
 	return 0, nil
 }
 
@@ -539,7 +777,12 @@ func (b *statusBuckets) sortedExecAgents() []string {
 // flight, and the size and age of the task's newest log, or - for both where
 // there is none. A waiting task also names the dependency still unmet,
 // because waiting without the reason is only half an answer.
-func printTasks(tasks []statusTask, cfg *OrcAiConfig, now time.Time, out io.Writer) {
+//
+// opts.Project goes in front of every row when it is not empty, which is `status -all`
+// and nothing else: past one project, a row has to say where it came from, and inside
+// one project the column would say the same thing on every line. It comes in on opts
+// rather than as an argument of its own because the report already carries it there.
+func printTasks(tasks []statusTask, cfg *OrcAiConfig, now time.Time, out io.Writer, opts statusOptions) {
 	tw := tabwriter.NewWriter(out, 0, 8, 2, ' ', 0)
 	for _, t := range tasks {
 		size, age := "-", "-"
@@ -547,6 +790,9 @@ func printTasks(tasks []statusTask, cfg *OrcAiConfig, now time.Time, out io.Writ
 			size, age = s, a
 		}
 		cols := []string{t.id, orDash(t.agent), orDash(t.run), size, age}
+		if opts.Project != "" {
+			cols = append([]string{opts.Project}, cols...)
+		}
 		if len(t.unmet) > 0 {
 			cols = append(cols, "waiting on "+strings.Join(t.unmet, ", "))
 		}

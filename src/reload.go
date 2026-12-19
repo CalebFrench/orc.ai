@@ -50,10 +50,18 @@ import (
 // takes the pointer it wants and holds it for its own duration, which is what makes a
 // swap safe without stopping anything.
 type configHolder struct {
-	// path is the project layer reloads read, the -config argument exactly as
-	// startup took it. The machine's own layer is found the same way every time, so
-	// a reload reads the same two files the process started from.
-	path string
+	// load re-reads the layers this process started from, and is the reason a reload
+	// reads what startup read rather than whatever the words `-config` and
+	// `./config.yaml` mean to whoever sends the signal. The server's holder loads the
+	// machine's file it was given and nothing else, since a server has no project of its
+	// own; a test's holder loads the one project file it was handed. See newConfigHolder
+	// and newServerConfigHolder.
+	//
+	// The files are remembered as a function rather than as paths because they are not
+	// one path any more: -config names the machine's file, and the project is a
+	// directory. A holder that stored a single path could not tell the two apart, and
+	// reading a machine's file as a project's is refused outright.
+	load func() (*OrcAiConfig, error)
 
 	mu   sync.RWMutex
 	cur  *OrcAiConfig
@@ -71,9 +79,40 @@ type configHolder struct {
 	reloadMu sync.Mutex
 }
 
-// newConfigHolder publishes cfg and opens a gate per agent it configures.
+// newConfigHolder publishes cfg and opens a gate per agent it configures. path is the
+// project layer a reload re-reads, the machine's own layer being found by the usual
+// route beside it.
+//
+// That is a holder for a test, and every caller here is one: a test holds one project's
+// config file and wants a reload to re-read that file, which is what holderOf and the
+// reload and workflow fixtures hand it. A running server is not one of them - it has no
+// project, and reading a machine's file as a project's is refused by the level rules - so
+// production goes through newServerConfigHolder, and a server started for real has no
+// reason to name a project file at all.
 func newConfigHolder(path string, cfg *OrcAiConfig) *configHolder {
-	return &configHolder{path: path, cur: cfg, hold: newAgentGateSet(cfg), wake: make(chan struct{})}
+	return &configHolder{
+		load: func() (*OrcAiConfig, error) { return loadConfig(path) },
+		cur:  cfg,
+		hold: newAgentGateSet(cfg),
+		wake: make(chan struct{}),
+	}
+}
+
+// newServerConfigHolder is the holder a running server keeps: the machine's config file
+// as its -config named it, which is the whole of what serveConfig read to start the
+// process. A reload of this holder re-reads that same file, so a server started with
+// `serve -config /srv/machine.yaml` reloads that file and not the machine's default one.
+//
+// It is a function rather than the project path newConfigHolder takes because the server
+// has no project path: -config stopped naming one when a project became a directory, and
+// reading a machine's file as though it were a project's is refused by the layer rules.
+func newServerConfigHolder(machineFile string, cfg *OrcAiConfig) *configHolder {
+	return &configHolder{
+		load: func() (*OrcAiConfig, error) { return serveConfig(machineFile) },
+		cur:  cfg,
+		hold: newAgentGateSet(cfg),
+		wake: make(chan struct{}),
+	}
 }
 
 // published is the current wait-for-the-next-config channel. See configHolder.wake.
@@ -109,7 +148,7 @@ func (h *configHolder) reload() (reloadResult, error) {
 	h.reloadMu.Lock()
 	defer h.reloadMu.Unlock()
 
-	next, err := loadConfig(h.path)
+	next, err := h.load()
 	if err != nil {
 		return reloadResult{}, fmt.Errorf("the config does not load: %w", err)
 	}

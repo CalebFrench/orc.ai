@@ -35,11 +35,19 @@ type Header struct {
 
 	// DependsOn names what this ticket builds on: a list of task references,
 	// each one a full id or a pattern with *, resolved the same way every
-	// command resolves a reference. The mailbox holds the ticket until every
-	// task a reference matches is finished, and a reference that matches
-	// nothing holds it to no one, so a ticket may name work that is not
-	// written yet. Written by hand, like the rest of the header: task new
-	// takes no flag for it.
+	// command resolves a reference - in this project's mailbox, and in that
+	// mailbox only. A dependency never carries a `<project>:` on the front of
+	// it the way a command line's reference may: a task id holds no colon, so
+	// one that does matches no ticket here, and "matches nothing" is the
+	// poller's answer for "waits on nobody" - so the gate refuses it instead,
+	// and the ticket goes back to blocked with the reason rather than running
+	// early as though it had no dependency at all. See impossibleDependency
+	// in mailbox.go.
+	//
+	// The mailbox holds the ticket until every task a reference matches is
+	// finished, and a reference that matches nothing holds it to no one, so a
+	// ticket may name work that is not written yet. Written by hand, like the
+	// rest of the header: task new takes no flag for it.
 	DependsOn []string `yaml:"depends-on,omitempty"`
 
 	// Decisions counts how many times this ticket's next stage was picked by the

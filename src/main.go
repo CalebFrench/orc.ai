@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
@@ -21,7 +20,7 @@ import (
 const usage = `orc.ai - an MCP server driving a pi agent in a container
 
 Usage:
-  orc.ai serve [flags]        serve the MCP server
+  orc.ai serve [flags]        serve every project the machine's config lists
   orc.ai task new <name>      create a task draft
   orc.ai task send <ref> <who> hand a task to an agent
   orc.ai task cancel <ref>    stop the run for a task
@@ -56,8 +55,9 @@ Flags, after the command word:
 serve, and project add, remove and list, are about the machine rather than about one
 project, so none of them takes -C and none of them cares what directory it was run in.
 Which projects a server watches is server.projects in the machine's file, which serve
-names with -config; it reads no project's config to start, since each project it watches
-is read from its own directory. project edits that same list, and takes no flag at all -
+names with -config. Each project on that list is read from its own directory, over the
+machine's, and one server watches them all on the one port; the directory serve was run in
+is read for nothing. project edits that same list, and takes no flag at all -
 the machine's file is the one at $XDG_CONFIG_HOME.
 
 See "orc.ai task help" for the task commands, and "orc.ai project help" for the list of
@@ -221,17 +221,13 @@ func flagsBeforeACommand(args []string) int {
 // serveConfig is the server's own load: defaults, then the machine's file -config named,
 // and nothing else. The working directory is not one of its inputs.
 //
-// There is no -C here and no project this command is about, which is the point. A server
-// watches server.projects in the machine's file as a list of paths and nothing more: it
-// reads none of those projects' own config.yaml yet, which is the ticket after this one
-// (projectMailboxDirs is where a project's three directories are worked out for the
-// commands that do read one), so a ./config.yaml under the
-// directory the server happened to be started in would be one project's settings quietly
-// becoming the defaults for every other project on the machine, which is the confusion
-// the rest of this change does away with. A directory holding no config.yaml is therefore
-// not a reason a server cannot start: it comes up, says it is watching nothing, and
-// answers the MCP port for the projects the machine's list does hold. Pointing one server
-// at one project of the list is the ticket after this one.
+// There is no -C here and no project this command is about, which is the point. What comes
+// back is the layer every project is read onto: the port the one listener was built on, the
+// agent.max every project's containers count against, and server.projects - the list of
+// directories whose own config.yaml each project is then read over this one. The machine's
+// own ./config.yaml is deliberately absent: it is one project's settings at best, and a
+// server that read it would be making one project the defaults for every other project on
+// the machine, and disagreeing with `status` about which project it is.
 func serveConfig(machineFile string) (*OrcAiConfig, error) {
 	return loadLayers(machineFile, "", "", projectConfigNone)
 }
@@ -253,35 +249,8 @@ func serve(cfgPath string) {
 	// The projects this process watches are server.projects in the machine's config,
 	// and the absence of any is worth a line of its own: a server watching nothing is
 	// one nobody's tickets are reaching, and it should not read as one whose mailbox
-	// just happens to be empty. Nothing watches the list yet - the command that edits
-	// it is `orc.ai project`, and serving the list is the ticket after this one.
+	// just happens to be empty.
 	log.Printf("Watching %s", watchedProjects(cfg))
-
-	// pi finds us through this file; agents have no other way to submit.
-	if err := writeMCPConfig(cfg); err != nil {
-		log.Fatal(err)
-	}
-	if cfg.Docker.AgentDir != "" {
-		log.Printf("Wrote the agent MCP config to %s", filepath.Join(cfg.Docker.AgentDir, "mcp.json"))
-	}
-
-	// ...and the model provider through the catalog, which is also why the router is
-	// asked before any task can be claimed.
-	if err := writeModelsConfig(cfg); err != nil {
-		log.Fatal(err)
-	}
-	if cfg.Docker.ModelBaseURL != "" && cfg.Docker.AgentDir != "" {
-		log.Printf("Wrote the agent model catalog to %s from %s",
-			filepath.Join(cfg.Docker.AgentDir, "models.json"), cfg.Docker.ModelBaseURL)
-	}
-
-	// Every declared mount source has to exist before a task is claimed. The writes
-	// above just made the agentDir one, and a source that is missing is a
-	// misconfiguration to name now, not a container creation to fail later with
-	// Docker's reason.
-	if err := cfg.checkMountSources(); err != nil {
-		log.Fatal(err)
-	}
 
 	// Ctrl-C (or SIGTERM) is the only thing that stops the program.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -289,20 +258,37 @@ func serve(cfgPath string) {
 
 	submissions := newSubmissions()
 
-	// Everything after this point reads the config through the holder, so SIGHUP or
-	// POST /reload can publish a new one while the server runs. The two writes above
-	// and the bind below are the startup-only parts: they belong to the config the
-	// process started on, and a reload that moves one of their settings is refused.
-	// The server's own holder, because -config named the machine's file: a reload re-reads
-	// that one file and nothing else, which is exactly what serveConfig started the process
-	// on. There is no ./config.yaml in either half - see serveConfig.
-	holder := newServerConfigHolder(cfgPath, cfg)
-	srv := newMCPServer(holder, submissions)
+	// Everything after this point reads a config through a holder, so SIGHUP or POST
+	// /reload can publish a new one while the server runs: one holder for the machine's
+	// file, because -config named it and a reload re-reads that one file, and one per
+	// project on its list. The bind below is the startup-only part left over: it belongs
+	// to the port the process started on, and a reload that moves it is refused.
+	projects := newProjectServer(cfgPath, newServerConfigHolder(cfgPath, cfg), ctx, submissions)
+
+	// Every project is read, and has its own mcp.json and models.json written into its own
+	// agent directory, before a single queue is polled. The order is the point twice over:
+	// a project that will not load is written off, by name, before anything is running that
+	// its absence changes; and no project's agent is started against a directory whose
+	// mcp.json is not there yet, which is the one way an agent can reach this process.
+	//
+	// Nothing here writes the machine's own agent files, and nothing here checks the
+	// machine's own mounts: a machine-level mount is inherited by every project, so each
+	// one is checked as part of the project that would run under it, after that project has
+	// made its agent directory exist. A missing source is a misconfiguration to name now,
+	// not a container creation to fail later with Docker's reason.
+	projects.load()
+	log.Printf("Machine cap: %s", machineCapWord(cfg))
+
+	srv := newMCPServer(projects, submissions)
 
 	// Bind before the mailbox starts. A task lifted out of the backlog becomes a
 	// container, and the first thing that container wants is this endpoint, so a port
 	// already in use should fail here, with nothing claimed and nothing running,
 	// rather than a moment later with a claimed file and a doomed agent.
+	//
+	// One listener, whatever the number of projects: the port is the machine's, and each
+	// project's mcp.json points at it. Which project a call means is the run id's, and the
+	// record the claim leaves is what answers it - see projectServer.configForRun.
 	ln, err := net.Listen("tcp", srv.Addr)
 	if err != nil {
 		log.Fatal(err)
@@ -311,40 +297,45 @@ func serve(cfgPath string) {
 
 	go shutdownOnSignal(ctx, srv)
 
-	// SIGHUP re-reads the same layers and publishes, which is the reload a person at a
-	// terminal has; POST /reload on the listener below does the same thing and answers
-	// with what changed. Neither restarts anything: the runs in flight finish on the
-	// config they claimed with.
-	go reloadOnSIGHUP(ctx, holder)
+	// SIGHUP re-reads the machine's file, the list, and every project's config over the
+	// machine's, which is the reload a person at a terminal has; POST /reload on the
+	// listener below does the same thing and answers with what changed, project by project.
+	// Neither restarts anything: the runs in flight finish on the config they claimed with,
+	// in the project that claimed them, and a project whose file will not read is one of
+	// those configs rather than a hole in the server.
+	go reloadOnSIGHUP(ctx, projects)
 	log.Print("Reload the config with SIGHUP or POST /reload")
 
-	// The active directory holds every queued and in-flight task: a bare <task
-	// id>.<ext> there is queued - waiting for its agent's slot, or still inside
-	// the two intervals a save takes to settle - <task id>.<run id>.<ext>.wip
-	// means a container is working on it now, and anything that is not a task
-	// file at all is left where it landed.
-	go serveMailbox(ctx, holder, cfg.Mailbox.Active, submissions)
-
-	// The directory that line names is the machine's own: mailbox.active out of the file
-	// -config named, or the ./tickets default beside it, since a server reads no project's
-	// config.yaml. A log that prints `Watching alpha, beta` and then `Polling
-	// /srv/machine/tickets/active` with nothing between them reads as though the second were
-	// the first's, so it says otherwise. Polling that list is the ticket after this one.
-	log.Printf("Polling %s every %s (max runs at once per agent: %s; %s)",
-		cfg.Mailbox.Active, cfg.Mailbox.Poll, agentSlots(cfg), machineCapWord(cfg))
-	if len(cfg.Server.Projects) > 0 {
-		log.Print("That mailbox is this machine's own: none of the projects named above is polled, " +
-			"and no project's config.yaml is read here")
-	}
+	// One mailbox loop per project, each on its own goroutine: the active directory holds
+	// every queued and in-flight task of that project - a bare <task id>.<ext> is queued,
+	// <task id>.<run id>.<ext>.wip means a container is working on it now, and anything
+	// that is not a task file at all is left where it landed.
+	//
+	// The machine's own ./tickets is not among them. It was the queue this process polled
+	// when it was one project's server, and it is still where a command run in this
+	// directory without -C looks; a server that polled it as well would be running the work
+	// of a project nobody listed, from a config it deliberately does not read.
+	projects.watch()
 
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
+
+	// The queues are waited for on the way out. Their contexts are the process's own, so they are
+	// already ending, and what the wait buys is that this returns with no poll halfway through a
+	// claim: a ticket renamed to a `.wip` whose container nobody starts is found that way by the
+	// next server and is only explained by its mtime.
+	projects.stop()
 }
 
 // machineCapWord is agent.max for the startup line: the number when the machine has one,
 // and the words for its not having one. A bare 0 would be read as nothing being allowed
 // to run, which is the opposite of what no cap means.
+//
+// It is one number for the whole process, printed once at startup rather than once per
+// project: the cap is counted from the containers of every server on this machine, so it is
+// not any project's to have its own, and it is the reason one project's queue can sit still
+// while another's runs.
 func machineCapWord(cfg *OrcAiConfig) string {
 	if max := machineMax(cfg); max > 0 {
 		return fmt.Sprintf("agent.max %d across the machine", max)
@@ -352,11 +343,16 @@ func machineCapWord(cfg *OrcAiConfig) string {
 	return "no agent.max, so no machine-wide cap"
 }
 
-// agentSlots is the startup log's one statement of concurrency: what each agent
-// may run at once, spelled from the config the process started on. These are the
-// per-agent limits, agents.<name>.max, which the gates enforce and a reload can move;
-// the machine's own agent.max rides along in the line that calls this, since it is
-// counted from the containers rather than from any one server's gates.
+// agentSlots is the startup log's statement of concurrency: what each agent
+// may run at once, spelled from the config it was read from - which on a server that watches a
+// list is one project's config rather than the machine's, since the gates that hold the slots are
+// the project's own and one project's runs no longer wait behind another's.
+//
+// The number itself is not the project's to keep: agents.<name>.max is also counted from that
+// agent's containers machine-wide, at the reservation (see capacity.reserve), and a container
+// carries no label saying which project started it. Two projects saying `coder: 2` therefore get
+// two coder containers between them. The machine's agent.max is the other half and is likewise
+// counted from the containers rather than from any project's gates; see machineCapWord.
 func agentSlots(cfg *OrcAiConfig) string {
 	if len(cfg.Agents) == 0 {
 		return "none configured"

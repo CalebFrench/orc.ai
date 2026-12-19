@@ -9,10 +9,13 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1188,25 +1191,224 @@ func TestServeStartsFromADirectoryThatIsNoProject(t *testing.T) {
 			pair.plain, port, got.stderr)
 	}
 
-	// What it said on the way up, which is the same news read first: the list it watches,
-	// the mailbox it polls, and that those two are not the same thing - since the mailbox is
-	// this directory's own, measured from here, and no project's config.yaml was read.
+	// What it said on the way up, which is the same news read first: the list it watches, and
+	// under each entry of that list the queue it polls - which is that project's own, because
+	// the project's config.yaml was read to find out where its tickets are. A mailbox poll per
+	// project is the reason a server that runs for days picks up a ticket filed in either.
 	for _, want := range []string{
 		"Loaded config from " + machine,
 		"Watching 2 projects",
 		pair.alpha,
 		pair.beta,
-		filepath.Join(pair.plain, "tickets", "active"),
-		"no project's config.yaml is read here",
+		filepath.Join(pair.alpha, "tickets", "active"),
+		filepath.Join(pair.beta, "tickets", "active"),
 	} {
 		if !strings.Contains(got.stderr, want) {
 			t.Errorf("serve's log does not say %q; it was:\n%s", want, got.stderr)
 		}
 	}
+	// And what it did not say: the directory it was started in is not one of the queues, and
+	// nothing was read from it as a config. A server is started once and runs for days, so its
+	// own ./tickets is not polled - the commands a person runs from here are the ones that
+	// leave tickets in it, and those are parked rather than queued.
+	for _, absent := range []string{
+		filepath.Join(pair.plain, "tickets"),
+		"no project's config.yaml is read here",
+	} {
+		if strings.Contains(got.stderr, absent) {
+			t.Errorf("serve's log says %q, and it should not; it was:\n%s", absent, got.stderr)
+		}
+	}
+
+	// The agent files are the other half of the same rule: one listener, one port, and the
+	// pair of files that tell a container where that listener is written under each project -
+	// since that is the directory a run of that project's container reads, and the machine has
+	// no directory of its own for them to live in.
+	for _, dir := range []string{pair.alpha, pair.beta} {
+		body, err := os.ReadFile(filepath.Join(dir, "orc-agent", "mcp.json"))
+		if err != nil {
+			t.Errorf("no mcp.json under the project %s, which a run of that project is mounted on to find the listener: %v", dir, err)
+			continue
+		}
+		if !strings.Contains(string(body), fmt.Sprintf(":%d/mcp", port)) {
+			t.Errorf("the mcp.json of %s does not name the machine's port %d; it was:\n%s", dir, port, body)
+		}
+	}
+	// Nothing was written under the directory it was started in - neither the agent files nor
+	// a mailbox of its own.
+	if entries, err := os.ReadDir(pair.plain); err != nil {
+		t.Errorf("read %s: %v", pair.plain, err)
+	} else if len(entries) != 0 {
+		t.Errorf("serve left %d entries under %s, where it reads no config and runs no project: %v",
+			len(entries), pair.plain, entries)
+	}
+
 	// A server's account of itself is a log, and the log is stderr: stdout stays empty.
 	if got.stdout != "" {
 		t.Errorf("serve printed on stdout:\n%s\nwant nothing there", got.stdout)
 	}
+}
+
+// A `config.yaml` left in the directory a server is started in is the accident this whole
+// rule is measured against: `cd /srv/orc.ai && orc.ai serve` there reads the machine's file
+// and the listed projects and nothing else, so the file underfoot cannot move the port, the
+// list, or a queue. The file is written here with everything in it that a server could be
+// talked into reading - a port, a project list of its own, a mailbox, an agent directory -
+// and none of it shows.
+func TestServeReadsNoConfigFromTheDirectoryItStandsIn(t *testing.T) {
+	pair := newProjectPair(t)
+
+	port := freePort(t)
+	machine := writeGlobal(t, fmt.Sprintf("server:\n  port: %d\n  projects:\n    - %s\n    - %s\n",
+		port, pair.alpha, pair.beta))
+
+	// The file underfoot, whose every setting disagrees with the machine's: another port, a
+	// list with one project that is not listed by the machine, a mailbox that is not any
+	// project's, and an agent directory of its own.
+	rouge := filepath.Join(pair.root, "rouge")
+	if err := os.MkdirAll(filepath.Join(pair.plain, "elsewhere", "active"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(pair.plain, projectConfigName), []byte(fmt.Sprintf(
+		"server:\n  port: %d\n  projects:\n    - %s\nmailbox:\n  blocked: ./elsewhere/blocked\n  active: ./elsewhere/active\n  complete: ./elsewhere/complete\ndocker:\n  agentDir: ./underfoot\n", freePort(t), rouge)), 0o644); err != nil {
+		t.Fatalf("write %s: %v", pair.plain, err)
+	}
+
+	// The witness is the port, and once it is held the machine's file is edited and the child is
+	// asked to reload. That is the same rule measured at the moment a reload could break it: the
+	// machine's config has no project to measure a relative `docker.agentDir` against, so a holder
+	// that rewrote the files it publishes would write them here, where the server stands - over a
+	// checkout's own agent files, from a config that checkout never said. An answer is the signal
+	// to let go of the child; what the reload wrote is read off the tree afterwards, the way
+	// everything else here is.
+	var (
+		edited   sync.Once
+		reloaded reloadAnswer
+	)
+	witness := func() bool {
+		if !portHeld(port) {
+			return false
+		}
+		edited.Do(func() { reloaded = reloadingMachine(t, machine, pair.alpha, pair.beta, port) })
+		return reloaded.answered
+	}
+
+	got := runLineWaitingInChild(t, pair.plain, serveUp, serveWitnessPoll,
+		witness, "serve", "-config", machine)
+
+	if got.returned {
+		t.Fatalf("orc.ai serve where a %s lies underfoot came back with %d instead of serving.\nstdout %s\nstderr %s",
+			projectConfigName, got.code, got.stdout, got.stderr)
+	}
+	if !got.heldPort {
+		t.Errorf("the serve started under %s did not hold the machine's port %d, so the file underfoot moved the port.\nstderr %s",
+			pair.plain, port, got.stderr)
+	}
+	for _, want := range []string{
+		"Loaded config from " + machine,
+		"Watching 2 projects",
+		filepath.Join(pair.alpha, "tickets", "active"),
+		filepath.Join(pair.beta, "tickets", "active"),
+	} {
+		if !strings.Contains(got.stderr, want) {
+			t.Errorf("serve's log does not say %q; it was:\n%s", want, got.stderr)
+		}
+	}
+	// Neither of the two things the file underfoot tried to say: its queue is not polled, and
+	// its project is not on the list. Both would be a setting read from a directory that is
+	// not a project to the process standing in it.
+	for _, absent := range []string{
+		filepath.Join(pair.plain, "elsewhere"),
+		rouge,
+	} {
+		if strings.Contains(got.stderr, absent) {
+			t.Errorf("serve's log says %q, read from the %s under %s; it was:\n%s", absent, projectConfigName, pair.plain, got.stderr)
+		}
+	}
+	// The file underfoot names an agent directory of its own, and nothing was written to it:
+	// the agent files went under the projects, which is where a run looks for them.
+	if _, err := os.Stat(filepath.Join(pair.plain, "underfoot")); err == nil {
+		t.Errorf("serve wrote the agent files under %s, the agentDir of the %s it stands in; a config.yaml underfoot is read for nothing",
+			pair.plain, projectConfigName)
+	}
+	for _, dir := range []string{pair.alpha, pair.beta} {
+		if _, err := os.Stat(filepath.Join(dir, "orc-agent", "mcp.json")); err != nil {
+			t.Errorf("no mcp.json under the project %s: %v", dir, err)
+		}
+	}
+
+	// The reload reached the child, and said what moved: the machine's setting, and each project's
+	// copy of it, since every project is merged onto the machine's layer.
+	if !reloaded.answered {
+		t.Fatalf("the server under %s never answered POST /reload, so nothing below says anything about"+
+			" a reload.\nstdout %s\nstderr %s", pair.plain, got.stdout, got.stderr)
+	}
+	if reloaded.code != http.StatusOK {
+		t.Errorf("POST /reload answered %d, want 200: %s", reloaded.code, reloaded.body)
+	}
+	for _, want := range []string{
+		"docker.agentDir",
+		"project " + pair.alpha + ": docker.agentDir",
+		"project " + pair.beta + ": docker.agentDir",
+	} {
+		if !strings.Contains(reloaded.body, want) {
+			t.Errorf("the reload's answer does not name %q; it was:\n%s", want, reloaded.body)
+		}
+	}
+
+	// The pair each run reads moved under each project, into the directory the machine named
+	// measured from that project - and nothing at all landed under the directory the server was
+	// started in, which is where a machine-level write would have put them.
+	for _, dir := range []string{pair.alpha, pair.beta} {
+		body, err := os.ReadFile(filepath.Join(dir, "agentfiles", "mcp.json"))
+		if err != nil {
+			t.Errorf("no mcp.json under the agent directory %s moved to by the reload: %v", dir, err)
+			continue
+		}
+		if !strings.Contains(string(body), fmt.Sprintf(":%d/mcp", port)) {
+			t.Errorf("the reloaded mcp.json of %s does not name the machine's port %d; it was:\n%s", dir, port, body)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(pair.plain, "agentfiles")); err == nil {
+		t.Errorf("the reload wrote agent files under %s, the directory the server was started in: a reload of the machine's config, which has no project to measure its docker.agentDir against, writes nobody's files",
+			pair.plain)
+	}
+}
+
+// reloadAnswer is what a child's POST /reload said, kept for the assertions that run after the
+// child has been stopped: the other witnesses a poll leaves are on disk and in the log, and this
+// one is an HTTP response, which is nobody's afterwards.
+type reloadAnswer struct {
+	answered bool
+	code     int
+	body     string
+}
+
+// reloadingMachine edits the machine's file - the one the child was given, which is not necessarily
+// where the fixture's own machine layer ended up, since every writeGlobal moves the machine's
+// default - and asks the server the child started to read it again. The edit is a relative
+// `docker.agentDir`, which is the setting that resolves against whatever base the holder reading it
+// has, and the machine's holder has no project, only the working directory. A refused connection
+// means the child has not bound the port yet, which the witness asks about again rather than
+// failing on.
+func reloadingMachine(t *testing.T, machineFile, alpha, beta string, port int) reloadAnswer {
+	t.Helper()
+
+	body := fmt.Sprintf("server:\n  port: %d\n  projects:\n    - %s\n    - %s\ndocker:\n  agentDir: ./agentfiles\n",
+		port, alpha, beta)
+	if err := os.WriteFile(machineFile, []byte(body), 0o644); err != nil {
+		t.Fatalf("edit %s: %v", machineFile, err)
+	}
+	resp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d/reload", port), "application/json", nil)
+	if err != nil {
+		return reloadAnswer{}
+	}
+	defer resp.Body.Close()
+	text, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read the answer to POST /reload: %v", err)
+	}
+	return reloadAnswer{answered: true, code: resp.StatusCode, body: string(text)}
 }
 
 // A listed directory with no config.yaml is a state the tool itself produces: `project

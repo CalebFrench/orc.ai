@@ -34,14 +34,41 @@ type submitResultsOut struct {
 	Error   string `json:"error"`
 }
 
+// runConfig is the listener's question - "which project is this run in?" - asked once per
+// call. A submission carries a run id and nothing else, and one listener takes the calls of
+// every project the machine lists, so the project is not something the caller can say and is
+// something the server has to answer. projectServer answers it from the record a claim leaves,
+// and from the projects' active directories when it has no record; a holder pointed at one
+// project answers with its own.
+type runConfig func(run string) (*OrcAiConfig, error)
+
+// errNoRunID is a call that arrived without the run header at all, which is not a run whose
+// project is hard to find: it is nobody's run, and almost always something on this machine
+// talking to the port without being an agent container.
+var errNoRunID = errors.New("the request carries no run id, so it is not from an agent run")
+
 // submitResultsHandler builds the SubmitResults handler for one run, whose id
 // arrived on the request header. That header is the only identification the call
-// carries, and it is enough: from the run id come the task and the agent.
+// carries, and it is enough: from the run id come the project, the task and the agent.
 //
 // Appending is the whole contract. A submission can add to the log a task carries
-// and nothing more.
-func submitResultsHandler(cfg *OrcAiConfig, run string, submissions *submissions) func(context.Context, *mcp.CallToolRequest, submitResultsIn) (*mcp.CallToolResult, submitResultsOut, error) {
+// and nothing more - and it appends to the ticket of the project the run was claimed under,
+// which is the half of the contract a single-project server never had to say.
+func submitResultsHandler(resolve runConfig, run string, submissions *submissions) func(context.Context, *mcp.CallToolRequest, submitResultsIn) (*mcp.CallToolResult, submitResultsOut, error) {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in submitResultsIn) (*mcp.CallToolResult, submitResultsOut, error) {
+		// The project first, because everything else the submission needs is a path inside
+		// it. A run this server cannot place is refused with the question it could not
+		// answer, in the same words as every other refusal here, rather than written to
+		// whichever ticket it happened to look at last.
+		cfg, err := resolve(run)
+		if err != nil {
+			// The same shape as every other refusal here: the log gets the reason with
+			// `submit:` on the front of it, and the caller gets that line as its error.
+			log.Printf("submit: %v", err)
+			err = fmt.Errorf("submit: %w", err)
+			return nil, submitResultsOut{Success: false, Error: err.Error()}, nil
+		}
+
 		path, err := submitResults(cfg, run, submissions, in)
 		if err != nil {
 			log.Printf("submit: %v", err)
@@ -56,7 +83,7 @@ func submitResultsHandler(cfg *OrcAiConfig, run string, submissions *submissions
 // submitResults appends one stage's results to the task the run belongs to.
 func submitResults(cfg *OrcAiConfig, run string, submissions *submissions, in submitResultsIn) (string, error) {
 	if strings.TrimSpace(run) == "" {
-		return "", errors.New("submit: the request carries no run id, so it is not from an agent run")
+		return "", fmt.Errorf("submit: %w", errNoRunID)
 	}
 
 	path, header, err := taskForRun(cfg, run)

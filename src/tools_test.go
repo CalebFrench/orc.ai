@@ -83,9 +83,17 @@ func submitting(results string, goalCompleted bool) submitResultsIn {
 	return submitResultsIn{Results: results, GoalCompleted: &goalCompleted}
 }
 
+// oneProject is what a submission has to be told which project it belongs to when there is
+// only one project to belong to: the config it is given, for every run. A server that watches
+// a list answers this from the record a claim leaves; a test with one mailbox has nothing to
+// choose, and says so rather than passing nil and hoping.
+func oneProject(cfg *OrcAiConfig) runConfig {
+	return func(string) (*OrcAiConfig, error) { return cfg, nil }
+}
+
 func call(t *testing.T, cfg *OrcAiConfig, run string, submissions *submissions, in submitResultsIn) submitResultsOut {
 	t.Helper()
-	_, out, err := submitResultsHandler(cfg, run, submissions)(context.Background(), nil, in)
+	_, out, err := submitResultsHandler(oneProject(cfg), run, submissions)(context.Background(), nil, in)
 	if err != nil {
 		t.Fatalf("handler returned a Go error: %v", err)
 	}

@@ -74,6 +74,15 @@ type configHolder struct {
 	// wait sees as already over, and a wake nobody is waiting on costs nothing.
 	wake chan struct{}
 
+	// noAgentFiles says this holder's config owns no agent directory, so publishing a config
+	// rewrites no files. The machine's holder is the one that sets it: its config is read with
+	// no project to measure a relative docker.agentDir against, which leaves the working
+	// directory as the base - and the working directory is the one place a server neither reads
+	// nor acts on, since it is only where a person happened to stand. The projects on its list
+	// each write their own pair, from their own holder, measured from themselves, so skipping
+	// here costs a run nothing. See newServerConfigHolder.
+	noAgentFiles bool
+
 	// reloadMu serialises reloads, so a SIGHUP that lands beside a POST cannot have
 	// either diff against a config the other has already replaced.
 	reloadMu sync.Mutex
@@ -106,12 +115,26 @@ func newConfigHolder(path string, cfg *OrcAiConfig) *configHolder {
 // It is a function rather than the project path newConfigHolder takes because the server
 // has no project path: -config stopped naming one when a project became a directory, and
 // reading a machine's file as though it were a project's is refused by the layer rules.
+//
+// The gate set it opens is never claimed on a server that serves a list: every claim goes
+// through the gates of the project that claimed, one set per project. The machine's own
+// `agents:` entries still bind a serve, but by the other route - capacity.reserve refuses a
+// claim at the count of that agent's containers, which is machine-wide and needs no gate of
+// this holder to do it.
+//
+// Nor does this holder write the two files the containers read. The machine has no agent
+// directory of its own: docker.agentDir at the machine layer has no project to hang under, so it
+// resolves against the working directory, which is the directory serve disowns - while every
+// project reads the setting off this same layer and writes the pair under itself. A reload of the
+// machine's file moves those files by reloading the projects, which is what
+// projectServer.reload goes on to do, and writes nothing where the process happens to stand.
 func newServerConfigHolder(machineFile string, cfg *OrcAiConfig) *configHolder {
 	return &configHolder{
-		load: func() (*OrcAiConfig, error) { return serveConfig(machineFile) },
-		cur:  cfg,
-		hold: newAgentGateSet(cfg),
-		wake: make(chan struct{}),
+		load:         func() (*OrcAiConfig, error) { return serveConfig(machineFile) },
+		cur:          cfg,
+		hold:         newAgentGateSet(cfg),
+		wake:         make(chan struct{}),
+		noAgentFiles: true,
 	}
 }
 
@@ -137,8 +160,25 @@ func (h *configHolder) gates() *agentGateSet { return h.hold }
 
 // reloadResult is what a reload says it did: the config paths that differ, which is
 // the record a reload leaves of itself.
+//
+// On a server that watches a list, a path is spelled with its project on the front of it -
+// `project /srv/alpha: agents.coder.model` - because the same setting moved in two projects is
+// two changes, and the one thing a person reading the report needs is which project to go and
+// look at. The server's own settings, which no project owns, stand alone. The other two
+// answers are about the list rather than about a setting: the projects this reload started
+// watching, and the projects it could not read at all and left serving what they already had.
 type reloadResult struct {
 	Changed []string
+
+	// Watched are the project directories this reload took on, having not had them
+	// before: a project added to server.projects since the server came up is read and
+	// polled from here.
+	Watched []string
+
+	// Faults are the projects whose config this reload could not read, each named with
+	// what it said. Their holders kept the config they loaded with, so a fault is a report
+	// about a file rather than a hole in the server.
+	Faults []projectFault
 }
 
 // reload re-reads the config layers, validates the result, refuses anything the
@@ -167,8 +207,12 @@ func (h *configHolder) reload() (reloadResult, error) {
 	if err := next.checkMountSources(); err != nil {
 		return reloadResult{}, err
 	}
-	if err := rewriteAgentFiles(live, next, changed); err != nil {
-		return reloadResult{}, fmt.Errorf("the agent files could not be rewritten: %w", err)
+	// The two files the containers read are part of that set for a holder with an agent
+	// directory of its own, and for no other: see configHolder.noAgentFiles.
+	if !h.noAgentFiles {
+		if err := rewriteAgentFiles(live, next, changed); err != nil {
+			return reloadResult{}, fmt.Errorf("the agent files could not be rewritten: %w", err)
+		}
 	}
 
 	h.mu.Lock()
@@ -241,6 +285,9 @@ func reloadStatus(err error) int {
 // It is called before the new config is published, so a router that will not answer
 // refuses the reload instead of leaving the next run with a catalog for a model that
 // is not there.
+//
+// A holder whose config names no agent directory of its own does not call it: the directory it
+// would write would be the working directory. See configHolder.noAgentFiles.
 func rewriteAgentFiles(live, next *OrcAiConfig, changed []string) error {
 	if changedAny(changed, "docker.agentDir") {
 		// The URL inside it is built from server.port, which a reload cannot move, so
@@ -291,7 +338,12 @@ func changedAnyPrefix(changed []string, prefix string, fields ...string) bool {
 // address, and it is the reason the reload is checked for coming from the loopback
 // interface: this endpoint rewrites what every future run will do, and a server bound
 // to a routable address must not have that open to the network.
-func reloadHandler(h *configHolder) http.HandlerFunc {
+//
+// It reloads the whole of what the process serves - the machine's file, its list, and every
+// project's config - and says so per project, including the projects it refused. A 200 that
+// quietly left one out would be the worst kind of yes: whoever typed it is deciding whether a
+// restart follows.
+func reloadHandler(rl reloader) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !fromLoopback(r) {
 			log.Printf("reload: refused a request from %s: only the loopback interface may reload", r.RemoteAddr)
@@ -301,7 +353,7 @@ func reloadHandler(h *configHolder) http.HandlerFunc {
 			return
 		}
 
-		res, err := h.reload()
+		res, err := rl.reload()
 		if err != nil {
 			log.Printf("reload: refused: %v", err)
 			body := reloadBody{Error: err.Error()}
@@ -313,18 +365,49 @@ func reloadHandler(h *configHolder) http.HandlerFunc {
 			return
 		}
 
-		log.Printf("reload: %s", describeChange(res.Changed))
-		writeReloadJSON(w, http.StatusOK, reloadBody{Reloaded: true, Changed: res.Changed})
+		log.Printf("reload: %s", describeReload(res))
+		writeReloadJSON(w, http.StatusOK, reloadBody{
+			Reloaded: true,
+			Changed:  res.Changed,
+			Watched:  res.Watched,
+			Refused:  refusedBody(res.Faults),
+		})
 	}
 }
 
 // reloadBody is POST /reload's answer: whether it happened, what changed when it did,
 // and why not when it did not - with the settings named that need a restart.
+//
+// `watched` and `refused` are the two answers a list adds: the projects this reload took on,
+// and the projects whose config it could not read. A refusal is a list item rather than the
+// body's `error`, because a reload that read three of four projects did something; `error` is
+// for the reload that did nothing at all.
 type reloadBody struct {
-	Reloaded   bool     `json:"reloaded"`
-	Changed    []string `json:"changed,omitempty"`
-	Structural []string `json:"structural,omitempty"`
-	Error      string   `json:"error,omitempty"`
+	Reloaded   bool             `json:"reloaded"`
+	Changed    []string         `json:"changed,omitempty"`
+	Structural []string         `json:"structural,omitempty"`
+	Error      string           `json:"error,omitempty"`
+	Watched    []string         `json:"watched,omitempty"`
+	Refused    []refusedProject `json:"refused,omitempty"`
+}
+
+// refusedProject is one project a reload could not read, in the answer: the directory, and what
+// its config said.
+type refusedProject struct {
+	Project string `json:"project"`
+	Error   string `json:"error"`
+}
+
+// refusedBody is the faults of a reload as the answer spells them.
+func refusedBody(faults []projectFault) []refusedProject {
+	if len(faults) == 0 {
+		return nil
+	}
+	out := make([]refusedProject, 0, len(faults))
+	for _, f := range faults {
+		out = append(out, refusedProject{Project: f.Project, Error: f.Err.Error()})
+	}
+	return out
 }
 
 func writeReloadJSON(w http.ResponseWriter, code int, body reloadBody) {
@@ -333,12 +416,31 @@ func writeReloadJSON(w http.ResponseWriter, code int, body reloadBody) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
-// describeChange is the log line a reload leaves: what moved, or that nothing did.
-func describeChange(changed []string) string {
-	if len(changed) == 0 {
-		return "nothing changed"
+// describeReload is the log line a reload leaves: what moved, or that nothing did.
+//
+// The projects a reload could not read are named at the end of the line. Last because it is the
+// part that needs doing: the settings that came through are already known to whoever edited
+// them, and the project that did not is the one they have to be told about. Named by directory,
+// and not with the fault after it, because the fault has been said already - once, as a warning
+// naming the project, at the moment the reload reached it, which is the same line startup leaves
+// for a project that will not read. Repeating it here would end every SIGHUP with each refusal
+// twice over.
+func describeReload(res reloadResult) string {
+	line := "nothing changed"
+	if len(res.Changed) > 0 {
+		line = fmt.Sprintf("%d setting(s) changed: %s", len(res.Changed), strings.Join(res.Changed, ", "))
 	}
-	return fmt.Sprintf("%d setting(s) changed: %s", len(changed), strings.Join(changed, ", "))
+	if len(res.Watched) > 0 {
+		line += fmt.Sprintf("; watching %d new project(s): %s", len(res.Watched), strings.Join(res.Watched, ", "))
+	}
+	if len(res.Faults) > 0 {
+		dirs := make([]string, 0, len(res.Faults))
+		for _, f := range res.Faults {
+			dirs = append(dirs, f.Project)
+		}
+		line += fmt.Sprintf("; %d project(s) refused: %s", len(res.Faults), strings.Join(dirs, ", "))
+	}
+	return line
 }
 
 // fromLoopback reports whether the request reached us from the machine the server is
@@ -365,7 +467,7 @@ func fromLoopback(r *http.Request) bool {
 // POST /reload makes and the reason a reload works without an HTTP client. What it
 // did, or why it did not, goes to the log, and the process keeps running either way:
 // a bad edit to the config is a log line, not a server that stops.
-func reloadOnSIGHUP(ctx context.Context, h *configHolder) {
+func reloadOnSIGHUP(ctx context.Context, rl reloader) {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGHUP)
 	defer signal.Stop(sig)
@@ -375,12 +477,12 @@ func reloadOnSIGHUP(ctx context.Context, h *configHolder) {
 		case <-ctx.Done():
 			return
 		case <-sig:
-			res, err := h.reload()
+			res, err := rl.reload()
 			if err != nil {
 				log.Printf("reload: refused: %v", err)
 				continue
 			}
-			log.Printf("reload: %s", describeChange(res.Changed))
+			log.Printf("reload: %s", describeReload(res))
 		}
 	}
 }

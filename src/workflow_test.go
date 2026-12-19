@@ -1450,7 +1450,7 @@ func TestHandedOnTicketIsHeldByAnUnmetDependsOn(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
 
 	// The dependency is unmet for the whole of the watch, so nothing is claimed:
 	// the name stays bare, the ticket stays put, and no run is started for it.
@@ -1821,7 +1821,7 @@ func TestHandedOnTicketsWaitBehindTheAgentsMax(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
 
 	// One of them starts; review's max is one, so the other waits in the queue.
 	eventually(t, 10*time.Second, "one of the two tickets to be claimed", func() bool {

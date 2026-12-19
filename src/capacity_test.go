@@ -71,7 +71,7 @@ func startServer(t *testing.T, cfg *OrcAiConfig, active string, machines ...*fak
 	polling.Add(1)
 	go func() {
 		defer polling.Done()
-		serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
+		serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
 	}()
 
 	stopped := false

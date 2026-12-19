@@ -310,7 +310,7 @@ func (f *reloadFixture) startMailbox(t *testing.T, runs *heldRunBook) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		serveMailbox(ctx, f.holder, f.active, newSubmissions())
+		serveMailbox(ctx, f.holder, f.active, newSubmissions(), nil)
 	}()
 	t.Cleanup(func() {
 		runs.stop()
@@ -347,12 +347,12 @@ func waitIdle(t *testing.T, gates *agentGateSet, d time.Duration) {
 
 // postReload is POST /reload against a fresh handler for the holder, from the address
 // the test names - which is the whole of the reload's idea of who is calling.
-func postReload(t *testing.T, h *configHolder, from string) (int, reloadBody) {
+func postReload(t *testing.T, rl reloader, from string) (int, reloadBody) {
 	t.Helper()
 	req := httptest.NewRequest("POST", "/reload", nil)
 	req.RemoteAddr = from
 	rec := httptest.NewRecorder()
-	reloadHandler(h)(rec, req)
+	reloadHandler(rl)(rec, req)
 
 	var body reloadBody
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {

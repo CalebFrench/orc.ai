@@ -601,7 +601,7 @@ func TestQueuedTaskStaysBareUntilItsSlot(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
 
 	// The first takes the slot and is claimed at that moment: the run id and
 	// the .wip name appear together, when the run is about to start.
@@ -679,7 +679,7 @@ func TestShutdownLeavesAQueuedTaskBare(t *testing.T) {
 	queuedTask(t, active, first, "coder")
 
 	ctx, cancel := context.WithCancel(context.Background())
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
 
 	eventually(t, 10*time.Second, "the first task to be claimed", func() bool {
 		return len(wipOf(active, first)) == 1
@@ -736,7 +736,7 @@ func TestQueuedTaskRunsAsTheAgentItNamesWhenTheSlotFrees(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
 
 	eventually(t, 10*time.Second, "the first task to be claimed", func() bool {
 		return len(wipOf(active, first)) == 1
@@ -802,7 +802,7 @@ func TestDifferentAgentsRunSideBySide(t *testing.T) {
 	queuedTask(t, active, reviewT, "review")
 
 	ctx, cancel := context.WithCancel(context.Background())
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
 
 	// Both run at once: different agents share no limit, so two run names sit
 	// in the active directory together.
@@ -854,7 +854,7 @@ func TestRefusedTaskGoesToBlockedUnderItsBareName(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
 
 	back := filepath.Join(blocked, id+".md")
 	eventually(t, 5*time.Second, "the refused task to come back to blocked", func() bool {
@@ -900,7 +900,7 @@ func TestQueuedTasksStartInPriorityOrder(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
 
 	eventually(t, 10*time.Second, "the holder to be claimed", func() bool {
 		return len(wipOf(active, holder)) == 1
@@ -1275,7 +1275,7 @@ func TestDependsOnHeldUntilEveryDependencyIsComplete(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
 
 	assertBare := func(what string) {
 		t.Helper()
@@ -1373,7 +1373,7 @@ func TestDependsOnMetIsClaimed(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
 
 	eventually(t, 10*time.Second, "the waiter to be claimed", func() bool {
 		return len(wipOf(active, waiter)) == 1
@@ -1407,7 +1407,7 @@ func TestDependsOnNothingMatchedIsClaimed(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
 
 	eventually(t, 10*time.Second, "the task to be claimed despite its unwritten dependency", func() bool {
 		return len(wipOf(active, waiter)) == 1
@@ -1445,7 +1445,7 @@ func TestDependsOnPatternHeldForEveryMatch(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
 
 	// Both matches unmet: held.
 	time.Sleep(250 * time.Millisecond)
@@ -1492,7 +1492,7 @@ func TestDependsOnSelfIsRefusedInMailbox(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
 
 	back := filepath.Join(blocked, self+".md")
 	eventually(t, 5*time.Second, "the self-dependent task to be refused to blocked", func() bool {
@@ -1525,7 +1525,7 @@ func TestDependsOnCycleIsRefusedInMailbox(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions())
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
 
 	for _, id := range []string{a, b, c} {
 		eventually(t, 5*time.Second, id+" to be refused to blocked", func() bool {

@@ -15,25 +15,34 @@ import (
 // header, so a tool call reaches a handler that already knows which task the caller
 // is working on. It does not start serving; see serve.
 //
-// The config is read per request from the holder, which is what lets a reload change
-// what the next request sees; the port and the bind address come from the config the
-// server started on, since a socket is bound once. POST /reload rides the same
-// listener for that reason, and inherits the address - so it checks for loopback
-// itself rather than relying on where the server happens to be bound.
-func newMCPServer(holder *configHolder, submissions *submissions) *http.Server {
+// One listener, however many projects the machine lists. The port and the bind address come
+// from the config the process started on, since a socket is bound once, and every project's
+// mcp.json points at it - which means a call arriving here does not say which project it is
+// for, and the run id in its header is the only thing that can say so. That question goes to
+// the server side, per request, which is why this takes the process rather than a config: a
+// holder is one project's config and answers it trivially, a projectServer has a list to
+// choose from. The same reasoning makes POST /reload reload the list rather than one file; it
+// rides this listener for the address, and so checks for loopback itself rather than relying
+// on where the server happens to be bound.
+func newMCPServer(s serverSide, submissions *submissions) *http.Server {
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
-		return newAgentServer(holder.current(), r.Header.Get(runHeader), submissions)
+		return newAgentServer(s.configForRun, r.Header.Get(runHeader), submissions)
 	}, nil))
-	mux.HandleFunc("POST /reload", reloadHandler(holder))
+	mux.HandleFunc("POST /reload", reloadHandler(s))
 
-	return &http.Server{Addr: fmt.Sprintf(":%d", holder.current().Server.Port), Handler: mux}
+	return &http.Server{Addr: fmt.Sprintf(":%d", s.current().Server.Port), Handler: mux}
 }
 
 // newAgentServer is the tool set one agent run sees, with that run bound into the
 // handlers. Building it per session is what keeps concurrent runs from being able
 // to submit to each other's tasks.
-func newAgentServer(cfg *OrcAiConfig, run string, submissions *submissions) *mcp.Server {
+//
+// It takes the run's project as a question rather than as a config, because nothing is known
+// about the run at the point a session is built: the header may name no run at all, and the
+// answer is the same one a submission needs later - which project, if any, has this run in
+// flight. Refusing to place it is the handler's message to give, not this function's to guess.
+func newAgentServer(resolve runConfig, run string, submissions *submissions) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{Name: "greeter", Version: "v1.0.0"}, nil)
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -43,7 +52,7 @@ func newAgentServer(cfg *OrcAiConfig, run string, submissions *submissions) *mcp
 			"there is nothing to identify yourself with: the arguments are results, and " +
 			"goal_completed - required, true only when the run completed what the ticket " +
 			"asked for and false when it is handing in incomplete work.",
-	}, submitResultsHandler(cfg, run, submissions))
+	}, submitResultsHandler(resolve, run, submissions))
 
 	return server
 }

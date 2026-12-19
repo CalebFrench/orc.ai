@@ -30,6 +30,20 @@ type mcpConfig struct {
 	MCPServers map[string]mcpServerConfig `json:"mcpServers"`
 }
 
+// mcpConfigPath is where a config's mcp.json goes: the agent directory that config names. It is
+// the one answer to the question - writeMCPConfig writes there, and a caller that has to say
+// where the file landed says this. Two projects on one server get two files because each
+// measures the path from its own agent directory.
+//
+// "" is the answer for a config with no agent directory mounted, which is writeMCPConfig's no-op
+// as well: the file has nowhere to go, so agents have no way to submit.
+func mcpConfigPath(cfg *OrcAiConfig) string {
+	if strings.TrimSpace(cfg.Docker.AgentDir) == "" {
+		return ""
+	}
+	return filepath.Join(cfg.Docker.AgentDir, "mcp.json")
+}
+
 // writeMCPConfig writes the file that points pi back at this server, into
 // docker.agentDir, where the configured mount puts it in every container's pi agent
 // directory.
@@ -39,10 +53,10 @@ type mcpConfig struct {
 // rides in the header. Tested against pi: the query string and extra path segments
 // pass through untouched, but a ${...} in a URL goes out literally.
 func writeMCPConfig(cfg *OrcAiConfig) error {
-	if strings.TrimSpace(cfg.Docker.AgentDir) == "" {
+	path := mcpConfigPath(cfg)
+	if path == "" {
 		return nil // nothing mounted: agents have no way to submit
 	}
-	path := filepath.Join(cfg.Docker.AgentDir, "mcp.json")
 
 	file := mcpConfig{MCPServers: map[string]mcpServerConfig{
 		"orc-ai": {

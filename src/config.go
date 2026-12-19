@@ -814,9 +814,10 @@ type OrcAiConfig struct {
 		// server-level, like the port: a process watches one list, so this is the
 		// machine's setting to write and a project's file naming it is refused.
 		//
-		// Nothing reads it yet. The command that writes it and the server that watches
-		// it are later tickets; all this ticket does is make the key legal rather than
-		// an unknown one a layer is refused for.
+		// `orc.ai project add`, `remove` and `list` in cmd_project.go are what edit it,
+		// and a server says at startup which list it is watching. Watching the list -
+		// polling each project in it for tickets - and serving it to something that
+		// asks are later tickets.
 		Projects []string `yaml:"projects"`
 	} `yaml:"server"`
 

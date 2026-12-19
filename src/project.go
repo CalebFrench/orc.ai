@@ -1,0 +1,765 @@
+// The list of projects one server watches.
+//
+// It lives in the machine's own config - ~/.config/orc.ai/config.yaml, or
+// $XDG_CONFIG_HOME/orc.ai/config.yaml when that is set - at server.projects, which is
+// a server-level setting like the port and the cap: what a process watches belongs to
+// the process, not to any one tree.
+//
+// This file is the list itself - read it, write one key of it, make the mailbox a newly
+// listed project needs. cmd_project.go is the command line over the top of it, and
+// nothing here watches the list: polling each project in it for tickets, and serving the
+// list to something that asks, are later tickets.
+//
+// The rewrite is done on the decoded document - a tree of yaml.Node - rather than by
+// marshalling a config struct, because the file is something a person wrote. They put
+// their other settings in it, their comments and their order of keys, and this command
+// came for one key of it. Two things give way to the rewrite: the blank lines between
+// blocks, which a node does not hold, and the comments that hung off the projects list
+// being replaced - written on the `projects:` entries or indented under them - which
+// described the entries that are no longer there. Everything else about the file stays,
+// including an opening `---` marker and, when the config is a symlink into a repository,
+// the link itself: the write goes to the file the link names.
+//
+// Reading the list takes nothing either: `projects` on its own leaves the tree exactly as
+// the file had it, so a command that only looks cannot be the one that rewrote something.
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"go.yaml.in/yaml/v4"
+)
+
+// The two keys the list sits under, as the machine's config spells them.
+const (
+	serverKeyInConfig   = "server"
+	projectsKeyInConfig = "projects"
+)
+
+// defaultMachineConfigMode is the permission bits of a machine's config that has to be
+// written before there was one to copy; an existing file keeps its own.
+const defaultMachineConfigMode os.FileMode = 0o644
+
+// machineConfig is the machine's own config file, held as the document it is so that
+// one key of it can be rewritten without disturbing any other.
+type machineConfig struct {
+	// path is the file: $XDG_CONFIG_HOME/orc.ai/config.yaml, or the same under the
+	// home directory. It is the name a refusal quotes, whether or not that name is a
+	// link - a person looks for the file they wrote, not for wherever it lives.
+	path string
+
+	// target is the same file with every symlink walked out of it, which is what the
+	// rewrite renames onto. A rename replaces the name it is given, so renaming onto a
+	// symlink would leave the real file untouched and turn the link into a regular file
+	// that the repository it came from never hears from again.
+	target string
+
+	// doc is the file's first document. Its Content is empty when the file held
+	// nothing a parse could name - nothing at all, or nothing but comments - which is
+	// the case root handles by starting the mapping.
+	doc yaml.Node
+
+	// text is the file exactly as it was read. It is kept for that same case: the
+	// comments in a file with no settings in it are dropped by the parser, so the
+	// rewrite puts them back at the front rather than publishing a file that lost
+	// somebody's notes.
+	text string
+
+	// bareText says the parse named no settings at all, so text is all the file had.
+	bareText bool
+
+	// docStart says the file opens with an explicit `---`, which is the line that says
+	// "a document starts here". Encoding a single document leaves it out, so the
+	// rewrite puts it back rather than dropping somebody's first line.
+	docStart bool
+
+	// mode is the file's own permission bits, handed to the temp file the rewrite
+	// publishes.
+	mode os.FileMode
+}
+
+// openMachineConfig reads the machine's config for editing. A file that is not there is
+// not an error - a machine whose config was never written says nothing, and the first
+// `project add` writes it - but a file that is there has to read, parse, and hold a
+// mapping of settings: this command rewrites one key of what it finds and never
+// replaces a file it could not read.
+func openMachineConfig() (*machineConfig, error) {
+	path, err := globalConfigPath()
+	if err != nil {
+		return nil, err
+	}
+	m := &machineConfig{path: path, target: path, mode: defaultMachineConfigMode}
+
+	data, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		m.text = string(data)
+		// A config managed in a dotfiles repository is often a link into it, and the
+		// file behind the link is the one the person edits; that is the one to write.
+		// A name that resolves to nothing - a link pointing nowhere, which reads as no
+		// file at all - keeps the name, and the write replaces the broken link.
+		if resolved, err := filepath.EvalSymlinks(path); err == nil {
+			m.target = resolved
+		}
+		if info, err := os.Stat(path); err == nil {
+			m.mode = info.Mode().Perm()
+		}
+	case errors.Is(err, fs.ErrNotExist):
+		// Nothing to read and nothing to keep.
+		return m, nil
+	default:
+		return nil, err
+	}
+
+	docs, err := yamlDocuments(m.text)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	m.docStart = opensWithDocumentMarker(m.text)
+
+	switch len(docs) {
+	case 0:
+		// An empty file, or one holding only comments: the settings start below the
+		// text, which save puts back.
+		m.bareText = strings.TrimSpace(m.text) != ""
+		m.doc = yaml.Node{Kind: yaml.DocumentNode}
+	case 1:
+		root := documentContent(docs[0])
+		switch {
+		case root == nil, root.Kind == yaml.ScalarNode && root.Tag == "!!null":
+			// A document that names no settings: the marker on its own, or a marker
+			// with nothing under it but comments. That is the same nothing case 0
+			// covers, reached through the line that opens the document - the settings
+			// start under the text, which keeps whatever was written above.
+			m.bareText = strings.TrimSpace(m.text) != ""
+			m.doc = yaml.Node{Kind: yaml.DocumentNode}
+		case root.Kind != yaml.MappingNode:
+			return nil, fmt.Errorf("%s: its document is %s, not a mapping of settings", path, yamlKindWords(root))
+		default:
+			m.doc = *docs[0]
+		}
+	default:
+		return nil, fmt.Errorf("%s: %d documents in it: this command rewrites one key of one document", path, len(docs))
+	}
+	return m, nil
+}
+
+// opensWithDocumentMarker reports whether the file's first line is the `---` that says a
+// document starts here. The encoder writes a single document without one, so a file that
+// was written with it would otherwise lose the line - which is the same kind of loss as
+// the second document that got the file refused above.
+func opensWithDocumentMarker(text string) bool {
+	line, _, _ := strings.Cut(strings.TrimLeft(text, "\n"), "\n")
+	line = strings.TrimRight(line, " \t")
+	return line == "---" || strings.HasPrefix(line, "--- ")
+}
+
+// yamlDocuments is every document a file holds. It is asked rather than assumed,
+// because the rewrite publishes one document: a second one in the same file would be
+// silently dropped, and a file being quietly shortened is not something a command that
+// came for one key gets to do.
+func yamlDocuments(text string) ([]*yaml.Node, error) {
+	dec := yaml.NewDecoder(strings.NewReader(text))
+	var docs []*yaml.Node
+	for {
+		node := new(yaml.Node)
+		if err := dec.Decode(node); err != nil {
+			if errors.Is(err, io.EOF) {
+				return docs, nil
+			}
+			return nil, err
+		}
+		docs = append(docs, node)
+	}
+}
+
+// documentContent is the node the settings live in, or nil when the document holds
+// nothing at all. An aliased root is answered as the alias, and openMachineConfig refuses
+// it: editing through to what the reference points at would move whatever else in the
+// file shares it, which is why `projects: *paths` is refused for the same reason.
+func documentContent(doc *yaml.Node) *yaml.Node {
+	if doc == nil || doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+		return nil
+	}
+	return doc.Content[0]
+}
+
+// yamlKindWords names a node's shape for a refusal, in the words a person writing the
+// file would use for it - so the sentence says what was found as well as what was wanted.
+func yamlKindWords(node *yaml.Node) string {
+	switch node.Kind {
+	case yaml.SequenceNode:
+		return "a list"
+	case yaml.MappingNode:
+		return "a block of key: value settings"
+	case yaml.ScalarNode:
+		if node.Tag == "!!null" {
+			return "nothing"
+		}
+		return "one value"
+	case yaml.AliasNode:
+		// An anchor's list is read by the loader as if it were written here, but it is
+		// written somewhere else, and this command edits what is here: replacing the
+		// reference with a list of its own would silently unhook whatever else shared
+		// the anchor. So it is named, and refused, and the person writes the list out.
+		return "a reference to another part of the file"
+	default:
+		return "something this command does not recognise"
+	}
+}
+
+// documentMap is the mapping the settings live in, or nil when the file named none. It
+// makes nothing: this is what a read walks, so looking at a config cannot change it.
+func (m *machineConfig) documentMap() *yaml.Node {
+	if m.doc.Kind != yaml.DocumentNode || len(m.doc.Content) == 0 {
+		return nil
+	}
+	return m.doc.Content[0]
+}
+
+// root is the mapping the settings live in, made at the end of the document when the
+// file held no mapping to begin with. Only a command that is about to write asks for it;
+// a read uses documentMap and leaves the tree as it found it.
+func (m *machineConfig) root() *yaml.Node {
+	if m.doc.Kind != yaml.DocumentNode {
+		m.doc = yaml.Node{Kind: yaml.DocumentNode}
+	}
+	if len(m.doc.Content) == 0 {
+		m.doc.Content = []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}}
+	}
+	return m.doc.Content[0]
+}
+
+// projects is server.projects as the file holds it: the paths, in the order the file
+// lists them. A file that never mentions the key holds an empty list, which is what a
+// server that watches nothing reads. Reading is a look and nothing more: the document is
+// left exactly as it was parsed, so a caller that reads and never writes cannot be the
+// one that reshaped the file.
+func (m *machineConfig) projects() ([]string, error) {
+	node, err := m.projectsNode(false)
+	if err != nil || node == nil {
+		return nil, err
+	}
+	var out []string
+	for i, entry := range node.Content {
+		if entry.Kind != yaml.ScalarNode || entry.Tag == "!!null" {
+			return nil, fmt.Errorf("%s: server.projects[%d] is %s, not a path",
+				m.path, i, yamlKindWords(entry))
+		}
+		out = append(out, entry.Value)
+	}
+	return out, nil
+}
+
+// setProjects rewrites server.projects to exactly the paths given, in this order, and
+// makes the key and the block it lives in when the file has neither.
+//
+// The old list's own comments go with it, whether they were written on its entries or
+// indented under them: they described the entries being replaced. The comment above the
+// `projects:` key belongs to the key, and stays.
+func (m *machineConfig) setProjects(list []string) error {
+	node, err := m.projectsNode(true)
+	if err != nil {
+		return err
+	}
+	*node = yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+	for _, path := range list {
+		node.Content = append(node.Content, &yaml.Node{
+			Kind:  yaml.ScalarNode,
+			Tag:   "!!str",
+			Value: path,
+		})
+	}
+	return nil
+}
+
+// projectsNode finds server.projects, and with create makes the key - and the server
+// block above it, if the file has no such block - at the end of the key order they sit
+// in. Without create it answers nil for a file that names no list, which is the same
+// thing as an empty one, and it changes nothing on the way there: reshaping a node is
+// something only a command that then writes the file gets to do.
+func (m *machineConfig) projectsNode(create bool) (*yaml.Node, error) {
+	server, err := m.serverNode(create)
+	if err != nil || server == nil {
+		return nil, err
+	}
+
+	value, held := yamlMappingLookup(server, projectsKeyInConfig)
+	if held > 1 {
+		// The loader refuses a file that names the same key twice, so this one is not
+		// loadable either way. Reading the first of two and printing it, or editing it
+		// and reporting the file as done, would both claim one of them was the list.
+		return nil, fmt.Errorf("%s: server.projects is written %d times in it: one list, written out once, is what this command reads and edits", m.path, held)
+	}
+	switch {
+	case value == nil:
+		if !create {
+			return nil, nil
+		}
+		value = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+		yamlMappingAdd(server, projectsKeyInConfig, value)
+	case value.Kind == yaml.SequenceNode:
+	case value.Kind == yaml.ScalarNode && value.Tag == "!!null":
+		// `projects:` with nothing under it is an empty list, and an empty list is
+		// one this command may fill.
+	case value.Kind == yaml.AliasNode:
+		// Named apart from the shape refusals below because the fix is different: the
+		// list exists, it is just written under an anchor somewhere else in the file,
+		// and editing it here would move whatever else shares that anchor.
+		return nil, fmt.Errorf("%s: server.projects is %s: write the list out where the key is",
+			m.path, yamlKindWords(value))
+	case create:
+		// Anything else - a single path written as a scalar, a mapping of them - is
+		// not a list this command can rewrite without throwing away what it found,
+		// and the loader refuses it too. Refuse, and say what to fix.
+		return nil, fmt.Errorf("%s: server.projects is %s, not a list of paths",
+			m.path, yamlKindWords(value))
+	default:
+		return nil, nil
+	}
+	return value, nil
+}
+
+// serverNode is the server: block. With create it is made at the end of the file's key
+// order when the file has no one, which keeps every key that was written where it was.
+// A block that holds something other than settings - a list, a value - is refused
+// rather than replaced: the command came for one key of it and has nothing to say about
+// the rest of the file.
+func (m *machineConfig) serverNode(create bool) (*yaml.Node, error) {
+	root := m.documentMap()
+	if root == nil {
+		if !create {
+			return nil, nil
+		}
+		root = m.root()
+	}
+
+	value, held := yamlMappingLookup(root, serverKeyInConfig)
+	if held > 1 {
+		return nil, fmt.Errorf("%s: server is written %d times in it: one block of server settings, written once, is what this command reads and edits", m.path, held)
+	}
+	switch {
+	case value == nil:
+		if !create {
+			return nil, nil
+		}
+		value = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		yamlMappingAdd(root, serverKeyInConfig, value)
+	case value.Kind == yaml.MappingNode:
+		if create {
+			// A block written on one line, `server: {port: 8765}`, would take the list
+			// onto that line with it; the flow style goes, and the settings inside stay.
+			// A read leaves it alone - the style is the file's, not this command's.
+			value.Style = 0
+		}
+	case value.Kind == yaml.ScalarNode && value.Tag == "!!null":
+		// `server:` with nothing under it is a block with no settings in it, which
+		// names no projects: a read answers that and stops. Only a write turns it into
+		// the block it is about to put one in, and the comment above it is about the
+		// block, so it outlives the shape changing.
+		if !create {
+			return nil, nil
+		}
+		head := value.HeadComment
+		*value = yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		value.HeadComment = head
+	default:
+		return nil, fmt.Errorf("%s: server is %s, not a block of settings",
+			m.path, yamlKindWords(value))
+	}
+	return value, nil
+}
+
+// yamlMappingLookup is the value a key of a mapping node holds and how many times the
+// file wrote that key, the first value being the one the loader reads. Only the value is
+// what this command rewrites - the key it sits under keeps its place in the file either
+// way - and the count is there so a caller about to edit can refuse to edit one of two
+// blocks and report the file as done.
+func yamlMappingLookup(m *yaml.Node, key string) (value *yaml.Node, held int) {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return nil, 0
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if k := m.Content[i]; k.Kind == yaml.ScalarNode && k.Value == key {
+			held++
+			if value == nil {
+				value = m.Content[i+1]
+			}
+		}
+	}
+	return value, held
+}
+
+// yamlMappingAdd appends a key to a mapping, at the end of the order the file already
+// has.
+func yamlMappingAdd(m *yaml.Node, key string, value *yaml.Node) {
+	m.Content = append(m.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, value)
+}
+
+// save writes the file back.
+//
+// The write is a temp file in the same directory and a rename onto the name, so a reader
+// sees the old file or the new one, never a half-written one, and a command that dies
+// partway leaves the file it started from. It goes to target rather than path: where the
+// config actually is, so that a config which is a symlink into somebody's repository is
+// written through the link and stays a link.
+//
+// A failure names the file the command came for, not the temp name that the failure
+// happened on - that one is already gone by the time anybody reads the message.
+func (m *machineConfig) save() error {
+	body, err := m.encode()
+	if err != nil {
+		return fmt.Errorf("%s: %w", m.path, err)
+	}
+	if err := writeFileAtomically(m.target, body, m.mode); err != nil {
+		return fmt.Errorf("cannot write %s: %w", m.path, err)
+	}
+	return nil
+}
+
+// encode is the document as text, at the two-space indent every config file of this
+// project is written at, behind the original text when the parse named no settings in
+// it - a file of comments only, whose comments the parser drops and this does not.
+func (m *machineConfig) encode() (string, error) {
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&m.doc); err != nil {
+		return "", err
+	}
+	if err := enc.Close(); err != nil {
+		return "", err
+	}
+	if m.bareText {
+		// The original text goes back in front of the settings: it is all the file had,
+		// comments included, and it already carries the `---` it opened with.
+		return strings.TrimRight(m.text, "\n") + "\n\n" + buf.String(), nil
+	}
+	if m.docStart {
+		// The encoder writes one document without its opening marker, so the marker the
+		// file had is put back in front of what it wrote.
+		return "---\n" + buf.String(), nil
+	}
+	return buf.String(), nil
+}
+
+// listedProjects is server.projects in the machine's config, in the order the file
+// holds it. A file that is not there, or holds no such key, lists nothing.
+func listedProjects() ([]string, error) {
+	machine, err := openMachineConfig()
+	if err != nil {
+		return nil, err
+	}
+	return machine.projects()
+}
+
+// addProjectResult is what `project add` did: the absolute path it put in the list, and
+// what it found and made in the project's mailbox on the way.
+type addProjectResult struct {
+	Added string
+
+	// Mailbox is the project's mailbox as this command found it - the directories it
+	// had to make, and, if the project's config refused to be read, why the defaults
+	// stood in for what it would have named.
+	Mailbox mailboxSetup
+}
+
+// addProject puts dir in the machine's list of watched projects: the path made absolute
+// first, then the three mailbox directories the project will need, then the file with
+// one more entry in it.
+//
+// It refuses a path that is not a directory, and one that is already listed - under
+// that spelling or another, since a symlink and the directory it points at are one
+// project and would be watched twice.
+func addProject(arg string) (addProjectResult, error) {
+	dir, err := absProjectPath(arg)
+	if err != nil {
+		return addProjectResult{}, err
+	}
+
+	info, err := os.Stat(dir)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return addProjectResult{}, fmt.Errorf("%s is not there: a project has to be a directory that exists", dir)
+	case err != nil:
+		return addProjectResult{}, err
+	case !info.IsDir():
+		return addProjectResult{}, fmt.Errorf("%s is not a directory", dir)
+	}
+
+	machine, err := openMachineConfig()
+	if err != nil {
+		return addProjectResult{}, err
+	}
+	current, err := machine.projects()
+	if err != nil {
+		return addProjectResult{}, err
+	}
+	if held, ok := matchProject(current, dir); ok {
+		return addProjectResult{}, fmt.Errorf("%s is already listed as %s", dir, held)
+	}
+
+	// The new list is assembled in memory first, because that is where the file's
+	// shape gets objected to - a server.projects holding something that is not a list
+	// is refused here, before anything is written for a project that will not be
+	// listed. setProjects writes nothing; save is the one and only write of a command
+	// that came for one key of the machine's config.
+	if err := machine.setProjects(append(current, dir)); err != nil {
+		return addProjectResult{}, err
+	}
+
+	// Then the mailbox, ahead of the file that lists the project: a server that starts
+	// watching a project with no tickets in it should find the three directories there
+	// rather than fail to look. The order has a price - a config write that fails after
+	// this leaves three empty directories under a project that is not listed - and it is
+	// the cheaper one: nothing reads an unlisted project, and the next add of it finds
+	// the mailbox there and claims none of it.
+	mailbox, err := ensureProjectMailbox(dir)
+	if err != nil {
+		return addProjectResult{}, err
+	}
+
+	if err := machine.save(); err != nil {
+		return addProjectResult{}, err
+	}
+	return addProjectResult{Added: dir, Mailbox: mailbox}, nil
+}
+
+// removeProject drops dir from the machine's list and answers the entry it dropped,
+// which is the path as the file had it.
+//
+// It touches nothing else. The mailbox, its tickets, the worktrees cut from the
+// repository, the branches and the logs are all left exactly where they are: a project
+// that is no longer watched is not a project that is being deleted, and `task remove`
+// is the command that takes a task's own pieces away. Because nothing is looked at
+// outside the config file, a project whose directory has already been moved away can
+// still be dropped from the list.
+func removeProject(arg string) (string, error) {
+	dir, err := absProjectPath(arg)
+	if err != nil {
+		return "", err
+	}
+
+	machine, err := openMachineConfig()
+	if err != nil {
+		return "", err
+	}
+	current, err := machine.projects()
+	if err != nil {
+		return "", err
+	}
+	dropped, ok := matchProject(current, dir)
+	if !ok {
+		if len(current) == 0 {
+			return "", fmt.Errorf("%s is not listed, and nothing else is either: orc.ai project add <path> lists one", dir)
+		}
+		return "", fmt.Errorf("%s is not listed; the projects that are: %s", dir, strings.Join(current, ", "))
+	}
+
+	// Every entry that resolves to that project goes, not just the one spelled the same:
+	// a list written by hand can hold a directory and a link to it, and leaving the
+	// second behind would have the server watch a project the person just said to stop
+	// watching, under a name `remove` has already refused to remove twice.
+	want := projectIdentity(dropped)
+	var kept []string
+	for _, entry := range current {
+		if projectIdentity(entry) != want {
+			kept = append(kept, entry)
+		}
+	}
+	if err := machine.setProjects(kept); err != nil {
+		return "", err
+	}
+	if err := machine.save(); err != nil {
+		return "", err
+	}
+	return dropped, nil
+}
+
+// absProjectPath is a project path as the list holds it: absolute and cleaned, so the
+// one spelling a person typed and the one a server compares are the same string.
+func absProjectPath(arg string) (string, error) {
+	arg = strings.TrimSpace(arg)
+	if arg == "" {
+		return "", errors.New("an empty path names no project")
+	}
+	return filepath.Abs(arg)
+}
+
+// matchProject is the lookup add and remove both make: does the list already hold this
+// path, under any spelling of it? A symlink and the directory it points at answer yes
+// to each other, which is the point: two spellings of one directory would be watched
+// twice, and twice means two worktree roots cut over one repository.
+func matchProject(listed []string, path string) (string, bool) {
+	want := projectIdentity(path)
+	for _, entry := range listed {
+		if projectIdentity(entry) == want {
+			return entry, true
+		}
+	}
+	return "", false
+}
+
+// projectIdentity is a path as the list compares them: what the name resolves through
+// every symlink to. A path that is not there - one listed for a directory since moved
+// away - answers as itself, cleaned, which is still the same answer as its own.
+func projectIdentity(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return filepath.Clean(path)
+}
+
+// The three mailbox directories of a project whose config will not say: the same three
+// ./tickets ones the loader defaults to - see the top of loadConfig, where they are set
+// - reached under the project rather than under whatever directory the command was run
+// from, since it is that project's own tickets these are meant to hold.
+//
+// They are only ever reached on the way past a config that refused to load, which is why
+// they are spelled out again here rather than read from a loader that has just failed.
+func defaultProjectMailbox(root string) []string {
+	return []string{
+		filepath.Join(root, "tickets", "blocked"),
+		filepath.Join(root, "tickets", "active"),
+		filepath.Join(root, "tickets", "complete"),
+	}
+}
+
+// mailboxSetup is a project's mailbox as `project add` found it: the directories it had
+// to make, and the reason the project's own config did not say which three those are.
+type mailboxSetup struct {
+	Created []string
+
+	// ConfigProblem is why the default ./tickets directories were used instead of the
+	// ones the project's config names. It is not a failed add: a project whose config
+	// is broken is a project the server marks invalid, not one this command refuses to
+	// list, so it costs a line on stderr and nothing else.
+	ConfigProblem error
+}
+
+// projectMailboxDirs is a project's three mailbox directories, blocked, active and
+// complete: the ones its own config names, or ./tickets/{blocked,active,complete} under
+// the project when it names none, along with the reason it said none, if it refused to
+// say at all.
+//
+// The project's config is read through the loader, so what its file says wins over what
+// this machine's file defaults it to - the layering every other setting has. And since
+// the loader resolves a relative path against the working directory, the project's own
+// directory has to be the working directory while it is read: `blocked: ./tickets`
+// means that project's tickets, whoever ran the command and from wherever they ran it.
+//
+// That chdir is the process's own, which is why this helper puts it back before it
+// returns and why nothing else runs while it is held. Whoever wires the watcher next has
+// the same rule to keep, and a longer-lived version of it: a project's paths resolve
+// against that project, including a mailbox default that the machine's file names -
+// reading several projects in one process means resolving per project rather than
+// chdiring between them.
+func projectMailboxDirs(root string) (dirs []string, problem error) {
+	fallback := defaultProjectMailbox(root)
+
+	wd, err := os.Getwd()
+	if err != nil {
+		return fallback, err
+	}
+	if err := os.Chdir(root); err != nil {
+		return fallback, err
+	}
+	defer func() {
+		// Back where the command started: a chdir is the whole process's, and nothing
+		// after this should be reading the project's directory by accident.
+		_ = os.Chdir(wd)
+	}()
+
+	cfg, err := loadConfig("")
+	if err != nil {
+		return fallback, err
+	}
+	if cfg.Mailbox.Blocked == "" || cfg.Mailbox.Active == "" || cfg.Mailbox.Complete == "" {
+		// Not a config the loader would accept, so it cannot be the one that says
+		// where this project's tickets are.
+		return fallback, errors.New("its config leaves a mailbox directory unset")
+	}
+	return []string{cfg.Mailbox.Blocked, cfg.Mailbox.Active, cfg.Mailbox.Complete}, nil
+}
+
+// ensureProjectMailbox makes the project's three mailbox directories and answers the
+// ones that had to be made, in the order they are listed. Directories already there are
+// left alone and not claimed: `add` is run against projects that already have tickets,
+// and a list of what it created says nothing that is not news.
+//
+// All three are looked at before any of them is made. They are one mailbox, and an add
+// that refuses at the third should not leave two standing under a project it never
+// listed - the same rule that keeps the config's shape being objected to before the
+// mailbox is built.
+func ensureProjectMailbox(root string) (mailboxSetup, error) {
+	dirs, problem := projectMailboxDirs(root)
+	setup := mailboxSetup{ConfigProblem: problem}
+
+	for _, dir := range dirs {
+		if err := mailboxTargetUsable(dir); err != nil {
+			return setup, err
+		}
+	}
+	for _, dir := range dirs {
+		if isDir(dir) {
+			continue
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return setup, fmt.Errorf("cannot make the mailbox directory %s: %w", dir, err)
+		}
+		setup.Created = append(setup.Created, dir)
+	}
+	return setup, nil
+}
+
+// mailboxTargetUsable refuses a mailbox path that stands in the way as something other
+// than a directory, along with anything above it that does: MkdirAll would have made the
+// directories it could before reaching the obstruction, which is half a mailbox left by
+// an add that refused. A directory, or a link to one, is the mailbox already being there.
+func mailboxTargetUsable(path string) error {
+	for dir := filepath.Clean(path); ; {
+		info, err := os.Stat(dir)
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+			// Nothing here, unless it is a link pointing at nothing, which Stat cannot
+			// tell from a gap and MkdirAll refuses to fill.
+			if _, lerr := os.Lstat(dir); lerr == nil {
+				return fmt.Errorf("cannot make the mailbox directory %s: %s is a link to nowhere", path, dir)
+			}
+			return nil
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("cannot make the mailbox directory %s: %s is in the way, and it is not a directory", path, dir)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return nil
+		}
+		dir = parent
+	}
+}
+
+// watchedProjects is the startup line's statement of what this process watches: the list
+// when it has one, and the absence said outright when it has none, which is the
+// difference between a server that watches nothing and one whose mailbox nobody filled
+// in. It is the clause after "Watching ", which is what serve prints it into.
+func watchedProjects(cfg *OrcAiConfig) string {
+	if len(cfg.Server.Projects) == 0 {
+		return "nothing: server.projects is empty, so this server watches no project. orc.ai project add <path> lists one"
+	}
+	word := "projects"
+	if len(cfg.Server.Projects) == 1 {
+		word = "project"
+	}
+	return fmt.Sprintf("%d %s: %s", len(cfg.Server.Projects), word, strings.Join(cfg.Server.Projects, ", "))
+}

@@ -94,9 +94,9 @@ mailbox:
 }
 
 // server.projects is a field of the machine's config and an empty list until it is
-// written. Nothing reads it yet: the command that writes it and the server that watches
-// it are later tickets, and this is the test that says the key is legal rather than an
-// unknown one a layer is refused for.
+// written. This is the test that says the key is legal rather than an unknown one a
+// layer is refused for; `orc.ai project`, in cmd_project.go, is what writes it, and the
+// server that watches the list it holds is a later ticket.
 func TestServerProjectsIsAnEmptyListUntilTheMachineWritesOne(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Chdir(t.TempDir())

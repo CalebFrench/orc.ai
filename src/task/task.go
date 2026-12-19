@@ -108,6 +108,19 @@ type HistoryEntry struct {
 	// is the stop's rather than an answer, and the body's entry under the run's
 	// heading says it was a cancel.
 	Cancelled bool `yaml:"cancelled,omitempty"`
+
+	// GoalCompleted is false when the run handed its results in and said the work was
+	// incomplete: out of time, blocked, or a piece left out on purpose. It is what the
+	// run claimed about its own work, in its submission's goal_completed argument, and
+	// it is the history side of the " (goal not completed)" the submission's heading in
+	// the body carries - so "was this stage handed in incomplete" is answerable without
+	// reading the body.
+	//
+	// Only false is written. A run that finished, a run that never submitted, and a run
+	// this server has no record of a claim from - one that submitted before a restart,
+	// whose claim lives only in its heading - all leave it nil, and the entry says
+	// nothing new, so every ticket written before the field existed reads as finished.
+	GoalCompleted *bool `yaml:"goal_completed,omitempty"`
 }
 
 // MarshalYAML writes an attempt in flow style, so history is one entry per
@@ -147,6 +160,9 @@ func (e HistoryEntry) MarshalYAML() (any, error) {
 	}
 	if e.Cancelled {
 		content = append(content, node("cancelled", ""), node("true", "!!bool"))
+	}
+	if e.GoalCompleted != nil && !*e.GoalCompleted {
+		content = append(content, node("goal_completed", ""), node("false", "!!bool"))
 	}
 	if e.Run != "" {
 		content = append([]*yaml.Node{node("run", ""), node(e.Run, "")}, content...)

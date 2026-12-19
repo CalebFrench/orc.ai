@@ -442,7 +442,7 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 			// the writer so nobody reads it as something the agent said.
 			entry := fmt.Sprintf("Timed out after %s, the deadline agents.%s.timeout gives this agent's runs. The container was stopped with SIGTERM and, still running, killed %s later, so the exit code the history records is the kill's rather than an answer.\n\nAgent: %s\nRun: %s\nLog: %s",
 				timeout, agent.Name, docker.StopGrace, agent.Name, run, dest)
-			if err := appendResults(taskPath, timeoutAuthor, run, entry); err != nil {
+			if err := appendResults(taskPath, timeoutAuthor, run, entry, false); err != nil {
 				log.Printf("agent[%s]: %v", id, err)
 			}
 			log.Printf("agent[%s]: run %s timed out after %s", id, run, timeout)
@@ -453,14 +453,14 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 			// as something the agent said - or as a run that merely stopped.
 			entry := fmt.Sprintf("Cancelled: the container was stopped from outside the run - SIGTERM, and, still running, killed %s later - so the exit code the history records is the stop's rather than an answer. The ticket is back in the blocked directory for a person to read it and send the run again.\n\nAgent: %s\nRun: %s\nLog: %s",
 				docker.StopGrace, agent.Name, run, dest)
-			if err := appendResults(taskPath, cancelAuthor, run, entry); err != nil {
+			if err := appendResults(taskPath, cancelAuthor, run, entry, false); err != nil {
 				log.Printf("agent[%s]: %v", id, err)
 			}
 			log.Printf("agent[%s]: run %s was cancelled: the container was stopped from outside the run", id, run)
 		default:
 			entry := fmt.Sprintf("Stopped without calling SubmitResults, after %d nudge(s), so nothing it did reached the user. The run is recorded as a failure.\n\nIts log: %s",
 				nudges, dest)
-			if err := appendResults(taskPath, nudgeAuthor, run, entry); err != nil {
+			if err := appendResults(taskPath, nudgeAuthor, run, entry, false); err != nil {
 				log.Printf("agent[%s]: %v", id, err)
 			}
 			log.Printf("agent[%s]: run %s ended without submitting", id, run)
@@ -496,6 +496,14 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	}
 	if cancelled {
 		entry.Cancelled = true
+	}
+	// What the run claimed about its own work travels with the attempt. Only a run that
+	// submitted has a claim to record, and only false is written: a finished run's entry
+	// carries nothing new, so every ticket written before the argument existed still
+	// reads as finished. A submission that arrived before a restart of the server is no
+	// longer in the tracker, and its claim survives in the heading the submission wrote.
+	if completed, submitted := submissions.goalCompleted(run); submitted && !completed {
+		entry.GoalCompleted = &completed
 	}
 	if err := recordHistory(frozen, entry); err != nil {
 		// The run happened whether or not the record can be written, so publish the

@@ -40,7 +40,9 @@ func newAgentServer(cfg *OrcAiConfig, run string, submissions *submissions) *mcp
 		Name: "SubmitResults",
 		Description: "Submit the results of this task stage. They are appended to the task " +
 			"file; nothing already there is changed. Your run identifies you and the task, so " +
-			"results is the only argument.",
+			"there is nothing to identify yourself with: the arguments are results, and " +
+			"goal_completed - required, true only when the run completed what the ticket " +
+			"asked for and false when it is handing in incomplete work.",
 	}, submitResultsHandler(cfg, run, submissions))
 
 	return server

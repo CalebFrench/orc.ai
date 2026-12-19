@@ -816,31 +816,45 @@ func taskForRun(cfg *OrcAiConfig, token string) (string, task.Header, error) {
 	return matches[0], header, nil
 }
 
-// submissions remembers which runs have already handed back results. A run gets
-// one: a second call is a model that lost track of what it did, and the task is
-// better off with one clear answer than two. It also means nothing can append to a
-// running task twice at once.
+// submissions remembers which runs have already handed back results, and what each
+// of them said about its own work. A run gets one submission: a second call is a
+// model that lost track of what it did, and the task is better off with one clear
+// answer than two. It also means nothing can append to a running task twice at once.
+//
+// The claim is kept here because the two writes it belongs to are not one moment: the
+// submission arrives during the run, and the run's history entry is written when the
+// run ends. has answers "submitted or not" for the nudge loop, and goalCompleted
+// answers the same question for the entry writer.
 //
 // The map lasts exactly as long as the runs it tracks, so a restart, which leaves
-// nothing in flight to submit, starts clean.
+// nothing in flight to submit, starts clean - and a run that submitted before a
+// restart ends with no claim to record, which is why the submission's own heading in
+// the body carries it independently.
 type submissions struct {
 	mu   sync.Mutex
-	seen map[string]bool
+	seen map[string]claim
+}
+
+// claim is one run's answer to goal_completed, kept for the length of the run. Its
+// presence in the map is what "submitted" means.
+type claim struct {
+	goalCompleted bool
 }
 
 func newSubmissions() *submissions {
-	return &submissions{seen: map[string]bool{}}
+	return &submissions{seen: map[string]claim{}}
 }
 
-// take reports whether this is the run's first submission, and claims it if so.
-func (s *submissions) take(run string) bool {
+// take reports whether this is the run's first submission, and claims it if so,
+// recording what the run said about its own work alongside the claim.
+func (s *submissions) take(run string, goalCompleted bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.seen[run] {
+	if _, ok := s.seen[run]; ok {
 		return false
 	}
-	s.seen[run] = true
+	s.seen[run] = claim{goalCompleted: goalCompleted}
 	return true
 }
 
@@ -858,7 +872,21 @@ func (s *submissions) release(run string) {
 func (s *submissions) has(run string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.seen[run]
+	_, ok := s.seen[run]
+	return ok
+}
+
+// goalCompleted reports what a run said about its own work when it submitted:
+// goalCompleted is the goal_completed it sent, and submitted says whether it sent
+// anything at all. A run that never submitted, and a run whose submission predates a
+// restart of the server, both answer submitted false, so their history entry says
+// nothing about the goal - the body is where a restart leaves the claim.
+func (s *submissions) goalCompleted(run string) (goalCompleted, submitted bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	c, ok := s.seen[run]
+	return c.goalCompleted, ok
 }
 
 // recordHistory appends one attempt to a task file's header, in place. One run at
@@ -897,16 +925,28 @@ func recordHistory(path string, entry task.HistoryEntry) error {
 // agent's results through it, and the supervisor appends its own entries - a nudge
 // that went unheard, a run that timed out - through the same call, so a live file
 // never has two writers.
-func appendResults(path, agent, run, results string) error {
+//
+// goalNotCompleted is the run's own claim, and the only entry that carries it is one
+// the run wrote: a submission that said its work was incomplete is marked in the
+// heading, where a person reading the file sees it without reading prose. The
+// supervisor's entries pass false, because they are not a run's claim about its work -
+// a run that timed out said nothing - and a finished submission passes false, because
+// the common case stays quiet.
+func appendResults(path, agent, run, results string, goalNotCompleted bool) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 
+	heading := fmt.Sprintf("# %s - %s", agent, run)
+	if goalNotCompleted {
+		heading += " (goal not completed)"
+	}
+
 	// The newline goes first because "---" under a line of text is a setext
 	// heading, and the file may or may not end with a newline of its own.
-	text := fmt.Sprintf("\n---\n\n# %s - %s\n\n%s\n", agent, run, strings.TrimRight(results, "\n"))
+	text := fmt.Sprintf("\n---\n\n%s\n\n%s\n", heading, strings.TrimRight(results, "\n"))
 	if _, err := io.WriteString(f, text); err != nil {
 		return err
 	}

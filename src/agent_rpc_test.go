@@ -443,7 +443,7 @@ func TestRunAgentSubmitsAfterANudge(t *testing.T) {
 	go func() {
 		for range 500 {
 			if b, err := os.ReadFile(commands); err == nil && bytes.Count(b, []byte("\n")) >= 2 {
-				_, _ = submitResults(cfg, rpcTestRun, subs, submitResultsIn{Results: "the review, filed after a nudge"})
+				_, _ = submitResults(cfg, rpcTestRun, subs, submitting("the review, filed after a nudge", true))
 				return
 			}
 			time.Sleep(10 * time.Millisecond)
@@ -470,5 +470,126 @@ func TestRunAgentSubmitsAfterANudge(t *testing.T) {
 	}
 	if !bytes.Contains(back, []byte("# coder - "+rpcTestRun)) {
 		t.Errorf("the submission is not on the task:\n%s", back)
+	}
+}
+
+// fakePiWorksThenSettlesScript is the fake pi that does the work and then the one tool
+// call the run exists for: it settles once the submission has landed, which is the shape
+// of a run that submitted and ended because it had. The signal is a file next to the one
+// it keeps its stdin in, so nothing else about the harness has to know about it.
+const fakePiWorksThenSettlesScript = `#!/bin/sh
+read -r cmd
+printf '%s\n' "$cmd" > "$FAKE_PI_COMMANDS"
+printf '%s\n' \
+  '{"id":"'$FAKE_PI_ID'","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}' \
+  '{"type":"agent_start"}'
+i=0
+while [ ! -f "$FAKE_PI_COMMANDS.submitted" ] && [ "$i" -lt 200 ]; do
+  sleep 0.05
+  i=$((i + 1))
+done
+printf '%s\n' '{"type":"agent_end"}' '{"type":"agent_settled"}'
+cat >> "$FAKE_PI_COMMANDS"
+exit 0
+`
+
+// runThatSubmits drives the fixture's claimed task through one run that files results
+// while it is still running, through the tracker runAgent reads when the run ends, and
+// with the goal claimed as given. It waits for the prompt to reach the fake pi before
+// submitting, so the submission arrives during the run and the entry written at its end
+// is the one that has to carry the claim.
+func runThatSubmits(t *testing.T, cfg *OrcAiConfig, agent AgentSpec, wip, results string, goalCompleted bool) {
+	t.Helper()
+
+	script := filepath.Join(t.TempDir(), "fake-pi.sh")
+	if err := os.WriteFile(script, []byte(fakePiWorksThenSettlesScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	commands := filepath.Join(t.TempDir(), "commands.jsonl")
+	signal := commands + ".submitted"
+
+	subs := newSubmissions()
+	submitted := make(chan error, 1)
+	go func() {
+		var err error
+		for range 500 {
+			if _, statErr := os.Stat(commands); statErr == nil {
+				_, err = submitResults(cfg, rpcTestRun, subs, submitting(results, goalCompleted))
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		// Let the fake pi settle whether or not the submission went in: a run that
+		// cannot file one is the test's failure to report, not a run to wait for.
+		_ = os.WriteFile(signal, nil, 0o644)
+		submitted <- err
+	}()
+
+	runAgainstFakePi(t, cfg, agent, wip, script, subs, commands)
+
+	if err := <-submitted; err != nil {
+		t.Fatalf("the submission failed: %v", err)
+	}
+}
+
+// A run that hands in work it calls incomplete has it written down twice: in the heading
+// of its own submission, which is written when the submission arrives, and on its
+// history entry, which the run's end writes from what the tracker kept.
+func TestRunAgentRecordsAnUnfinishedSubmission(t *testing.T) {
+	cfg, agent, wip := rpcFixture(t)
+
+	runThatSubmits(t, cfg, agent, wip, "The parser is done. The tests are not: out of time.", false)
+
+	back, err := os.ReadFile(filepath.Join(cfg.Mailbox.Blocked, rpcTestID+".md"))
+	if err != nil {
+		t.Fatalf("the task did not come back to blocked: %v", err)
+	}
+	if !bytes.Contains(back, []byte("# coder - "+rpcTestRun+" (goal not completed)")) {
+		t.Errorf("the submission's heading should carry the claim:\n%s", back)
+	}
+	if bytes.Contains(back, []byte("# "+nudgeAuthor+" - "+rpcTestRun)) {
+		t.Errorf("the run submitted, so no failure entry belongs on the ticket:\n%s", back)
+	}
+
+	header, _, err := task.Parse(back)
+	if err != nil {
+		t.Fatalf("the ticket came back unparseable: %v", err)
+	}
+	if len(header.History) != 1 {
+		t.Fatalf("history = %d entries, want 1", len(header.History))
+	}
+	if got := header.History[0].GoalCompleted; got == nil || *got {
+		t.Errorf("history[0].GoalCompleted = %v, want false on the run that said so", got)
+	}
+}
+
+// A run that finished writes neither mark: its heading is the plain one, and its history
+// entry carries nothing new, which is what keeps a ticket written before the argument
+// from reading as anything but finished.
+func TestRunAgentRecordsAFinishedSubmission(t *testing.T) {
+	cfg, agent, wip := rpcFixture(t)
+
+	runThatSubmits(t, cfg, agent, wip, "Done, with the tests to prove it.", true)
+
+	back, err := os.ReadFile(filepath.Join(cfg.Mailbox.Blocked, rpcTestID+".md"))
+	if err != nil {
+		t.Fatalf("the task did not come back to blocked: %v", err)
+	}
+	if !bytes.Contains(back, []byte("# coder - "+rpcTestRun+"\n")) {
+		t.Errorf("a finished submission should write the plain heading:\n%s", back)
+	}
+	if bytes.Contains(back, []byte("goal")) {
+		t.Errorf("a finished run should write nothing new:\n%s", back)
+	}
+
+	header, _, err := task.Parse(back)
+	if err != nil {
+		t.Fatalf("the ticket came back unparseable: %v", err)
+	}
+	if len(header.History) != 1 {
+		t.Fatalf("history = %d entries, want 1", len(header.History))
+	}
+	if got := header.History[0].GoalCompleted; got != nil {
+		t.Errorf("history[0].GoalCompleted = %v, want nothing said for a run that finished", *got)
 	}
 }

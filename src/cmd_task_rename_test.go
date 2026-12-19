@@ -265,10 +265,10 @@ func TestRenameBlockedTicketKeepsEverySubmission(t *testing.T) {
 	const oldID = "fix-login-1a4b3c4d"
 
 	path := writeTask(t, cfg.Mailbox.Blocked, task.Header{ID: oldID, Agent: "coder", Priority: 3}, "# fix login\n\nIt 500s on a blank password.\n")
-	if err := appendResults(path, "coder", "0123456789ab", "Root cause: the handler dereferences nil."); err != nil {
+	if err := appendResults(path, "coder", "0123456789ab", "Root cause: the handler dereferences nil.", false); err != nil {
 		t.Fatal(err)
 	}
-	if err := appendResults(path, "reviewer", "abcdef012345", "Agreed, and the test is missing."); err != nil {
+	if err := appendResults(path, "reviewer", "abcdef012345", "Agreed, and the test is missing.", false); err != nil {
 		t.Fatal(err)
 	}
 	if err := recordHistory(path, task.HistoryEntry{Run: "0123456789ab", Agent: "coder", Exit: 0}); err != nil {

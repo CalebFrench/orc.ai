@@ -728,17 +728,33 @@ func projectMailboxDirs(root string) (dirs []string, problem error) {
 // left alone and not claimed: `add` is run against projects that already have tickets,
 // and a list of what it created says nothing that is not news.
 //
-// All three are looked at before any of them is made. They are one mailbox, and an add
-// that refuses at the third should not leave two standing under a project it never
-// listed - the same rule that keeps the config's shape being objected to before the
-// mailbox is built.
+// Where this project's mailbox is comes from reading the project; making what is missing
+// is makeMailboxDirs, which a server taking a project on calls with the directories its
+// own config named.
 func ensureProjectMailbox(root string) (mailboxSetup, error) {
 	dirs, problem := projectMailboxDirs(root)
 	setup := mailboxSetup{ConfigProblem: problem}
 
+	created, err := makeMailboxDirs(dirs)
+	setup.Created = created
+	return setup, err
+}
+
+// makeMailboxDirs makes the three directories of one mailbox and answers, in the order they were
+// given, the ones that had to be made. It is the half that `orc.ai project add` and a server
+// taking a project on both need, which is why it takes the directories rather than a project:
+// `add` works them out by reading the project, and a server has a config already resolved
+// against the project and reads them off that.
+//
+// All of them are looked at before any of them is made. They are one mailbox, and a project
+// refused at the third should not have two standing under it - the same rule that keeps the
+// config's shape being objected to before the mailbox is built. See mailboxTargetUsable, which is
+// the looking.
+func makeMailboxDirs(dirs []string) ([]string, error) {
+	var created []string
 	for _, dir := range dirs {
 		if err := mailboxTargetUsable(dir); err != nil {
-			return setup, err
+			return nil, err
 		}
 	}
 	for _, dir := range dirs {
@@ -746,11 +762,11 @@ func ensureProjectMailbox(root string) (mailboxSetup, error) {
 			continue
 		}
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return setup, fmt.Errorf("cannot make the mailbox directory %s: %w", dir, err)
+			return created, fmt.Errorf("cannot make the mailbox directory %s: %w", dir, err)
 		}
-		setup.Created = append(setup.Created, dir)
+		created = append(created, dir)
 	}
-	return setup, nil
+	return created, nil
 }
 
 // mailboxTargetUsable refuses a mailbox path that stands in the way as something other

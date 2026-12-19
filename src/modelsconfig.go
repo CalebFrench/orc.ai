@@ -34,6 +34,21 @@ type servedModels struct {
 	} `json:"data"`
 }
 
+// modelsConfigPath is where a config's models.json goes, or "" when there is no router to ask or
+// no agent directory to write the answer in - the same two no-ops writeModelsConfig has, and for
+// the same reason: no path, no file, and no line spoken about a file that was never written.
+//
+// Having no router is read off the base with its trailing slash off, because that is the form
+// writeModelsConfig asks the router in: a config that says `modelBaseURL: /` names no router, and
+// the two must not disagree about whether there is one.
+func modelsConfigPath(cfg *OrcAiConfig) string {
+	if strings.TrimSuffix(strings.TrimSpace(cfg.Docker.ModelBaseURL), "/") == "" ||
+		strings.TrimSpace(cfg.Docker.AgentDir) == "" {
+		return ""
+	}
+	return filepath.Join(cfg.Docker.AgentDir, "models.json")
+}
+
 // writeModelsConfig asks docker.modelBaseURL which models it has loaded and writes
 // the catalog into docker.agentDir, where the configured mount puts it in every
 // container's pi agent directory.
@@ -52,10 +67,10 @@ type servedModels struct {
 // providers; that would want a catalog per provider rather than one URL for all.
 func writeModelsConfig(cfg *OrcAiConfig) error {
 	base := strings.TrimSuffix(strings.TrimSpace(cfg.Docker.ModelBaseURL), "/")
-	if base == "" || strings.TrimSpace(cfg.Docker.AgentDir) == "" {
+	path := modelsConfigPath(cfg)
+	if path == "" {
 		return nil // no router to declare, or no directory to declare it in
 	}
-	path := filepath.Join(cfg.Docker.AgentDir, "models.json")
 
 	client := &http.Client{Timeout: 10 * time.Second}
 	url := base + "/v1/models"

@@ -115,7 +115,17 @@ var errCrossDevice = syscall.EXDEV
 // tick and one per claimed run, so a reload reaches the next tick and the next
 // claim and leaves everything already running on the config it started with.
 // serveMailbox never stops the server.
-func serveMailbox(ctx context.Context, holder *configHolder, root string, submissions *submissions) {
+//
+// One holder is one project, and so is this loop: a server that watches a list runs one of
+// these per project, each with the project's own gates, and hands the server's runMap in so a
+// run claimed here can be found again by a submission that arrives at the one listener with
+// nothing but its run id. runs may be nil - a mailbox polled with no server behind it has
+// nobody to tell - and a nil map records nothing.
+func serveMailbox(ctx context.Context, holder *configHolder, root string, submissions *submissions, runs *runMap) {
+	// What this project tells the server about the runs it claims: the map, and the holder
+	// the map hands back for them - the project's live config, which is where its ticket is.
+	rec := runs.forProject(holder)
+
 	gates := holder.gates()
 	caps := newCapacity()
 	waits := newWaitLog()
@@ -181,7 +191,7 @@ func serveMailbox(ctx context.Context, holder *configHolder, root string, submis
 			continue
 		}
 
-		nextTick(ctx, cfg, root, gates, submissions, waits, caps, plans)
+		nextTick(ctx, cfg, root, gates, submissions, waits, caps, plans, rec)
 	}
 }
 
@@ -315,7 +325,7 @@ func settledPriority(p int) int {
 // change of the set it waits on; a task that cannot be resolved at all, or that
 // depends on itself or on a cycle, is refused, because nothing else will ever
 // decide it.
-func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGateSet, submissions *submissions, waits *waitLog, caps *capacity, plans *planFailures) {
+func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGateSet, submissions *submissions, waits *waitLog, caps *capacity, plans *planFailures, rec *claimedRuns) {
 	// noRoom is the agents this walk has already been told have no room, on an answer
 	// their next ticket would get too. Only the polling goroutine writes it, the way
 	// waitLog is its own.
@@ -375,7 +385,7 @@ func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGa
 			// much in the log with the count behind it.
 			continue
 		}
-		switch claimAndStart(ctx, cfg, root, gates, submissions, path, agent, caps, plans) {
+		switch claimAndStart(ctx, cfg, root, gates, submissions, path, agent, caps, plans, rec) {
 		case claimStarted, claimTickOver:
 			return
 		case claimAgentWaits:
@@ -703,7 +713,7 @@ func (w *waitLog) forget(path string) {
 // It answers a claimResult, which is how the walk knows whether to go on: every way
 // this can fail leaves the ticket exactly as it found it, bare and first in the order,
 // and a walk that stopped at the first of them would never reach the tickets behind it.
-func claimAndStart(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGateSet, submissions *submissions, path string, agent AgentSpec, caps *capacity, plans *planFailures) claimResult {
+func claimAndStart(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGateSet, submissions *submissions, path string, agent AgentSpec, caps *capacity, plans *planFailures, rec *claimedRuns) claimResult {
 	// The slot comes before the mint, because the run id and the .wip name
 	// belong to a run that is about to happen: a task that never gets a slot
 	// never gets a run id, and stays a bare file. The slot was found free a
@@ -790,11 +800,20 @@ func claimAndStart(ctx context.Context, cfg *OrcAiConfig, root string, gates *ag
 	}
 	log.Printf("mailbox: claimed %s", claimed)
 
+	// The claim is recorded against this project before the run starts, because from the
+	// moment the file carries the run id the answer to "which project is this run in" has to
+	// be this one - an agent can submit before the next tick would have noticed it.
+	rec.record(run)
+
 	// The run is its own goroutine, holding the slot until it is over, so the
 	// poll keeps ticking while it takes minutes and another agent's task can
 	// start in the same moment.
 	go func() {
 		defer release()
+		// The record is the run's, and goes back with it: after this there is no run to
+		// find, and a submission that arrives for it is told so rather than being appended
+		// to a ticket that has long since moved on.
+		defer rec.finish(run)
 		runAgent(ctx, cfg, agent, run, submissions, claimed, plan)
 	}()
 	return claimStarted

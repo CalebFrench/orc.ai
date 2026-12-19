@@ -24,11 +24,36 @@ is the way to pick one.
 
 `serve`, and `project add|remove|list`, are about the machine: none of them offers `-C`,
 and none reads the working directory as a project. A server comes up on the built-in
-defaults plus the machine's file and reads no `./config.yaml` at all. That costs this
-checkout something today: `agent.logDir` and the two `docker.mounts` in this repository's
-`config.yaml` are settings the runs a server starts need, so until the ticket that makes a
-server read each project in `server.projects` lands, they have to be in
-`~/.config/orc.ai/config.yaml` for `orc.ai serve` to work from here.
+defaults plus the machine's file and reads no `./config.yaml` at all: the directory it was
+started in is where a person happened to stand, and a process that runs for days cannot take
+its idea of what is running from that.
+
+What a server does read is every directory in `server.projects`. One server watches them all
+on the one port the machine's file names, reading each project's `config.yaml` over the
+machine's - which is why `agent.logDir` and the two `docker.mounts` in this repository's
+`config.yaml` are what the runs of this checkout get, and nothing of that has to be copied into
+`~/.config/orc.ai/config.yaml`: a project's file applies whole over the machine's, so a setting
+written there would be the whole machine's version of it, hanging under every project on the list
+rather than under this checkout alone. Each project gets its own mailbox watcher, its own set of
+agent gates, and its own `mcp.json` and `models.json` written into its own agent directory, so
+a run of a project reaches this process and finds its own ticket.
+
+What a project's own gates change is whose runs it waits behind: one project's runs no longer
+queue behind the slots another project's runs are holding. They do not change what the numbers
+mean. `agents.<name>.max` is enforced from that agent's containers machine-wide as well as by
+the gates, because a container carries no label saying which project started it, so two projects
+that both say `coder: 2` get two coder containers between them rather than two each; and
+`agent.max` stays the machine's cap, likewise counted from the containers. Splitting
+`agents.<name>.max` per project, and saying which project takes the next free slot, is the ticket
+after this one.
+
+A project that will not load is a warning naming it and the fault, and never a server that stops.
+At startup that means the project is not watched and the rest of the list is. At reload it means
+the project is refused: it keeps serving the config it loaded with, along with the runs it started
+under it, and its file is read again at the next reload. A project that comes off the list is a
+case apart: it keeps the loop it had, because stopping it would stop a queue with a container
+running against this server and a ticket frozen mid-run. What taking such a project away means is
+the ticket after this one.
 
 ## Building and testing without writing to the tree
 

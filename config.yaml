@@ -11,15 +11,19 @@
 # container mounts. Only docker.workDir and the mailbox directories need a restart to
 # change; SIGHUP or POST /reload re-reads the rest.
 
-# `orc.ai serve` does not read this file. A server is a machine's process: it comes up on
-# the built-in defaults plus ~/.config/orc.ai/config.yaml and nothing else, so until the
-# ticket that makes a server read each project it lists lands, anything a *server* needs
-# belongs in that machine's file, not here. For this repository that is agent.logDir and
-# the two docker.mounts below - a run this server starts would have no log directory and no
-# way to reach the model provider or to submit. The commands that work on one project
-# (`task`, `approve`, `complete`, `watch`, `status`) do read this file: it is this project's
-# config, found by the directory it sits in, and `-C .` - or no flag at all, here - is what
-# points a command at it.
+# A server reads this file when this checkout is one of the directories in the machine's
+# `server.projects`: it comes up on the built-in defaults plus ~/.config/orc.ai/config.yaml,
+# and then reads each listed project's config.yaml over that, with that project's directory as
+# the base for every relative path. So the runs of this checkout get `agent.logDir` and the two
+# `docker.mounts` below from here, and none of it belongs in the machine's file: a project's file
+# applies whole over the machine's, so a setting written there is the whole machine's version of
+# it, hanging under every project on the list rather than under this checkout alone.
+
+# What a server does not read is a ./config.yaml in the directory it was started in: that is
+# where a person stood, and a process that runs for days cannot take its idea of what is running
+# from it. The commands that work on one project (`task`, `approve`, `complete`, `watch`,
+# `status`) read this file the same way: it is this project's config, found by the directory it
+# sits in, and `-C .` - or no flag at all, here - is what points a command at it.
 
 docker:
   workDir: .

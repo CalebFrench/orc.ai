@@ -48,12 +48,54 @@ that both say `coder: 2` get two coder containers between them rather than two e
 after this one.
 
 A project that will not load is a warning naming it and the fault, and never a server that stops.
-At startup that means the project is not watched and the rest of the list is. At reload it means
-the project is refused: it keeps serving the config it loaded with, along with the runs it started
-under it, and its file is read again at the next reload. A project that comes off the list is a
-case apart: it keeps the loop it had, because stopping it would stop a queue with a container
-running against this server and a ticket frozen mid-run. What taking such a project away means is
-the ticket after this one.
+At startup that means the project is not watched and the rest of the list is; the entry stays on
+the server's list with its fault on it, which is what the next reload re-reads and what
+`project list`, `status -all` and the report of a project `status` names print with a `!` in front of
+the path. The two reports say the fault under the path, in one of two voices: `cannot be read` is the
+project's own file, and `not served` is the machine's whole list - the voice of a set-level fault,
+which is found before that file is opened and is said however well the file reads. Two of the faults
+are about the set rather than about one project - two listed directories with one name, and two projects
+naming one `docker.agentDir` or one `agent.logDir` - and they are decided by one walk in the order
+the list is written, so the project that names a directory first keeps it and the later one is
+refused. `status -all` prints the project under foot first, which is a report's order and not the
+file's, so it asks those two questions of the file's. A project's own file failing to reload is a
+fault in the report and nothing more: it keeps serving the config it loaded with, along with the
+runs it started under it, still watched and still claimed from, and its file is read again at the
+next reload.
+
+`project add` walks the list it has just written and warns, on stderr and with exit code 0, about
+every entry the machine cannot serve - the added one included, since a project is added to a machine
+and not to itself, and the two faults that are about the set can only be decided once the new entry is
+on the list. What it keeps quiet about is a fault of the added entry's *own file*: `add` makes a
+project's three mailbox directories and writes no `config.yaml`, so the directory most likely to come
+back unread is the one just added, and `!` on a report means the machine refused a project rather than
+that a file has not been written yet. A set-level fault on that same entry - a name another listed
+project already has - is said, and it is decided before that entry's file is opened, so "no config in
+hand" is not what tells the two apart.
+
+A project that comes off the list stops claiming: nothing more is started under it, its mailbox is
+left exactly where it stands, and its loop ends when the last run this process claimed for it is
+over. Runs already going are not this server's to stop, and nothing of the project is deleted -
+tickets, worktrees, branches and logs stay where they are, which is what `project remove` says of
+what it leaves. A run a previous server claimed is invisible to that count, so a project with only
+such a run up ends at once; its submissions still find their tickets, because the entry stays on the
+server's list while it has runs to place.
+
+While a run of a removed project is up, the directories it named - `docker.agentDir` and
+`agent.logDir`, and the directory's own name - stay claimed against the rest of the list, because
+that run's container is mounting files written there and a newcomer given one of them would have its
+agent files rewritten under something that is reading them; a newcomer that names one is refused in
+the same reload. A removal with nothing of its own running holds nothing, and gives all three up. The
+claim exists for the container and not for the entry, and a claim kept past the last run would refuse
+a newcomer with a sentence telling the person to take the other project off the list with
+`orc.ai project remove` - which they have done, and which now appears not to have worked. What a
+settled removal does keep is its entry: it is what a submission from a run that was already away is
+placed by, and what the next reload re-reads. A run a previous server claimed is invisible to that
+count too, so a project with only such a run up hands its directories over as it comes off the list;
+what can be overwritten then is a run's agent files after that run has read them, which is the
+narrower of the two harms and the one with no other remedy.
+
+Putting the directory back on the list is the way back: the same entry is claimed from again.
 
 ## Building and testing without writing to the tree
 

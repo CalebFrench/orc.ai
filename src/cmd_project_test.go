@@ -5,6 +5,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,6 +45,7 @@ func TestProjectAddListsAProjectWhoseConfigWillNotLoad(t *testing.T) {
 func TestProjectCommandsExitCodes(t *testing.T) {
 	projectTestMachine(t, "")
 	dir := newProjectDir(t, t.TempDir(), "proj")
+	writeProjectConfigFile(t, dir)
 
 	if code, _, stderr := runCommand(t, "project"); code != 2 || !strings.Contains(stderr, "orc.ai project add") {
 		t.Errorf("`project` with nothing after it = %d, want 2 with the usage: %q", code, firstLine(stderr))
@@ -72,7 +74,8 @@ func TestProjectCommandsExitCodes(t *testing.T) {
 
 	code, stdout, stderr = runCommand(t, "project", "list")
 	if code != 0 || stdout != dir+"\n" {
-		t.Errorf("`project list` = %d and %q, want 0 and the path alone. stderr %q", code, stdout, stderr)
+		t.Errorf("`project list` = %d and %q, want 0 and the path alone, unmarked: it has a config and nothing on the list to share it with. stderr %q",
+			code, stdout, stderr)
 	}
 
 	code, stdout, stderr = runCommand(t, "project", "remove", dir)
@@ -180,14 +183,21 @@ func TestProjectArgumentCountsAreUsageErrors(t *testing.T) {
 // A machine that lists none answers one line that is not a path rather than the silence of
 // a command that broke, and ends 0 either way.
 func TestProjectListCommandIsOnePathPerLine(t *testing.T) {
-	cfgPath := projectTestMachine(t, "server:\n  projects:\n    - /srv/first\n    - /srv/second\n")
+	root := t.TempDir()
+	first := newProjectDir(t, root, "first")
+	second := newProjectDir(t, root, "second")
+	for _, dir := range []string{first, second} {
+		writeProjectConfigFile(t, dir)
+	}
+	cfgPath := projectTestMachine(t, fmt.Sprintf("server:\n  projects:\n    - %s\n    - %s\n", first, second))
 	third := newProjectDir(t, t.TempDir(), "third")
+	writeProjectConfigFile(t, third)
 
 	code, stdout, stderr := runCommand(t, "project", "list")
 	if code != 0 {
 		t.Fatalf("`project list` = %d, want 0. stderr %q", code, firstLine(stderr))
 	}
-	if want := "/srv/first\n/srv/second\n"; stdout != want {
+	if want := first + "\n" + second + "\n"; stdout != want {
 		t.Errorf("`project list` = %q, want the two paths of the file as their own lines:\n%s", stdout, want)
 	}
 
@@ -200,12 +210,17 @@ func TestProjectListCommandIsOnePathPerLine(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("`project list` after an add = %d, want 0. stderr %q", code, firstLine(stderr))
 	}
-	if want := "/srv/first\n/srv/second\n" + third + "\n"; stdout != want {
+	if want := first + "\n" + second + "\n" + third + "\n"; stdout != want {
 		t.Errorf("`project list` = %q, want:\n%s", stdout, want)
 	}
-	// Reading the list is not editing it: the file still holds what it held.
-	if after := readMachineConfig(t, cfgPath); !strings.Contains(after, "  projects:\n    - /srv/first\n") {
+	// Reading the list is not editing it: the file still holds what it held, path for path,
+	// with no mark and no fault written into it for a project that cannot be served.
+	after := readMachineConfig(t, cfgPath)
+	if !strings.Contains(after, "  projects:\n    - "+first+"\n") {
 		t.Errorf("the file a `project list` read is:\n%s", after)
+	}
+	if strings.Contains(after, invalidMark) {
+		t.Errorf("a `project list` wrote a mark into the machine's file:\n%s", after)
 	}
 
 	// And a machine that lists none says so, ends 0, and prints that one line on stdout.
@@ -231,6 +246,7 @@ func TestProjectAddSaysWhatItMadeAndThatItMadeNothing(t *testing.T) {
 	root := t.TempDir()
 
 	fresh := newProjectDir(t, root, "fresh")
+	writeProjectConfigFile(t, fresh)
 	code, stdout, stderr := runCommand(t, "project", "add", fresh)
 	if code != 0 {
 		t.Fatalf("`project add` = %d, want 0. stdout %q stderr %q", code, stdout, stderr)
@@ -252,6 +268,7 @@ func TestProjectAddSaysWhatItMadeAndThatItMadeNothing(t *testing.T) {
 	// only thing that changed, and the output says that rather than printing nothing about
 	// what it did.
 	whole := newProjectDir(t, root, "whole")
+	writeProjectConfigFile(t, whole)
 	if err := os.MkdirAll(filepath.Join(whole, "tickets", "blocked", "42-do-it"), 0o755); err != nil {
 		t.Fatalf("mkdir the task: %v", err)
 	}

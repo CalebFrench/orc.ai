@@ -53,6 +53,11 @@ type servedPair struct {
 
 	ps          *projectServer
 	submissions *submissions
+
+	// cancel ends the context the server and its loops were built on, which is what Ctrl-C
+	// does to `serve` - seconds before `stop` is reached, behind the listener's drain. A test
+	// that wants the difference between the two asks for this rather than calling `stop`.
+	cancel context.CancelFunc
 }
 
 // newServedPair leaves a machine with two projects on it and a server over them, with the
@@ -101,6 +106,7 @@ func newServedPair(t *testing.T, extra string) *servedPair {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
+	p.cancel = cancel
 
 	p.submissions = newSubmissions()
 	p.ps = newProjectServer(p.machineFile, newServerConfigHolder(p.machineFile, cfg), ctx, p.submissions)
@@ -173,7 +179,53 @@ func servedOf(t *testing.T, ps *projectServer, dir string) *servedProject {
 		}
 		t.Fatalf("the server holds %d projects (%s), and %s is not one of them", len(got), strings.Join(got, ", "), dir)
 	}
+	// A project the server set aside holds its entry and its fault and no loop, so a test that
+	// asked for the served project of one of those is asking about the wrong project. The fault
+	// has tests of its own; every other caller of this wants a project being watched.
+	if p.fault != nil {
+		t.Fatalf("the server holds %s set aside with the fault %v, and is not watching it", dir, p.fault)
+	}
 	return p
+}
+
+// watched says whether this project's mailbox loop is running.
+//
+// It lives here rather than with the server because only these tests ask: production asks "is a
+// loop running for this project" at the one place that starts a loop (`watchProject`, which cannot
+// tell a loop that ended from one that was never started without the flag), and every other
+// question about a pending removal is asked of the holder, which knows the runs it has up.
+func (ps *projectServer) watched(dir string) bool {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+
+	want := projectIdentity(dir)
+	for _, p := range ps.projects {
+		if projectIdentity(p.dir) == want {
+			return p.watching
+		}
+	}
+	return false
+}
+
+// writeTicketFile leaves a ticket at a path, with the header a walk would read. A test that has
+// to show a mailbox was left alone puts one somewhere the server would have moved it, since an
+// empty directory proves nothing about a server that stopped looking at it.
+func writeTicketFile(t *testing.T, path string) string {
+	t.Helper()
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	id := filepath.Base(path)
+	id = strings.TrimSuffix(strings.TrimSuffix(id, ".md"), task.WIPSuffix)
+	data, err := task.Encode(task.Header{ID: id, Agent: "coder", Priority: 5}, []byte("## Plan\n\n- leave me be\n"))
+	if err != nil {
+		t.Fatalf("encode %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	return path
 }
 
 // runningTicket leaves one of a project's tickets in the state a run in flight has it - frozen
@@ -457,6 +509,81 @@ func TestNothingIsPolledAfterTheServerHasStopped(t *testing.T) {
 	}
 }
 
+// A signal is the beginning of the end of `serve` and not the end of it. The process's context is
+// cancelled the moment Ctrl-C lands, and `stop` - the call that refuses another loop - is not
+// reached until the listener has drained, seconds later. Every project's loop ends on that
+// cancelled context, and a loop's own ending offers the watch again, because a project put back on
+// the list must not be left unwatched by a watch flag nobody cleared (see projectServer.endWatch).
+// So a refusal that asked only "already watched, or already stopped" takes the returning loop at
+// its word: starts a loop on a context that is already over, watches it return at once, and is
+// offered it again - a flood of dead loops and of `polling` lines, at full CPU, for the whole of
+// the drain window, at every Ctrl-C and every service restart. The refusal asks the context the
+// same question it asks the stopped flag, and `endWatch`'s promise holds because this is true.
+func TestNoMailboxLoopIsStartedBetweenTheSignalAndTheStop(t *testing.T) {
+	logs := captureLog(t)
+	pair := newServedPair(t, "mailbox:\n  poll: 10ms\n")
+
+	var (
+		mu     sync.Mutex
+		starts int
+		ends   int
+	)
+	stubMailboxLoop(t, func(ctx context.Context, _ *configHolder, _ string, _ *submissions, _ *runMap) {
+		mu.Lock()
+		starts++
+		mu.Unlock()
+		<-ctx.Done()
+		mu.Lock()
+		ends++
+		mu.Unlock()
+	})
+
+	pair.ps.load()
+	pair.ps.watch()
+	eventually(t, 3*time.Second, "both projects having a loop each", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return starts == 2 && ends == 0
+	})
+
+	// The signal, and not the stop: the context is over, and `stopped` is not yet set.
+	pair.cancel()
+	eventually(t, 3*time.Second, "both loops having returned", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return starts == 2 && ends == 2
+	})
+
+	// Whatever asks for a loop in this window - a SIGHUP that landed beside the signal, the watch
+	// being gone over again - is refused with the loop's own context.
+	pair.ps.watch()
+	if _, err := pair.ps.reload(); err != nil {
+		t.Fatalf("reload in the drain window: %v", err)
+	}
+	pair.ps.watch()
+
+	// The settle is the assertion: the wrong answer is a loop that starts again in microseconds.
+	time.Sleep(250 * time.Millisecond)
+	mu.Lock()
+	gotStarts, gotEnds := starts, ends
+	mu.Unlock()
+	if gotStarts != 2 || gotEnds != 2 {
+		t.Errorf("%d mailbox loops have been started and %d have ended, want the two the watch made: a loop "+
+			"that ended because the process is ending was offered a replacement, which ended for the same "+
+			"reason, and offered one again", gotStarts, gotEnds)
+	}
+	said := 0
+	for _, line := range logs.lines() {
+		if strings.Contains(line, ": polling ") {
+			said++
+		}
+	}
+	if said != 2 {
+		t.Errorf("the log says %d polls have started, want the two the watch started before the signal - a "+
+			"server on its way out is logging a queue starting faster than anyone can read", said)
+	}
+}
+
 // Each project's agents are told where the one listener is by a file under that project, since
 // that directory is what a run of that project is mounted on and the machine has no directory of
 // its own. Both files name the one port, and neither project's file is the other's.
@@ -572,8 +699,11 @@ func TestTheModelCatalogOfEachProjectIsWrittenFromItsOwnConfig(t *testing.T) {
 	// beta wants a model the shared router does not serve, so a run of it would start with a
 	// catalog that cannot answer for the model its own config named. The project is set aside,
 	// named, and for the model rather than for anything about the machine.
-	if got := pair.ps.find(pair.beta); got != nil {
-		t.Errorf("beta was watched although its agent's model is one the router does not serve")
+	if got := pair.ps.find(pair.beta); got == nil || got.fault == nil {
+		t.Errorf("beta was watched, or was forgotten outright, although its agent's model is one the router does not serve: %+v", got)
+	}
+	if got := pair.ps.serving(); len(got) != 1 {
+		t.Errorf("a server whose router refused one of two projects serves %d: %s", len(got), heldDirs(pair.ps))
 	}
 	if !logs.has("warning:", "project "+pair.beta, "model-in-beta") {
 		t.Errorf("the log does not say which project the router refused, or for which model; it was:\n%s",
@@ -986,8 +1116,15 @@ func TestAProjectRefusedAtStartupIsTakenOnWhenItsFileReadsAgain(t *testing.T) {
 
 	pair.ps.load()
 
-	if got := pair.ps.find(delta); got != nil {
-		t.Fatalf("startup watched a project whose config will not parse")
+	// Set aside is not the same as forgotten: the entry stays on the server with its fault, so
+	// `status` and the next reload know there is a project there to speak of, and so a run of it
+	// still finds its ticket. What startup did not do is watch it - see the serving count below.
+	if got := pair.ps.find(delta); got == nil || got.fault == nil {
+		t.Fatalf("startup took on a project whose config will not parse, or forgot it: %+v", got)
+	}
+	if got := pair.ps.serving(); len(got) != 2 {
+		t.Fatalf("a server watching two projects and setting one aside says %d are served: %s",
+			len(got), heldDirs(pair.ps))
 	}
 	if !logs.has("warning:", "project "+delta) {
 		t.Errorf("nothing warns that %s was set aside at startup; the log was:\n%s", delta,
@@ -1025,14 +1162,35 @@ func TestAProjectRefusedAtStartupIsTakenOnWhenItsFileReadsAgain(t *testing.T) {
 	}
 }
 
-// What the machine's list losing a project does to the server that was watching it: nothing. The
-// command that takes it off the list is `project remove`, and it refuses a project with runs in
-// flight for exactly this reason; a hand-edit to the machine's file refuses nothing, and a reload
-// that stopped the loop would stop a queue with a container of ours running against this server, a
-// ticket frozen in its active directory, and a submission that can no longer be resolved because
-// the server let the project go. Taking a watched project away is a question of its own - the
-// ticket after this one - so what is pinned here is the behaviour, not a promise about next time.
-func TestAProjectThatLeavesTheListKeepsItsLoop(t *testing.T) {
+// heldDirs is what a server holds, for the failure message: every project entry it has, in the
+// order it holds them, with the ones it set aside saying so. A test that says "the server does not
+// hold this project" has to say what it does hold, and the set aside ones are the answer half the
+// time.
+func heldDirs(ps *projectServer) string {
+	var out []string
+	for _, p := range ps.held() {
+		if p.fault != nil {
+			out = append(out, p.dir+" (set aside: "+p.fault.Error()+")")
+			continue
+		}
+		if p.claimsNothing() {
+			out = append(out, p.dir+" (off the list)")
+			continue
+		}
+		out = append(out, p.dir)
+	}
+	return strings.Join(out, ", ")
+}
+
+// What the machine's list losing a project does to the server that was watching it, with nothing
+// of that project running: it stops claiming there, ends the loop, and touches nothing on disk.
+// `project remove` refuses a project with runs in flight, so a hand-edit to the machine's file is
+// the path where the server has to be careful by itself - and careful means the claiming stops and
+// the mailbox stays. Tickets, worktrees, branches and logs are not this server's to delete;
+// `task remove` is the command that takes a task's pieces away. The run that is already up is the
+// other half of this, and has a test of its own.
+func TestAProjectThatLeavesTheListEndsItsLoopAndKeepsItsMailbox(t *testing.T) {
+	logs := captureLog(t)
 	pair := newServedPair(t, "")
 	poll := newPolling()
 	blockingMailboxLoop(t, poll)
@@ -1047,8 +1205,16 @@ func TestAProjectThatLeavesTheListKeepsItsLoop(t *testing.T) {
 		})
 	}
 
-	// Beta is off the list. Nothing else about the server says so: no stop was called, no
-	// holder was dropped, and the loop that was started for it has no idea it is not listed.
+	// Beta's mailbox before the removal, with a ticket standing in each of its queues: the
+	// removal of a project from a list is not the removal of what is in it, and a test whose
+	// mailbox was empty could not tell "left alone" from "cleared out".
+	for _, sub := range []string{"blocked", "complete"} {
+		path := filepath.Join(pair.beta, "tickets", sub, "left-behind-bbbbbbbb.md")
+		writeTicketFile(t, path)
+	}
+	betaBefore := treeSnapshot(t, pair.beta)
+
+	// Beta is off the list. Alpha is, and keeps its loop.
 	rewriteMachine(t, pair, fmt.Sprintf("server:\n  port: %d\n  projects:\n    - %s\n", pair.port, pair.alpha))
 	res, err := pair.ps.reload()
 	if err != nil {
@@ -1063,18 +1229,49 @@ func TestAProjectThatLeavesTheListKeepsItsLoop(t *testing.T) {
 		t.Errorf("the reload took on %v, having been asked to take on nothing", res.Watched)
 	}
 
-	// The project that went is still held, still watched, and polled by the loop that was always
-	// polling it - the same holder, so a ticket it claims is still claimed under beta's config
-	// and beta's gates.
+	// Held, and not served. The entry is what a run of that project finds its ticket by, and what
+	// `status` and the next reload speak of; what is gone is the queue, which is the whole of what
+	// "no longer watched" has to mean.
 	held := servedOf(t, pair.ps, pair.beta)
-	if !held.watching || held.stop == nil {
-		t.Errorf("beta left the machine's list, and its mailbox loop went with it")
-	}
 	if held.root != betaQueue {
 		t.Errorf("beta is polled from %s, which is not where it was polled from before", held.root)
 	}
 	if got := poll.holderFor(betaQueue); got != held.holder {
-		t.Errorf("beta's queue is polled with %v, not with the config its loop was started on", got)
+		t.Errorf("beta's queue was polled with %v, not with the config its loop was started on", got)
+	}
+	eventually(t, 3*time.Second, "beta's mailbox loop ending, it having no run up", func() bool {
+		return !pair.ps.watched(pair.beta)
+	})
+	for _, p := range pair.ps.serving() {
+		if sameProject(p.dir, pair.beta) {
+			t.Errorf("a project off the machine's list is still served: %s", heldDirs(pair.ps))
+		}
+	}
+	if !pair.ps.watched(pair.alpha) {
+		t.Errorf("the project still on the list stopped being polled when the other one came off it")
+	}
+
+	// Nothing of the project that went was deleted, moved or renamed: the removal is a fact about
+	// the machine's list and stops at the list.
+	if after := treeSnapshot(t, pair.beta); after != betaBefore {
+		t.Errorf("taking a project off the machine's list changed its mailbox:\nbefore:\n%s\nafter:\n%s",
+			betaBefore, after)
+	}
+	// And the removal was said, once, in a line that says both what stops and what does not.
+	if !logs.has("warning:", "pending removal", "project "+pair.beta) {
+		t.Errorf("nothing logged that %s came off the machine's list; the log was:\n%s",
+			pair.beta, strings.Join(logs.lines(), "\n"))
+	}
+	// The line that ends the loop says what ended it. This project never had a run, so the line must
+	// not send a person looking for one: "its last run is over" is the wording for a project that
+	// came off the list with a container running against it, and this one came off with nothing.
+	if !logs.has("with nothing of it running", "its mailbox loop has ended", "project "+pair.beta) {
+		t.Errorf("the loop of %s ended without saying that it ended with nothing running; the log was:\n%s",
+			pair.beta, strings.Join(logs.lines(), "\n"))
+	}
+	if logs.has("its last run is over") {
+		t.Errorf("the loop of a project that never had a run said it ended with its last run; the log was:\n%s",
+			strings.Join(logs.lines(), "\n"))
 	}
 
 	// And a run of the project that is off the list still resolves to its own ticket, through the

@@ -39,7 +39,9 @@ const statusUsage = `Usage:
   <project>  the name of a project's directory, one of the ones the machine's
              config lists, or such a path itself; <project> <bucket> is one
              bucket of it. The report of a named project says its name and path
-             above the buckets, since it is not the one underfoot
+             above the buckets, since it is not the one underfoot, and marks
+             that path ! with the reason under it when the machine's list holds
+             the project and cannot serve it
 
 The project status reports is the directory it was run in, or the one -C names. It is the
 one command that can look at more than one project: -all reports the projects the
@@ -172,7 +174,21 @@ func runStatus(args []string) int {
 			// person asking about beta needs to see that they got beta. It goes in front of the
 			// report in the buffer below rather than straight at stdout, for the reason given
 			// there.
-			head = subject.name() + "  " + subject.dir + "\n"
+			//
+			// And it carries the mark of a project the machine's list holds and the machine does
+			// not serve, with the reason on the line under it - the same two answers `-all` gives,
+			// because pointing `status` at one project by name is how a person reaches the one they
+			// think is broken, and a heading there that reads exactly as a watched project's does is
+			// the silence this mark exists to end. The reading is of the list in the file's order,
+			// which is the only order that decides a shared directory, joined to the project named
+			// by identity. A plain `status` - and one run with `-C`, whose project is the one under
+			// foot - prints no path at all, so it has nothing to mark and says nothing: the mark goes
+			// where a path is printed, which is here, in `-all`, and in `project list`.
+			head = subject.name() + "  " + subject.dir
+			if r, listed := readingOf(readListedProjects(sel.machineFile, sel.projects()), subject.dir); listed && r.fault != nil {
+				head = invalidMark + " " + head + "\n  " + projectFaultLine(r)
+			}
+			head += "\n"
 		}
 		// Not a project either: the word goes to the report as the bucket it is not,
 		// which is the refusal that lists the buckets that are.
@@ -251,7 +267,31 @@ func statusAllProjects(ctx context.Context, sel *project, bucket string, opts st
 		printed int
 	)
 
+	// Every listed project read the way the server reads it, in one pass: the faults that are
+	// about the machine's set of projects - a name two projects have, a directory two projects
+	// name - cannot be answered project by project, and this loop would otherwise read every
+	// config twice to ask them.
+	//
+	// The read is of the list in the order the file holds it, and the loop below is in the
+	// report's order, which is not the same: -all prints the project under foot first, while the
+	// file's order is what decides who keeps a contested directory. Asking the questions of the
+	// report's order would mark whichever project the person happened to be standing in, and send
+	// them off to mend a fault their own file does not have - and it would let a directory that is
+	// a project only because someone is standing in it, listed nowhere, take a claim out from
+	// under a project the machine does watch and report the watched one as unserved. The two
+	// orders are joined below by project identity.
+	readings := readListedProjects(sel.machineFile, sel.projects())
+
 	for _, dir := range dirs {
+		r, listed := readingOf(readings, dir)
+		if !listed {
+			// The project under foot, which the machine's list holds nowhere. Its config is the one
+			// this command already read to get here, and it has no set-level fault to report: an
+			// unlisted directory claims nothing over the listed ones, and no server is watching a
+			// project that is not on its list to be refused by one.
+			r = projectReading{entry: dir, cfg: sel.cfg}
+		}
+
 		// The heading is the name a reference spells plus the path that name is for, and
 		// a mark on the one the command was run in or pointed at: on a machine holding a
 		// list, which of these blocks is "here" is the first thing asked.
@@ -263,17 +303,27 @@ func statusAllProjects(ctx context.Context, sel *project, bucket string, opts st
 		if sameProject(sel.dir, dir) {
 			header += "  (in hand)"
 		}
+		// And the mark of a project this machine holds on its list and does not serve, in
+		// front of the path the person reading has to go and look at. The report is where it
+		// goes and the config file is not: see invalidMark.
+		if r.fault != nil {
+			header = invalidMark + " " + header
+		}
 		b := statusProjectBlock{header: header}
-		p, err := openProject(sel.machineFile, dir, projectConfigRequired)
-		if err != nil {
-			b.problem = fmt.Sprintf("cannot be read: %v", err)
+		if r.fault != nil {
+			// Which of the two voices the reason is said in - the project's own file, or the
+			// machine's whole list - is projectFaultLine's to know, and the mailbox under a project
+			// this machine does not serve is not reported beside it: the reason is the whole of the
+			// news, and a tidy queue under a project nobody is watching is the thing a person
+			// misreads as "fine".
+			b.problem = projectFaultLine(r)
 			blocks = append(blocks, b)
 			continue
 		}
 		var buf strings.Builder
 		projectOpts := opts
 		projectOpts.Project = name
-		if _, err := statusReport(ctx, p.cfg, bucket, projectOpts, &buf); err != nil {
+		if _, err := statusReport(ctx, r.cfg, bucket, projectOpts, &buf); err != nil {
 			if refused == nil {
 				refused = err
 			}
@@ -309,6 +359,18 @@ func statusAllProjects(ctx context.Context, sel *project, bucket string, opts st
 		return 1, fmt.Errorf("no bucket %q in any of the %d projects", bucket, len(blocks))
 	}
 	return 0, nil
+}
+
+// readingOf is one project's reading among the machine's listed projects, matched by identity
+// rather than by spelling - the way every comparison between a report and the list is made -
+// along with whether the list holds that project at all.
+func readingOf(readings []projectReading, dir string) (projectReading, bool) {
+	for _, r := range readings {
+		if sameProject(r.entry, dir) {
+			return r, true
+		}
+	}
+	return projectReading{}, false
 }
 
 // statusProjectBlock is one project's part of a `-all` report: the heading it is printed

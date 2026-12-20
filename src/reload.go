@@ -86,6 +86,26 @@ type configHolder struct {
 	// reloadMu serialises reloads, so a SIGHUP that lands beside a POST cannot have
 	// either diff against a config the other has already replaced.
 	reloadMu sync.Mutex
+
+	// guard is what this holder asks of every new config before publishing it, beyond what
+	// the config's own loading says: nil asks nothing, and an error refuses the new config
+	// the way a file that will not parse does, so the holder keeps serving what it loaded
+	// with. A watched project's holder is given one for the settings that only the machine's
+	// set of projects can judge - see projectServer.dirGuard - because one project's reload
+	// is the one moment it can come to share a directory with another without either file
+	// being read again by anyone but the project that moved.
+	guard func(*OrcAiConfig) error
+
+	// claimStopped, runsUp and quiet are a project's holder being told its project has come
+	// off the machine's list while a run of it was in flight: the flag that stops it claiming,
+	// the runs it has up which are the only reason its mailbox loop is still turning, and the
+	// one-shot notice that the last of them has gone. See projectServer.pendingRemoval. They
+	// are guarded by mu rather than by a lock of their own because every reading of them is
+	// about the same fact - is this project still here, and is anything of it still running -
+	// and because the notice has to be read and cleared in the one step that decrements.
+	claimStopped bool
+	runsUp       int
+	quiet        func()
 }
 
 // newConfigHolder publishes cfg and opens a gate per agent it configures. path is the
@@ -136,6 +156,104 @@ func newServerConfigHolder(machineFile string, cfg *OrcAiConfig) *configHolder {
 		wake:         make(chan struct{}),
 		noAgentFiles: true,
 	}
+}
+
+// stopClaims tells a project's holder that its project has come off the machine's list: it is
+// to claim nothing more. It answers how many runs the project has up, which is the number the
+// pending removal's log line quotes and the whole of the other decision: zero means the mailbox
+// loop can end now rather than at some later tick, which matters because a loop can be blocked
+// inside the very poll that would have noticed.
+//
+// The flag and the count are read in the one step because they decide one thing together, and a
+// run that came and went between the two would make "end it now" the answer to a question the
+// holder no longer asks.
+func (h *configHolder) stopClaims() (up int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.claimStopped = true
+	return h.runsUp
+}
+
+// claimsStopped says this holder's project is off the list its server watches, and that its
+// mailbox loop is turning for its in-flight runs and for nothing else.
+func (h *configHolder) claimsStopped() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.claimStopped
+}
+
+// settledRemoval says the removal of this holder's project has finished waiting: it came off the
+// list, and nothing of it is running any more. It is one question read in one step because the two
+// halves decide one thing together - whether a container of this project can still be mounting the
+// directories its config named - and reading them apart would let a run come and go between the
+// flag and the count and answer the question of a project that is neither case.
+//
+// The count is the holder's own, so it sees the runs this process claimed and nobody else's; a run
+// a previous server started leaves this answering true. projectServer.claimOf is where that matters,
+// and its comment says what the harm amounts to there.
+func (h *configHolder) settledRemoval() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.claimStopped && h.runsUp == 0
+}
+
+// resumeClaims is a project that came back onto the list after coming off it: its queue may be
+// claimed from again. The runs it has up were counted throughout, so nothing is restored but the
+// flag - and a project that never left says nothing here at all.
+//
+// The armed quiet notice goes with the flag, on the same grounds the flag itself is cleared: a run
+// that was up when the project came off the list is still up now, and it is the last run of a
+// project that is *gone* that ends a mailbox loop, which a project that has come back is not.
+//
+// An armed notice left behind could not end anything on its own, because `downRuns` reads one only
+// while the claims are stopped: the pair is what makes a notice that outlived its removal harmless,
+// and neither half has to be trusted alone. Which of the two a change has broken is what the
+// holder's own test says, since a test of the outcome passes with either in place - see
+// TestAResumedProjectCarriesNoNoticeOfTheRemovalThatWasUndone.
+func (h *configHolder) resumeClaims() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.claimStopped = false
+	h.quiet = nil
+}
+
+// upRuns counts one claimed run of this holder's project, from the moment the claim has a run id
+// to the cleanup that moves the ticket out of active.
+func (h *configHolder) upRuns() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.runsUp++
+}
+
+// downRuns is that same run over, and is the moment a project that has come off the list can let
+// go of its mailbox loop. `quiet` is called with no lock held, once, by whichever run turns out to
+// be the last - which is the count reaching zero, and not merely a count going down. A notice
+// fired at the first of two runs would end a loop with a run of that project still going, against
+// the one promise a pending removal makes.
+func (h *configHolder) downRuns() {
+	h.mu.Lock()
+	if h.runsUp > 0 {
+		h.runsUp--
+	}
+	var notice func()
+	if h.claimStopped && h.runsUp == 0 {
+		notice, h.quiet = h.quiet, nil
+	}
+	h.mu.Unlock()
+
+	if notice != nil {
+		notice()
+	}
+}
+
+// onQuiet arms the notice that a project off the list has just lost its last run. Whoever
+// watches the project arms it, and it is held only until it fires: a notice that went off every
+// time any run ended is a notice nobody asked for. It is set under the holder's own lock because
+// a finishing run reads it from another goroutine.
+func (h *configHolder) onQuiet(fn func()) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.quiet = fn
 }
 
 // published is the current wait-for-the-next-config channel. See configHolder.wake.
@@ -191,6 +309,14 @@ func (h *configHolder) reload() (reloadResult, error) {
 	next, err := h.load()
 	if err != nil {
 		return reloadResult{}, fmt.Errorf("the config does not load: %w", err)
+	}
+	// What the machine's set of projects has to say about this new config, asked before
+	// anything is diffed or written: a project that may not hold the directories its new
+	// config names writes nothing at all.
+	if h.guard != nil {
+		if err := h.guard(next); err != nil {
+			return reloadResult{}, err
+		}
 	}
 
 	live := h.current()

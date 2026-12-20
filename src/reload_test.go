@@ -1101,3 +1101,115 @@ func TestReloadAddsAnAgentAndRemovesOneThatIsRunning(t *testing.T) {
 		return !slices.Contains(f.holder.gates().namesOf(), "intern")
 	})
 }
+
+// The notice that a removed project's last run is over belongs to the removal, and it goes when the
+// removal goes. Two guards keep it honest: `resumeClaims` clears it along with the flag it was armed
+// against, and `downRuns` reads one only while the claims are still stopped and only at zero. The
+// pair is what makes a notice that has outlived its removal unable to end the loop of a project this
+// server has taken on again.
+//
+// It is asked of the holder here rather than of a running server on purpose. An end-to-end test of
+// the outcome - remove, bring back, let an old run end, see the loop alive - passes with either
+// guard in place, so it cannot tell a reader which of the two it is holding, and the notes of the
+// stage before this one claimed it held both. Each half is asked where it lives; the outcome belongs
+// to TestARemovedProjectEndsItsLoopWithTheLastOfTwoRunsAndNotTheFirst, which holds the ending with
+// the runs, and to TestARestoredProjectIsNotEndedByARunThatStoodWhenItWasRemoved, which holds the
+// run that outlived a removal that was undone.
+func TestAResumedProjectCarriesNoNoticeOfTheRemovalThatWasUndone(t *testing.T) {
+	cfg, _, _, _ := newMailbox(t)
+	h := holderOf(cfg)
+
+	// armed is whether a notice is waiting for the count of runs to reach zero, read under the lock
+	// the holder reads it under. Production keeps no accessor for it and needs none: whoever arms a
+	// notice and whoever reads one are both inside the holder, and this is the only caller that asks
+	// - the same reason the count of runs up is counted here rather than through a method of its own.
+	armed := func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.quiet != nil
+	}
+
+	// plant arms a notice by hand, which is how the second of the two guards is asked about on its
+	// own: the state it reads is one the first guard refuses to leave behind, so the only way to ask
+	// what `downRuns` makes of an armed notice and resumed claims is to make that state. A watch
+	// arms one through `onQuiet`, which writes the same field under the same lock.
+	plant := func(fn func()) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.quiet = fn
+	}
+
+	fired := 0
+	notice := func() { fired++ }
+
+	// A project set aside with one run up, which is the state that arms a notice at all - the
+	// watcher arms it when the count `stopClaims` answers with is not zero, and a project idle when
+	// it came off the list had its loop ended on the spot instead.
+	h.upRuns()
+	if up := h.stopClaims(); up != 1 {
+		t.Fatalf("stopClaims answers %d runs up, want the one put up", up)
+	}
+	h.onQuiet(notice)
+	if !armed() {
+		t.Fatal("the notice a pending removal arms never reached the holder, so nothing below is read")
+	}
+
+	// One of two runs ending is not the last one ending: a count going down is not a count reaching
+	// zero, and a notice spent at the first of them leaves the last one silent.
+	h.upRuns()
+	h.downRuns()
+	if fired != 0 {
+		t.Errorf("the notice fired with a run of that project still up")
+	}
+	if !armed() {
+		t.Errorf("a count that has not reached zero spent the notice, so the last run ending says nothing")
+	}
+
+	// The project comes back onto the list, and the notice goes with the flag it was armed against:
+	// a project this server is claiming from again has no removal pending, and the run that was up
+	// when it left is a run of a project that stays.
+	h.resumeClaims()
+	if armed() {
+		t.Errorf("resumeClaims left the pending-removal notice armed, so that run ending would end this " +
+			"server's loop of a project it has taken on again")
+	}
+
+	// The run goes, with the claims resumed: nothing is said about a queue, and nothing is said
+	// about the removal either.
+	h.downRuns()
+	if fired != 0 {
+		t.Errorf("the notice fired while the project's claims were resumed")
+	}
+
+	// The other guard, by itself: a notice that has outlived its removal, and the last run of the
+	// project going. This is the state the guard above exists to prevent; what makes it harmless is
+	// `downRuns` reading a notice only while the claims are stopped.
+	plant(notice)
+	if h.claimsStopped() {
+		t.Fatal("the claims were not resumed, so this asks the wrong question")
+	}
+	h.upRuns()
+	h.downRuns()
+	if fired != 0 {
+		t.Errorf("a notice was fired as the removal's while the project's claims were resumed, which ends "+
+			"the loop of a project this server serves - %d firings in all", fired)
+	}
+
+	// Set aside once more with a run up - a second edit to the file, which a spent or a discarded
+	// notice does not forbid - and the next run's end is the one that says so, once.
+	h.upRuns()
+	if up := h.stopClaims(); up != 1 {
+		t.Fatalf("stopClaims answers %d runs up, want the one put up again", up)
+	}
+	h.onQuiet(notice)
+	h.downRuns()
+	if fired != 1 {
+		t.Errorf("the notice fired %d times, want once, when the last run of a project set aside ended", fired)
+	}
+
+	// A count that has already reached zero says nothing further.
+	h.downRuns()
+	if fired != 1 {
+		t.Errorf("the notice fired again at a count of nothing, %d times in all", fired)
+	}
+}

@@ -38,6 +38,20 @@ package main
 // it, and is refused by name. Either way the file is read again at the next reload, so a typo is
 // an edit rather than a restart.
 //
+// Set aside is a state the server keeps rather than a moment that passes: the entry stays on the
+// server's list with its fault on it, claiming nothing and polled not at all, so there is an
+// answer to "is the machine watching X" that is not "no" said silently. The same entry is what
+// the next reload re-reads, and what `project list` and `status` print with `!` in front of the
+// path. Two faults are about the machine's set of projects rather than about one project - two
+// projects with one directory name, and two projects naming one agent directory or one log
+// directory - and they are derived by the same walk over the list here and in the commands, so
+// the server's warning and the command's mark are one fault and not two opinions.
+//
+// A project that comes off the list while a run of it is up is the other end of the same
+// question: the runs already going are not anything this server may stop on a person's behalf.
+// It stops claiming there, leaves that project's mailbox exactly where it is, says the removal is
+// pending, and ends the loop when the last of the project's runs is over - deleting nothing, ever.
+//
 // And one project's mailbox poll cannot stop another's: each project is polled on its own
 // goroutine, and a panic inside one is caught, logged against it, and answered by starting that
 // loop again rather than by leaving the process without its listener. What is caught is the poll.
@@ -97,6 +111,31 @@ type servedProject struct {
 	// stop ends this project's loop, and is nil until the loop has been started - there is
 	// nothing to stop before then. projectServer.stop is the way to it.
 	stop context.CancelFunc
+
+	// fault is why this project is on the machine's list and is not being served: its config
+	// will not read, another listed project has its name, or another listed project holds its
+	// agent or log directory. It is set and cleared under ps.mu, by whoever walked the list.
+	//
+	// A project with a fault has no holder, no queue and no loop: the entry is the server's
+	// knowledge that the machine holds a project it cannot serve, which is what the next reload
+	// re-reads and what `project list` marks with `!`. What it is not is a removal - the entry
+	// stays on the list because a person put it there, and the fault is theirs to fix.
+	fault error
+
+	// removalHadRuns says whether this project had a run up at the moment it came off the
+	// machine's list, which is the only thing that tells the line ending its loop *with the last of
+	// its runs* from the line ending it because nothing of it was running. The count is no help at
+	// the moment the loop ends: it has been zero throughout an idle removal, and back to zero by the
+	// time the last run of a busy one ends. Set under ps.mu by pendingRemoval, read by the loop on
+	// its way out, and asked of no project that is still on the list.
+	removalHadRuns bool
+}
+
+// claimsNothing says this project is off the machine's list, so nothing more is claimed under
+// it and its loop is kept alive only by the runs that were already up. A project set aside with
+// a fault claims nothing either, and for a different reason: see servedProject.fault.
+func (p *servedProject) claimsNothing() bool {
+	return p.holder == nil || p.holder.claimsStopped()
 }
 
 // projectServer is one server's side of the machine's list: the projects it holds, the loops
@@ -118,6 +157,10 @@ type projectServer struct {
 	// loops stop with the process. Taking one project's queue away while the server goes on,
 	// with the runs it may have in flight, is a question of its own; `stop` ends the loops of
 	// every project the server holds, which is the whole of the mechanism there is for now.
+	//
+	// It ends before `stopped` is set, by however long the listener takes to drain, and a loop
+	// made after it ends is one that ends the moment it is made - so `watchProject` asks this
+	// context as well as the flag. See projectServer.endWatch for what refuses to notice.
 	ctx context.Context
 
 	// submissions is the process's one tracker of runs that have handed back results,
@@ -190,16 +233,22 @@ func (ps *projectServer) listed() []string {
 
 // load is the startup pass: every project on the list is read, has the two files its agents
 // read written into its own agent directory, and is set down ready to watch. Nothing is polled
-// yet, and a project that will not load is not here.
+// yet, and a project that cannot be taken on is kept off this list of watched projects and put
+// on the server's list with its fault on it instead.
 //
 // The pass goes over the whole list rather than one project at a time so that the server that
 // comes up is serving exactly the set it reports: a project that cannot be read is written off
-// before any loop starts rather than between two of them.
+// before any loop starts rather than between two of them. It is one pass with one memory of
+// which project holds which shared directory and which project has which name, because two of
+// the faults are about the set - and because the project that names an agent directory first is
+// the one that keeps it, which cannot be decided project by project.
 func (ps *projectServer) load() {
+	claim := newListClaim()
 	for _, dir := range ps.listed() {
-		p, err := ps.loadProject(dir)
+		p, err := ps.loadProject(dir, claim)
 		if err != nil {
 			logProjectFault(dir, err)
+			ps.markInvalid(dir, err)
 			continue
 		}
 		ps.add(p)
@@ -221,6 +270,13 @@ func (ps *projectServer) watch() {
 // "watch this" in any order and any number of times - see servedProject.watching - and so is a
 // server that has been stopped, which is what lets `stop` wait on its loops and mean it. See
 // projectServer.stopped.
+//
+// A server whose own context has ended is on its way out too, and says so seconds before the
+// stopped flag does: `serve` cancels the process context on the signal and reaches `stop` only
+// once its listener has drained, so a loop started in between is dead on arrival - and its own
+// `endWatch` would offer it again the moment it returned, which is a loop of starts for the whole
+// of the drain window. The stopped flag and the context are therefore both asked, here and
+// nowhere else, so that whoever ends a loop can offer the watch back without checking.
 func (ps *projectServer) watchProject(p *servedProject) {
 	// Everything the loop needs is decided here, under the list lock, before the goroutine
 	// exists: the poll it runs, the context it ends on, its entry in the count of loops that are
@@ -228,7 +284,10 @@ func (ps *projectServer) watchProject(p *servedProject) {
 	// it answers "already watched, or already stopped" to every caller after the first - and the
 	// lock is given back before the goroutine starts rather than held across it.
 	ps.mu.Lock()
-	if p.watching || ps.stopped {
+	// A project set aside with a fault has no holder and no queue to poll, and a project that
+	// has come off the list is not to be started up again by whatever else is starting loops -
+	// it ends with its runs, and comes back only by coming back onto the list.
+	if p.watching || ps.stopped || ps.ctx.Err() != nil || p.fault != nil || p.claimsNothing() {
 		ps.mu.Unlock()
 		return
 	}
@@ -307,23 +366,95 @@ var runMailboxLoop mailboxLoopFunc = serveMailbox
 // line is a warning rather than nothing, and why the other projects are the ones left running.
 func (ps *projectServer) loop(ctx context.Context, p *servedProject) {
 	defer ps.loops.Done()
+
+	// ended is the way out of a loop that is not coming back. It says nothing when the loop
+	// stopped because it was asked to, or because everything did; a project that came off the
+	// machine's list is the one case where a loop ending is news, and whoever removed it has to
+	// be able to see that the queue stopped on purpose with the last of its runs over, rather
+	// than quietly.
+	//
+	// Two readings have to be made in this order, and neither is the flag alone. `endWatch` first:
+	// it clears this loop's claim on the project and hands the watch to a fresh loop when the
+	// project came back on the list while this one was on its way out - see projectServer.endWatch.
+	// And the line is only the removal's when the claims are still stopped and the server itself is
+	// still running: a `serve` that is shutting down cancels every project's loop, including one
+	// whose runs are still going, and a log saying that a pending removal had ended would send a
+	// person to look for a queue that in fact stopped because the whole server did. The server is
+	// running until its own context is over, which is the signal and not the `stop` that follows
+	// it, so both are asked: the flag for the stop that has been reached, the context for the one
+	// that is on its way.
+	ended := func() {
+		ps.endWatch(p)
+		if p.holder.claimsStopped() && !ps.stoppedNow() && ps.ctx.Err() == nil {
+			// The two ways a removed project's loop ends are two different facts, and the line says
+			// the one that happened: a project with a run up ended with that run, and a project that
+			// had none never had a run to be over. Saying the first about the second sends a person to
+			// look for a run that was never claimed.
+			why := "with nothing of it running"
+			if ps.removalHadRuns(p) {
+				why = "and its last run is over"
+			}
+			log.Printf("project %s: off the machine's list, %s: its mailbox loop has ended. Nothing of it was deleted: its tickets, worktrees, branches and logs are where they were",
+				p.dir, why)
+		}
+	}
+
 	for {
 		fault := ps.pollProject(ctx, p)
 		if fault != nil {
 			log.Printf("warning: project %s: its mailbox loop panicked: %v. it is polled again in %s\n%s",
 				p.dir, fault, pollInterval(p.holder.current()), debug.Stack())
 		}
-		// The end of this project's watch is the only other way out of a poll, and it leaves
-		// nothing to say: the loop stopped because it was asked to, or because everything did.
 		if ctx.Err() != nil {
+			ended()
 			return
 		}
 		select {
 		case <-ctx.Done():
+			ended()
 			return
 		case <-time.After(pollInterval(p.holder.current())):
 		}
 	}
+}
+
+// removalHadRuns is the project's own answer to whether it had a run up when it came off the
+// list, read under the list lock by the loop that is ending - see servedProject.removalHadRuns.
+func (ps *projectServer) removalHadRuns(p *servedProject) bool {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	return p.removalHadRuns
+}
+
+// stoppedNow says whether this server has been stopped. It is what tells a loop that ended from a
+// project that was taken off the list, which is news, from a loop that ended because everything
+// did, which is not: `stopped` is ps.mu's, and the loop is not the one goroutine that reads it.
+func (ps *projectServer) stoppedNow() bool {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	return ps.stopped
+}
+
+// endWatch says this project's loop has returned, which is what lets a project that comes back
+// onto the list be watched again: `watchProject` starts a loop for a project that has none, and
+// cannot tell one that ended from one that was never started without this.
+//
+// The hand-back is made here rather than trusted to whoever resumed the project, because this is
+// the one moment that knows the old loop is gone. A removal ends the loop with a cancelled context
+// and a pending removal that has no runs to wait for; if the directory is put back on the list in
+// the moments between that cancel and this return, the reload's `watchProject` finds `watching`
+// still up and does nothing, and this return would then be the thing that left a served, unmarked
+// project with nothing polling it. So the flag goes down and the watch is offered again, in the
+// same order every other caller offers it; a project still off the list, still set aside, or a
+// server on its way out, is refused by `watchProject` itself - and "on its way out" is the context
+// ending rather than the stopped flag being set, which is the reading that is true during the
+// drain, and the one this call would otherwise spin on.
+func (ps *projectServer) endWatch(p *servedProject) {
+	ps.mu.Lock()
+	p.watching = false
+	ps.mu.Unlock()
+
+	ps.watchProject(p)
 }
 
 // pollProject runs one project's poll and hands back a panic instead of letting it reach the top
@@ -350,12 +481,29 @@ func (ps *projectServer) pollProject(ctx context.Context, p *servedProject) (fau
 // without the catalog it was meant to choose from; a mount whose source does not exist is a
 // container that fails to start after its ticket has been claimed. The line that says which is
 // a warning naming the project, and the queue is left alone until the next server.
-func (ps *projectServer) loadProject(dir string) (*servedProject, error) {
+//
+// `claim` is the walk's memory of the projects dealt with before this one, and the two faults
+// that are about the machine's set rather than about a project are asked of it before anything
+// of this project is written: a project that may not hold the agent directory it names must not
+// write its mcp.json into it, and a project that borrows another's name is refused before its
+// own files are made under it. The walk decides who holds what, in the order the list is walked
+// - which for a reload is seeded with the projects already serving, so that a newcomer is asked
+// the question of the set this machine is running and not of the file as it now reads.
+func (ps *projectServer) loadProject(dir string, claim *listClaim) (*servedProject, error) {
+	if err := claim.note(dir); err != nil {
+		return nil, err
+	}
+
 	proj, err := openProject(ps.machineFile, dir, projectConfigRequired)
 	if err != nil {
 		return nil, err
 	}
 	cfg := proj.cfg
+
+	if err := claim.dirsFault(cfg, dir); err != nil {
+		return nil, err
+	}
+	claim.hold(cfg, dir)
 
 	log.Printf("project %s: read %s", dir, filepath.Join(dir, projectConfigName))
 
@@ -390,11 +538,63 @@ func (ps *projectServer) loadProject(dir string) (*servedProject, error) {
 		return nil, err
 	}
 
-	return &servedProject{
+	p := &servedProject{
 		dir:    dir,
 		holder: newProjectConfigHolder(ps.machineFile, dir, cfg),
 		root:   cfg.Mailbox.Active,
-	}, nil
+	}
+	// The project's holder asks this server before it publishes a re-read config, so that a
+	// reload of one project cannot move its agent or log directory onto another's: those two
+	// settings are reloadable, and the only thing that knows the rest of the list is the server.
+	p.holder.guard = ps.dirGuard(p)
+	return p, nil
+}
+
+// dirGuard is the one question a project's holder is not equipped to ask on its own: whether
+// the directories the new config names are still its own among the projects this server serves.
+//
+// A project can move its agent directory with a reload, and the harm of two projects naming one
+// directory is done by the write that publishes the second one's files, not by the config that
+// names it. Refusing that reload is the whole of the answer: the project keeps the config it
+// loaded with, the fault is reported, and nobody's mcp.json is overwritten.
+func (ps *projectServer) dirGuard(p *servedProject) func(*OrcAiConfig) error {
+	return func(next *OrcAiConfig) error {
+		return ps.claimOf(p).dirsFault(next, p.dir)
+	}
+}
+
+// claimOf is the walk's memory of every directory and every name the projects this server holds
+// have taken, for the question a newcomer or a re-read config is asked. The project asking is left
+// out of the set it is measured against: a project holds its own directories already, and is not
+// in conflict with itself.
+//
+// The set is what the server holds rather than what it is serving, which includes a project that
+// has come off the list with a run of its own still up. Its containers are still mounting the
+// directories of the config it loaded with, so a newcomer given one of them in the same reload
+// would have its agent files written under a run that is reading them; a removal that stops
+// claiming frees no directory with a container in it.
+//
+// A removal that has settled holds nothing, and is skipped. Once its last run is over there is no
+// container of it mounting anything, and the claim would outlive the only reason it was taken:
+// a newcomer naming that directory, or even that directory's base name, would be refused with a
+// sentence telling the person to take the other one off the list with `orc.ai project remove`,
+// which they already have done and which would then refuse to help them. A server that runs for
+// days cannot keep refusing a directory for the sake of a container that stopped on the first
+// day. What a settled removal keeps is its entry on the server's list, which is what `held` is
+// for and what a run of that project finds its ticket by.
+//
+// A project set aside with a fault holds nothing either, and is skipped for the other reason: it
+// was refused before it wrote anything, and it has no holder whose config could say what it named.
+func (ps *projectServer) claimOf(except *servedProject) *listClaim {
+	claim := newListClaim()
+	for _, one := range ps.held() {
+		if one == except || one.holder == nil || one.holder.settledRemoval() {
+			continue
+		}
+		claim.note(one.dir)
+		claim.hold(one.holder.current(), one.dir)
+	}
+	return claim
 }
 
 // prepareProjectMailbox makes the three directories of a project this server has taken on.
@@ -430,11 +630,70 @@ func newProjectConfigHolder(machineFile, dir string, cfg *OrcAiConfig) *configHo
 	}
 }
 
-// serving is the projects being watched right now, in the order they were taken on.
+// serving is the projects this server took on and has not been told to stop claiming, in the
+// order they were taken on. A project on the list with a fault on it is not one of them, and so
+// is a project that has come off the list and is waiting out its runs: both claim nothing, which
+// is the question every caller of this asks.
 func (ps *projectServer) serving() []*servedProject {
 	ps.mu.RLock()
 	defer ps.mu.RUnlock()
+	var out []*servedProject
+	for _, p := range ps.projects {
+		if p.fault != nil || p.claimsNothing() {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// held is every project this server has an entry for: the ones it serves, the ones its list
+// holds that it could not take on, and the ones that have come off the list with a run of theirs
+// still up. The last two are the reason this is not `serving`: a run that reaches this server
+// with a run id has to be able to find its ticket whatever the machine's list says now, and a
+// fault has to be readable off the server that refused it.
+func (ps *projectServer) held() []*servedProject {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
 	return append([]*servedProject(nil), ps.projects...)
+}
+
+// markInvalid keeps a listed project this server could not take on, with the fault that says
+// why, on the server's list of projects rather than off it.
+//
+// Nothing is removed and the machine's file is not touched: a fault is a fact about the set of
+// projects a machine holds, and the list is what a person wrote. An entry that already exists is
+// given the new fault rather than a second entry, so a project that stays broken across reloads
+// is one project with one fault rather than a pile of refusals.
+func (ps *projectServer) markInvalid(dir string, err error) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	want := projectIdentity(dir)
+	for _, p := range ps.projects {
+		if projectIdentity(p.dir) == want {
+			p.fault = err
+			return
+		}
+	}
+	ps.projects = append(ps.projects, &servedProject{dir: dir, fault: err})
+}
+
+// takeOn replaces the entry of a project that had a fault and does not have one now, in the
+// place in the list it already had: a project that was set aside at startup and fixed by the
+// next reload is one project, and the order the machine holds its projects in is the file's.
+func (ps *projectServer) takeOn(dir string, p *servedProject) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	want := projectIdentity(dir)
+	for i, one := range ps.projects {
+		if projectIdentity(one.dir) == want {
+			ps.projects[i] = p
+			return
+		}
+	}
+	ps.projects = append(ps.projects, p)
 }
 
 // find is the project a path names, if this server holds it. It answers by identity rather
@@ -472,28 +731,59 @@ func (ps *projectServer) add(p *servedProject) {
 // nothing - which is the whole point of a list.
 //
 // A project that was not here when the server came up is read and watched here, the same way
-// startup read it. A project that has left the list keeps its loop: taking a watched project away,
-// with whatever it has in flight, is a question of its own and not this one's to guess at - see
-// TestAProjectThatLeavesTheListKeepsItsLoop.
+// startup read it - including the two faults that are about the machine's set of projects, which
+// are asked of a walk seeded with the projects already serving.
+//
+// A project that was here and is still listed but was set aside with a fault is read again, and
+// the fault is said again when the file is still broken: a person who fixed it gets the project
+// taken on, and a person who did not gets the same warning a second time, which is the only way
+// a reload says "still broken".
+//
+// A project whose own file will not reload is a fault in the report and nothing more: it keeps
+// serving the config it loaded with, and it is still watched, still claimed from. A refused reload
+// is a person's file being wrong, not the server having lost the project, and the two are answered
+// differently - see the fault's own comment on servedProject.
+//
+// A project that has left the list is taken off serving and left running: nothing new is claimed
+// there, its mailbox is not touched, and its loop ends with the last of its runs. The runs it has
+// up are not nothing's, and a server that stopped the loop of a project a person removed with a
+// container running against it would leave that run with nowhere to submit to. See
+// projectServer.pendingRemoval. Putting that directory back on the list is the way back: the same
+// entry is claimed from again, and the report names it among the projects taken on, because from
+// here it is one - the reload before stopped it and this one starts it.
 func (ps *projectServer) reload() (reloadResult, error) {
 	ps.reloadMu.Lock()
 	defer ps.reloadMu.Unlock()
 
+	// The machine's own config first, and a reload of it that is refused stops there: that one
+	// fault is fatal, because every project is read over it. Nothing about a project is this
+	// fatal, which is what the three passes below are each free to answer with a fault.
 	machine, err := ps.machine.reload()
 	if err != nil {
 		return reloadResult{}, err
 	}
 
 	res := reloadResult{Changed: append([]string(nil), machine.Changed...)}
+	listed := ps.listed()
 
-	for _, dir := range ps.listed() {
-		if p := ps.find(dir); p != nil {
-			changed, err := p.holder.reload()
-			if err != nil {
-				logProjectFault(dir, err)
-				res.Faults = append(res.Faults, projectFault{Project: dir, Err: err})
-				continue
-			}
+	// One: the projects this server serves and the list still holds. Their own reloads happen
+	// first, so that the set the second pass is measured against is the set this machine is
+	// running now rather than the one it came up with.
+	for _, dir := range listed {
+		p := ps.find(dir)
+		if p == nil || p.fault != nil {
+			continue
+		}
+		// A reload of one project's own file that is refused is a fault and not a reason to leave
+		// the project where it was: it keeps serving the config it loaded with, and a project that
+		// came back onto the list is claimed from on that config all the same. Answering a fault
+		// here by moving on would leave a directory the list holds, unmarked and not polled, which
+		// is the state this whole file exists to make impossible.
+		changed, err := p.holder.reload()
+		if err != nil {
+			logProjectFault(dir, err)
+			res.Faults = append(res.Faults, projectFault{Project: dir, Err: err})
+		} else {
 			for _, path := range changed.Changed {
 				// A server setting inside a project's diff is the machine's own change showing
 				// through, because every project is merged onto that layer and no project may say
@@ -505,21 +795,126 @@ func (ps *projectServer) reload() (reloadResult, error) {
 				}
 				res.Changed = append(res.Changed, projectChange(dir, path))
 			}
+		}
+		// A project that had come off the list and is on it again is claimed from: the flag that
+		// stopped it is the only thing the removal left set, and its loop may already have ended.
+		// Reported as taken on, because that is what it is from here: the reload before this one
+		// stopped it claiming, and this one starts it up again.
+		if p.holder.claimsStopped() {
+			p.holder.resumeClaims()
+			log.Printf("project %s: back on the machine's list: it is claimed from again", dir)
+			res.Watched = append(res.Watched, dir)
+		}
+		ps.watchProject(p)
+	}
+
+	// Two: the projects the list holds that this server does not serve - never read, or set
+	// aside with a fault and now read again. The walk is seeded with what the server holds, so a
+	// newcomer that wants a directory a running project holds is faulted rather than given the
+	// directory out from under the project using it - including a project that has just come off
+	// the list with a run up, whose containers are still mounting it.
+	claim := ps.claimOf(nil)
+	for _, dir := range listed {
+		if p := ps.find(dir); p != nil && p.fault == nil {
 			continue
 		}
-
-		p, err := ps.loadProject(dir)
+		p, err := ps.loadProject(dir, claim)
 		if err != nil {
 			logProjectFault(dir, err)
 			res.Faults = append(res.Faults, projectFault{Project: dir, Err: err})
+			ps.markInvalid(dir, err)
 			continue
 		}
-		ps.add(p)
+		ps.takeOn(dir, p)
 		ps.watchProject(p)
 		res.Watched = append(res.Watched, dir)
 	}
 
+	// Three: the projects this server serves that the list no longer holds.
+	for _, p := range ps.held() {
+		if p.fault != nil || p.holder.claimsStopped() {
+			continue
+		}
+		if listedEntry(listed, p.dir) {
+			continue
+		}
+		ps.pendingRemoval(p)
+	}
+
 	return res, nil
+}
+
+// listedEntry says whether this list holds a directory, by identity rather than by spelling -
+// the same way `project remove` matches an entry and `listed` drops a duplicate.
+func listedEntry(listed []string, dir string) bool {
+	for _, entry := range listed {
+		if sameProject(entry, dir) {
+			return true
+		}
+	}
+	return false
+}
+
+// pendingRemoval is what a project coming off the machine's list costs, and it is nothing on
+// disk: nothing more is claimed there, that project's mailbox is left exactly where it is, and
+// its mailbox loop ends when the last of the project's runs is over. Tickets, worktrees, branches
+// and logs are not this server's to delete, and `project remove` says as much; ending a run that
+// is going is not this reload's to decide either.
+//
+// The runs counted here are the ones this process claimed. A run a previous server claimed is
+// invisible to the count - it is a `.wip` file and a container, with nothing in this process
+// pointing at it - so a project with only such a run up has its loop ended at once. Its
+// submission still finds its ticket: the entry stays on the server's list, and `searchForRun`
+// reads it from there.
+//
+// The claim on its two shared directories goes by the same count rather than by the entry: held
+// while a run of the project is up, because those containers are mounting the files that were
+// written there, and given up once the removal has settled - see projectServer.claimOf. A run a
+// previous server claimed is invisible to that count for the reason just said, so such a project
+// hands its directories over as it comes off the list. The harm is the narrow one: a container
+// that old server started reads its agent files as it comes up and not afterwards, so what a
+// newcomer can overwrite is a file a run that has already read it is not going to read again.
+//
+// Putting the directory back on the list is the way back, and it is the reason the notice armed
+// below is disarmed by the resume: a run of the removed project that finishes after the project is
+// served again ends nothing, because the project it belongs to is here again.
+func (ps *projectServer) pendingRemoval(p *servedProject) {
+	up := p.holder.stopClaims()
+
+	ps.mu.Lock()
+	// Kept for the line the loop says on its way out, which is the only moment that knows the loop
+	// ended - and which cannot tell, from a count that reads zero both when nothing was ever up and
+	// when the last of two has just gone, which of the two it is reporting.
+	p.removalHadRuns = up > 0
+	ps.mu.Unlock()
+
+	when := fmt.Sprintf("%d run(s) are up, so its mailbox loop ends when the last of them does", up)
+	if up == 0 {
+		when = "nothing of it is running, so its mailbox loop ends now"
+	}
+	log.Printf("warning: project %s: pending removal: it is off the machine's list, so nothing more is claimed there and nothing of it is deleted - its tickets, worktrees, branches and logs stay where they are. %s",
+		p.dir, when)
+
+	if up == 0 {
+		ps.endLoop(p)
+		return
+	}
+	// The notice is armed rather than polled: whichever run turns out to be the last ends the
+	// loop, and nothing between now and then is asked of the queue. A loop blocked in a poll
+	// cannot be told to leave by the poll, which is why the ending is done from the run.
+	p.holder.onQuiet(func() { ps.endLoop(p) })
+}
+
+// endLoop ends one project's mailbox loop and nothing else: the runs that loop already started
+// are not touched, and neither is anything on disk. Calling it twice is calling it once.
+func (ps *projectServer) endLoop(p *servedProject) {
+	ps.mu.RLock()
+	stop := p.stop
+	ps.mu.RUnlock()
+
+	if stop != nil {
+		stop()
+	}
 }
 
 // configForRun is the config of the project a run belongs to, which is the whole of what a
@@ -554,7 +949,15 @@ func (ps *projectServer) searchForRun(run string) (*OrcAiConfig, error) {
 		one  *OrcAiConfig
 		dirs []string
 	)
-	for _, p := range ps.serving() {
+	// Every project this server took on, including one that has since come off the list: a run
+	// that reaches this server with nothing but its id has to find its ticket whatever the
+	// machine's list says now. The projects it never took on are the ones with no holder - a
+	// project set aside with a fault has loaded no config, written no agent files and claimed no
+	// run - and a project with nothing to read its queue with has no run of anyone's to place.
+	for _, p := range ps.held() {
+		if p.holder == nil {
+			continue
+		}
 		cfg := p.holder.current()
 		if _, _, err := taskForRun(cfg, run); err != nil {
 			// This project has no such run in it. taskForRun's own refusal - a file that
@@ -638,18 +1041,42 @@ type claimedRuns struct {
 	home *configHolder
 }
 
+// record says this project has a run up under this run id, both to the server's map - so a
+// submission can find its ticket - and to the project's own holder, which is what knows whether
+// the project has anything left running when it comes off the machine's list.
 func (c *claimedRuns) record(run string) {
 	if c == nil {
 		return
 	}
 	c.runs.record(run, c.home)
+	if c.home != nil {
+		c.home.upRuns()
+	}
 }
 
+// finish is the run over: the map forgets the id, and the project's holder finds out whether
+// that was the last run it had up. This is the only way a project that came off the list is told
+// its last run has ended, and the only thing that can end a mailbox loop that is blocked inside
+// its own poll.
 func (c *claimedRuns) finish(run string) {
 	if c == nil {
 		return
 	}
 	c.runs.finish(run)
+	if c.home != nil {
+		c.home.downRuns()
+	}
+}
+
+// claimsStopped says whether this recorder's project is off the list its server watches, which
+// is the question a walk has to ask itself before it claims the next ticket. Nil is a recorder of
+// nobody's project - a task command's poll, or a test's - and nothing has taken one of those off
+// a list.
+func (c *claimedRuns) claimsStopped() bool {
+	if c == nil || c.home == nil {
+		return false
+	}
+	return c.home.claimsStopped()
 }
 
 // projectFault is one project a reload could not read: the directory, and what it said.

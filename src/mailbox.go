@@ -169,6 +169,21 @@ func serveMailbox(ctx context.Context, holder *configHolder, root string, submis
 		}
 		tick.Reset(caps.nextWait(pollInterval(cfg)))
 
+		// A project that has come off the machine's list claims nothing more. Its loop is kept
+		// alive by the runs already up and by nothing else, and the mailbox under it is left
+		// exactly as it stands: not listed, not renamed, not stamped with a claim that will never
+		// run. Below the wait being re-armed on purpose - a loop that stops arming its own timer
+		// cannot be woken by it, so a project put back on the list would sit unfed - and above
+		// every read of the queue, which is what this is saying no to. A walk already halfway
+		// through asks the same question of itself before each ticket it claims - a different moment,
+		// and not a spare of this reading: see the note beside that one, below. What this reading
+		// owns alone is everything before the walk: the queue never listed, the gates never asked for
+		// room, the daemon never asked what is up - see
+		// TestARemovedProjectAsksForNoCountOnTheTicksItStillWakesFor.
+		if holder.claimsStopped() {
+			continue
+		}
+
 		// max is live the same way: the limits in force are the ones this snapshot
 		// carries, whether they arrived with a reload or with the process.
 		gates.applyLimits(cfg)
@@ -331,6 +346,23 @@ func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGa
 	// waitLog is its own.
 	noRoom := map[string]bool{}
 	for _, path := range eligibleTasks(root, cfg.Mailbox.TaskExt, cfg.Mailbox.Poll) {
+		// This walk's project came off the machine's list between the tick starting and this
+		// ticket. Asked first, above the two branches that move a ticket out of active for reasons
+		// of its own: the promise a pending removal makes is that the mailbox is left exactly as it
+		// stands, and a walk that renamed one of a removed project's tickets on its way past would
+		// break it even though it claimed nothing. This ticket, and every one behind it, stays
+		// exactly where it is.
+		//
+		// The tick's own reading above it does not stand in for this one. That reading was made
+		// before this walk started; the removal lands while the walk is halfway through it, which is
+		// the moment only this check covers, and taking it out leaves
+		// TestARemovedProjectMidWalkLeavesEvenTheTicketsTheWalkWouldHaveMoved failing with the ticket
+		// behind the claim carried out of active and into blocked by a walk that claimed nothing.
+		// Neither reading is the other's spare.
+		if rec.claimsStopped() {
+			return
+		}
+
 		agent, ok := taskAgent(cfg, path)
 		if !ok {
 			// Nothing watches the blocked directory, so this waits for a person

@@ -94,6 +94,24 @@ func newProjectDir(t *testing.T, root, name string) string {
 	return dir
 }
 
+// writeProjectConfigFile makes a directory a project this machine can serve, in the cheapest
+// way there is: a config.yaml that says nothing at all. The list tests that call it are about
+// the order of paths and about the mark on the ones that will not serve, and a directory with no
+// config in it is the second of those, not the first - so a project that is only being counted is
+// given the file that makes it one.
+func writeProjectConfigFile(t *testing.T, dir string) string {
+	t.Helper()
+
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	path := filepath.Join(dir, projectConfigName)
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	return path
+}
+
 // A project added to a machine that lists nothing: the path goes into the machine's
 // config as an absolute path, its three mailbox directories are made under it, and a
 // second add appends rather than replaces.
@@ -690,6 +708,9 @@ func TestProjectListPrintsWhatTheFileHolds(t *testing.T) {
 	first := newProjectDir(t, root, "first")
 	third := newProjectDir(t, root, "third")
 	for _, dir := range []string{second, first, third} {
+		writeProjectConfigFile(t, dir)
+	}
+	for _, dir := range []string{second, first, third} {
 		if _, err := addProject(dir); err != nil {
 			t.Fatalf("addProject(%s): %v", dir, err)
 		}
@@ -722,6 +743,9 @@ func TestProjectListPrintsWhatTheFileHolds(t *testing.T) {
 // The list a person wrote by hand, in the order they wrote it, is what prints.
 func TestProjectListPrintsAHandwrittenListAsItStands(t *testing.T) {
 	root := t.TempDir()
+	for _, name := range []string{"alpha", "beta"} {
+		writeProjectConfigFile(t, filepath.Join(root, name))
+	}
 	projectTestMachine(t, fmt.Sprintf(`server:
   projects:
     - %[1]s/alpha

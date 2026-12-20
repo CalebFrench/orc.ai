@@ -470,6 +470,16 @@ type addProjectResult struct {
 	// had to make, and, if the project's config refused to be read, why the defaults
 	// stood in for what it would have named.
 	Mailbox mailboxSetup
+
+	// Unservable is every project on the list now - this one and the others - that this
+	// machine cannot serve, each with the fault that says why, in the order the list holds
+	// them. The added project being among them is the news whoever typed `add` needs; the others
+	// are the same faults the running server warns about at every reload, said again to the one
+	// person standing at the machine. Being listed is not the same as being watched, and this is
+	// the command's way of saying which is which. There is no half-said field beside it: everything
+	// this command can fail at comes before the file is written, and nothing that comes after the
+	// write is allowed to talk it out of an add it has already done.
+	Unservable []projectFault
 }
 
 // addProject puts dir in the machine's list of watched projects: the path made absolute
@@ -512,7 +522,8 @@ func addProject(arg string) (addProjectResult, error) {
 	// is refused here, before anything is written for a project that will not be
 	// listed. setProjects writes nothing; save is the one and only write of a command
 	// that came for one key of the machine's config.
-	if err := machine.setProjects(append(current, dir)); err != nil {
+	list := append(current, dir)
+	if err := machine.setProjects(list); err != nil {
 		return addProjectResult{}, err
 	}
 
@@ -530,7 +541,48 @@ func addProject(arg string) (addProjectResult, error) {
 	if err := machine.save(); err != nil {
 		return addProjectResult{}, err
 	}
-	return addProjectResult{Added: dir, Mailbox: mailbox}, nil
+
+	// And the list re-walked now that this project is on it. A project is added to a machine,
+	// not to itself: the two faults that are about the set - a directory name another project
+	// has, an agent or log directory another project holds - can be answered only once the new
+	// entry is part of the list, and the person who just typed `add` is the one to be told.
+	// Every other project on the list is walked with it, so a machine that has been quietly
+	// holding a project it cannot serve says so again rather than keeping it to itself.
+	//
+	// The list walked is the one this command wrote, not the file read back out of, which is what
+	// leaves nothing after the save able to answer with an error. `add` was asked to list a directory;
+	// it has listed it; a report it cannot finish is a sentence to be said, and a failure returned here
+	// would send a person to add a project that is already on the list. They are the same list either
+	// way - `machine.projects` reads the tree `setProjects` reshaped a moment ago and never goes near
+	// the file - so all this changes is what can come back from it.
+	res := addProjectResult{Added: dir, Mailbox: mailbox}
+	for _, r := range readListedProjects(machine.path, list) {
+		if r.fault == nil {
+			continue
+		}
+		// The entry this command added, faulted by its own file, is not said from here. The two
+		// questions this walk asks are about the set, and the added directory is now part of it; a
+		// fault of its own config is not one of them, and ensureProjectMailbox above has just read
+		// that file to find the project's mailbox, falling back to the default directories and
+		// saying the refusal itself when there is a file that will not load. The entry most likely to
+		// carry such a fault is this one, because `add` makes a project's three mailbox directories and
+		// writes no config.yaml at all - so warning here would tell a person to mend a file this
+		// command knows they have not written yet. `project list`, `status` and the server say it
+		// once there is a file to say it about.
+		//
+		// `!r.setLevel` is the half that keeps this from swallowing the news the walk is here for.
+		// A name another listed project already has is decided before this entry's file is opened,
+		// so such a reading arrives with no config in hand and a directory holding none, and reads
+		// like the case above but for the field that says where the fault came from. It is the fault
+		// of the set, and the set is what this re-walk exists to report: adding a second `beta`
+		// beside a `beta` that is already listed is exactly the mistake the person typing `add` is
+		// making, and `project list` marks it a moment later.
+		if sameProject(r.entry, dir) && !r.setLevel && r.cfg == nil && holdsNoProjectConfig(r.entry) {
+			continue
+		}
+		res.Unservable = append(res.Unservable, projectFault{Project: r.entry, Err: r.fault})
+	}
+	return res, nil
 }
 
 // removeProject drops dir from the machine's list and answers the entry it dropped,

@@ -1,8 +1,12 @@
 // This file is the `project` subcommand: the three verbs that edit the list of
 // projects a server watches - add one, drop one, print the list - and the usage that
 // says what each of them does to the machine's config. All three work on that one file
-// and nothing else: no mailbox is read, no ticket moves, no container is started and no
-// server is asked. See project.go for the list itself.
+// for their answer: no ticket moves, no container is started and no server is asked.
+// Reading the list is not only reading the file, since a project can be listed and not
+// served: `list` and `add` read every listed project's own config to say which of them
+// this machine cannot serve, and mark those lines. Nothing outside the machine's config
+// is written, and what a fault says is never written into that file. See project.go for
+// the list itself and project_faults.go for what makes a project unservable.
 package main
 
 import (
@@ -35,6 +39,12 @@ add        make <path> absolute, and refuse it if it is not a directory or if it
            ./tickets/complete when it names none - and the path is appended to the list.
            The path is printed, and each directory that had to be made.
 
+           The list is then read again, every project of it, and every one this machine
+           cannot serve is warned about on stderr - the project just added if it is one, and
+           any other that has been listed and unservable all along. Listed and watched are
+           two different things, and the exit code stays 0 either way: this command lists,
+           and it did.
+
 remove     drop <path> from the list and print the one it dropped. Nothing else: the
            mailbox, its tickets, its worktrees, its branches and its logs stay exactly
            as they are. A path that is no longer watched is not a path that is being
@@ -46,6 +56,14 @@ remove     drop <path> from the list and print the one it dropped. Nothing else:
 
 list       print the paths the file holds, one per line, in the order the file lists
            them. A file that lists none says so.
+
+           A project this machine cannot serve is printed with ! in front of its path and the
+           fault beside it: its own config will not read, another listed project has its
+           directory name, or two projects name one docker.agentDir or one agent.logDir. The
+           file holds the plain path in every case - a fault is about the machine's whole
+           list, not about a line somebody wrote - so the mark is put on the read, not on the
+           file. A shell loop leaves the marked lines out by skipping the lines that start
+           with a !.
 
 The rewrite changes one key of that file. Every other setting, every comment and the
 order of the keys are left exactly as they were written, and so are the file's opening
@@ -160,6 +178,14 @@ func projectAddCommand(args []string) int {
 		fmt.Fprintf(os.Stderr, "orc.ai project add: %s: %v: using the default mailbox directories\n",
 			res.Added, res.Mailbox.ConfigProblem)
 	}
+	// And the fault saying that the project this command just listed is not going to be
+	// watched - or that something already on the list is not watched either, which is what
+	// walking the whole list for the two faults that are about the set turns up. Listed and
+	// watched are two different things and the one nobody wants to find out later; the exit
+	// code stays 0, because the list is what this command was asked to do and it did it.
+	for _, f := range res.Unservable {
+		fmt.Fprintf(os.Stderr, "orc.ai project add: warning: %v\n", f)
+	}
 
 	fmt.Fprintf(os.Stdout, "orc.ai project add: watching %s\n", res.Added)
 	for _, dir := range res.Mailbox.Created {
@@ -204,8 +230,21 @@ func projectListCommand(args []string) int {
 // the silence of a command that broke, which is what `status` does with an empty mailbox
 // too - so a script reading this output has to expect that one line, which is not a path.
 // It goes to stdout with the paths, because it is the answer and not a complaint.
+//
+// A project this machine cannot serve carries `!` in front of its path and the fault beside
+// it. The file holds the plain path either way - the fault is a fact about the machine's whole
+// list, not about the line somebody wrote - so the mark is put back on every read, which is the
+// only way this command can answer "is the server watching X" with better than a path.
 func listProjectsTo(w, errW io.Writer) int {
-	paths, err := listedProjects()
+	// The file is opened once, and the path it opened is the path every project below is read
+	// against: the machine a person is asking about is this one, and a listing that read the
+	// paths out of one file and each project's config over another could answer two questions.
+	machine, err := openMachineConfig()
+	if err != nil {
+		fmt.Fprintf(errW, "orc.ai project list: %v\n", err)
+		return 1
+	}
+	paths, err := machine.projects()
 	if err != nil {
 		fmt.Fprintf(errW, "orc.ai project list: %v\n", err)
 		return 1
@@ -217,8 +256,8 @@ func listProjectsTo(w, errW io.Writer) int {
 		fmt.Fprintln(w, "no projects are listed: orc.ai project add <path> watches one")
 		return 0
 	}
-	for _, path := range paths {
-		fmt.Fprintln(w, path)
+	for _, r := range readListedProjects(machine.path, paths) {
+		fmt.Fprintln(w, projectListLine(r.entry, r.fault))
 	}
 	return 0
 }

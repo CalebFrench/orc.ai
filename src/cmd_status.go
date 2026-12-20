@@ -3,8 +3,17 @@
 // It answers "what is going on" from the two places the answer lives - the
 // three mailbox directories and the daemon's containers labelled
 // managed-by=orc-ai - and it reads both without touching either: no ticket
-// moves, no history entry is written, no container is started and the MCP
-// server is never asked, so the answer is the same with the server down.
+// moves, no history entry is written, no container is started and nothing of the
+// mailbox is asked of the MCP server, so the answer is the same with the server
+// down.
+//
+// There is one exception, and it is one question put to the running server over the loopback port
+// the machine's config names: whether solo is on, and which project. It is the exception because
+// it is the only part of the answer in no file - solo is a process's memory - and it is asked once
+// per report, for the one line that says whether to wait behind another project's queue or work
+// this one. Nothing else here depends on it: a server that does not answer leaves the report
+// exactly as it read before solo existed, the one line missing, which is the same line missing
+// when there is no solo.
 package main
 
 import (
@@ -72,6 +81,12 @@ managed-by=orc-ai are the whole input.
 The per-project view is the point of -all, so a project whose config will not read is
 reported with the reason rather than left out: a machine whose list holds a directory
 that moved is the case that needs saying.
+
+When a running server has solo on, the report says it in one line - which project is claimed
+from alone, and whether it is the one being reported - because a queue that is not moving has
+one more reason it might not be moving, and that reason lives in the server and in no file. With
+solo off, or with no server answering, the line is not printed and the report is the one it
+always was.
 
 Exit codes:
   0  the buckets were printed; an empty mailbox, and a -all with no project to
@@ -230,6 +245,29 @@ func isStatusBucket(word string) bool { return slices.Contains(statusBucketNames
 // statusOne is the report of one project, or of every project the machine's list holds
 // when -all said so.
 func statusOne(ctx context.Context, sel *project, bucket string, all bool, opts statusOptions, out io.Writer) (int, error) {
+	// The solo line goes above the blocks rather than under them: it is the reason a queue in
+	// this report may be sitting there with a container free, and a person reading the rows
+	// needs it before they draw the conclusion the rows invite. It is one line, it is printed
+	// only when solo is on, and it is asked once - the same question for every block of a -all,
+	// since which project the server claims from alone is one fact about the server.
+	//
+	// A -all does not say whose project the report is standing in, because every project in it
+	// is named on its own block; one project's report says whether it is *this* one being
+	// claimed from, which is the half that changes what the reader does next.
+	// The two spellings of the question are asked apart because they are two questions: a -all
+	// reports a machine and names no project as the one being stood in, and one project's report
+	// has to say whether this queue is behind the solo or is the solo. Asking both and keeping one
+	// would be two requests to the same port for the one line.
+	line := ""
+	if all {
+		line = soloReportLine(sel.cfg.Server.Port)
+	} else {
+		line = soloReportFor(sel.cfg.Server.Port, sel.dir)
+	}
+	if line != "" {
+		fmt.Fprintln(out, line)
+	}
+
 	if !all {
 		return statusReport(ctx, sel.cfg, bucket, opts, out)
 	}

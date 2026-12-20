@@ -601,7 +601,7 @@ func TestQueuedTaskStaysBareUntilItsSlot(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil, nil)
 
 	// The first takes the slot and is claimed at that moment: the run id and
 	// the .wip name appear together, when the run is about to start.
@@ -679,7 +679,7 @@ func TestShutdownLeavesAQueuedTaskBare(t *testing.T) {
 	queuedTask(t, active, first, "coder")
 
 	ctx, cancel := context.WithCancel(context.Background())
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil, nil)
 
 	eventually(t, 10*time.Second, "the first task to be claimed", func() bool {
 		return len(wipOf(active, first)) == 1
@@ -736,7 +736,7 @@ func TestQueuedTaskRunsAsTheAgentItNamesWhenTheSlotFrees(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil, nil)
 
 	eventually(t, 10*time.Second, "the first task to be claimed", func() bool {
 		return len(wipOf(active, first)) == 1
@@ -802,7 +802,7 @@ func TestDifferentAgentsRunSideBySide(t *testing.T) {
 	queuedTask(t, active, reviewT, "review")
 
 	ctx, cancel := context.WithCancel(context.Background())
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil, nil)
 
 	// Both run at once: different agents share no limit, so two run names sit
 	// in the active directory together.
@@ -854,7 +854,7 @@ func TestRefusedTaskGoesToBlockedUnderItsBareName(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil, nil)
 
 	back := filepath.Join(blocked, id+".md")
 	eventually(t, 5*time.Second, "the refused task to come back to blocked", func() bool {
@@ -900,7 +900,7 @@ func TestQueuedTasksStartInPriorityOrder(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil, nil)
 
 	eventually(t, 10*time.Second, "the holder to be claimed", func() bool {
 		return len(wipOf(active, holder)) == 1
@@ -985,6 +985,12 @@ func TestQueuedTasksStartInPriorityOrder(t *testing.T) {
 // name. A missing, zero or negative priority settles to 5 where the file is
 // read, and a frontmatter that will not parse is out of the ordering rather
 // than sorted in at a default.
+//
+// The ordering is half of what the walk answers, so the subtests that are about
+// what it passed over say what comes back with it: a file inside the save grace
+// counted as a ticket arriving, an unparseable one named as one nothing can
+// read. Those two are the difference between a queue that is drained and a
+// queue that is waiting or broken, which is what a solo's ending turns on.
 func TestEligibleTasksOrdersByPriorityThenArrival(t *testing.T) {
 	poll := 10 * time.Millisecond
 
@@ -1009,7 +1015,7 @@ func TestEligibleTasksOrdersByPriorityThenArrival(t *testing.T) {
 		write(t, root, "middle-p1.md", "priority: 1\n", mod.Add(-2*time.Second))
 		write(t, root, "newest-p3.md", "priority: 3\n", mod.Add(-1*time.Second))
 
-		got := eligibleTasks(root, mdExt, poll)
+		got, _ := eligibleTasks(root, mdExt, poll)
 		want := []string{"middle-p1.md", "newest-p3.md", "oldest-p5.md"}
 		for i := range want {
 			if got[i] != filepath.Join(root, want[i]) {
@@ -1025,7 +1031,7 @@ func TestEligibleTasksOrdersByPriorityThenArrival(t *testing.T) {
 		write(t, root, "a-tie.md", "priority: 5\n", mod.Add(-2*time.Second)) // same mtime: name decides
 		write(t, root, "c-tie.md", "priority: 5\n", mod.Add(-1*time.Second))
 
-		got := eligibleTasks(root, mdExt, poll)
+		got, _ := eligibleTasks(root, mdExt, poll)
 		want := []string{"a-tie.md", "b-tie.md", "c-tie.md"}
 		for i := range want {
 			if got[i] != filepath.Join(root, want[i]) {
@@ -1042,7 +1048,7 @@ func TestEligibleTasksOrdersByPriorityThenArrival(t *testing.T) {
 		write(t, root, "zero-prio.md", "priority: 0\n", mod.Add(-1*time.Second))
 		write(t, root, "negative-prio.md", "priority: -2\n", mod) // all three at 5: oldest mtime first
 
-		got := eligibleTasks(root, mdExt, poll)
+		got, _ := eligibleTasks(root, mdExt, poll)
 		want := []string{"oldest-p1.md", "no-prio.md", "zero-prio.md", "negative-prio.md"}
 		for i := range want {
 			if got[i] != filepath.Join(root, want[i]) {
@@ -1065,12 +1071,40 @@ func TestEligibleTasksOrdersByPriorityThenArrival(t *testing.T) {
 		}
 		write(t, root, "fine-p5.md", "priority: 5\n", mod.Add(-1*time.Second))
 
-		got := eligibleTasks(root, mdExt, poll)
+		got, passed := eligibleTasks(root, mdExt, poll)
 		if len(got) != 1 || got[0] != filepath.Join(root, "fine-p5.md") {
 			t.Fatalf("eligibleTasks = %v, want just fine-p5.md", got)
 		}
 		if _, err := os.Stat(filepath.Join(root, "bad-one.md")); err != nil {
 			t.Fatalf("the untrusted file should be left untouched: %v", err)
+		}
+		// Named, not left out in silence: a queue holding this file is not a queue holding
+		// nothing, and whoever is deciding whether to wait for it has to be able to say which
+		// of the two it is looking at.
+		if len(passed.unreadable) != 1 || passed.unreadable[0] != filepath.Join(root, "bad-one.md") {
+			t.Errorf("unreadable = %v, want bad-one.md named", passed.unreadable)
+		}
+		if passed.young != 0 {
+			t.Errorf("young = %d, want none: both files here have waited out their intervals", passed.young)
+		}
+	})
+
+	t.Run("a save still landing is counted as arriving", func(t *testing.T) {
+		root := t.TempDir()
+		mod := time.Now().Add(-10 * time.Second)
+		write(t, root, "settled.md", "priority: 5\n", mod)
+		write(t, root, "landing.md", "priority: 1\n", time.Now()) // inside the two intervals
+
+		got, passed := eligibleTasks(root, mdExt, poll)
+		if len(got) != 1 || got[0] != filepath.Join(root, "settled.md") {
+			t.Fatalf("eligibleTasks = %v, want just settled.md", got)
+		}
+		if passed.young != 1 {
+			t.Errorf("young = %d, want the one file still inside the save grace", passed.young)
+		}
+		if len(passed.unreadable) != 0 {
+			t.Errorf("unreadable = %v, want none: a file the walk did not read is not a file it cannot read",
+				passed.unreadable)
 		}
 	})
 }
@@ -1110,8 +1144,17 @@ func depTicket(t *testing.T, dir, id string, deps ...string) string {
 // pattern needs to stay a string rather than a YAML alias.
 func queuedTaskDeps(t *testing.T, active, id, agent string, deps []string, mod time.Time) string {
 	t.Helper()
+	return queuedTaskDepsPrio(t, active, id, agent, 5, deps, mod)
+}
+
+// queuedTaskDepsPrio is queuedTaskDeps with the priority the walk orders by. A test that needs a
+// dependent met before the dependency it waits on - which is the order a queue of tickets arrives
+// in as often as not, since nothing sorts a queue by its graph - says so with a number here rather
+// than with names that happen to sort right.
+func queuedTaskDepsPrio(t *testing.T, active, id, agent string, prio int, deps []string, mod time.Time) string {
+	t.Helper()
 	path := filepath.Join(active, id+".md")
-	body := "---\nid: " + id + "\nagent: " + agent + "\npriority: 5\n"
+	body := "---\nid: " + id + "\nagent: " + agent + "\npriority: " + strconv.Itoa(prio) + "\n"
 	if len(deps) > 0 {
 		body += "depends-on:\n"
 		for _, d := range deps {
@@ -1275,7 +1318,7 @@ func TestDependsOnHeldUntilEveryDependencyIsComplete(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil, nil)
 
 	assertBare := func(what string) {
 		t.Helper()
@@ -1373,7 +1416,7 @@ func TestDependsOnMetIsClaimed(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil, nil)
 
 	eventually(t, 10*time.Second, "the waiter to be claimed", func() bool {
 		return len(wipOf(active, waiter)) == 1
@@ -1407,7 +1450,7 @@ func TestDependsOnNothingMatchedIsClaimed(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil, nil)
 
 	eventually(t, 10*time.Second, "the task to be claimed despite its unwritten dependency", func() bool {
 		return len(wipOf(active, waiter)) == 1
@@ -1445,7 +1488,7 @@ func TestDependsOnPatternHeldForEveryMatch(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil, nil)
 
 	// Both matches unmet: held.
 	time.Sleep(250 * time.Millisecond)
@@ -1492,7 +1535,7 @@ func TestDependsOnSelfIsRefusedInMailbox(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil, nil)
 
 	back := filepath.Join(blocked, self+".md")
 	eventually(t, 5*time.Second, "the self-dependent task to be refused to blocked", func() bool {
@@ -1525,7 +1568,7 @@ func TestDependsOnCycleIsRefusedInMailbox(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil)
+	go serveMailbox(ctx, holderOf(cfg), active, newSubmissions(), nil, nil)
 
 	for _, id := range []string{a, b, c} {
 		eventually(t, 5*time.Second, id+" to be refused to blocked", func() bool {
@@ -1541,4 +1584,145 @@ func TestDependsOnCycleIsRefusedInMailbox(t *testing.T) {
 			t.Errorf("nothing ran for %s, so its history = %d entries, want none", id, len(h))
 		}
 	}
+}
+
+// walkLook runs one walk over a queue and answers what it came back with: the result that ended it,
+// and the look it took at the queue on the way.
+//
+// Straight off nextTick rather than off a running poll, because what a walk knows about a queue of
+// dependencies is the walk's own business, and a poll would add a machine, a clock and a goroutine
+// to a question about two bits. slotsFree is the gate's answer for the one coder slot: false is a
+// run in flight that nobody in this test started, which is what a dependency waiting on a slot looks
+// like from the queue.
+func walkLook(t *testing.T, cfg *OrcAiConfig, slotsFree bool) (claimResult, scanLook) {
+	t.Helper()
+
+	captureLog(t) // the walk logs every wait it notes, and this test is about what it concluded
+	gates := newAgentGateSet(cfg)
+	if !slotsFree {
+		release, ok := gates.claim("coder")
+		if !ok || release == nil {
+			t.Fatalf("the coder gate would not lend its slot, and a queue with a free slot is not the one this test wants")
+		}
+		t.Cleanup(release)
+	}
+	got, seen := nextTick(context.Background(), cfg, cfg.Mailbox.Active, gates, newSubmissions(),
+		newWaitLog(), newCapacity(), newPlanFailures(), nil)
+	return got, seen
+}
+
+// TestAWalkNamesTheEndOfAChainAndNotWhatHangsOffIt is the look a walk takes at a queue of
+// dependencies that started nothing, in the three shapes that matter to the rotation.
+//
+// A ticket waiting on a dependency used to be called stuck or waiting off where that dependency's
+// file sat, and a chain is the shape that reading gets wrong: a bare ticket in the queue is not the
+// same thing as a ticket in the queue that can start, and everything hanging off the one that cannot
+// is stuck exactly as deeply. Since the solo ends on this look and every other project on the machine
+// waits behind it, "exactly as deeply" is the difference between a queue pronounced drained and a
+// queue held open forever.
+func TestAWalkNamesTheEndOfAChainAndNotWhatHangsOffIt(t *testing.T) {
+	coder := map[string]AgentSpec{"coder": {Provider: "p", Model: "m", Max: 1}}
+	old := time.Now().Add(-time.Hour)
+
+	// A chain whose end a person parked in blocked/, met from the wrong end: the ticket at the
+	// front of it has the higher priority, so the walk comes to it first, and what it names is the
+	// ticket waiting on the parked file. Naming the other would send a person to look at a ticket
+	// whose own frontmatter is fine.
+	t.Run("a chain that ends in blocked", func(t *testing.T) {
+		cfg, active, blocked := queuedCfg(t, coder)
+		depTicket(t, blocked, "alpha-dep")
+		queuedTaskDeps(t, active, "alpha-mid", "coder", []string{"alpha-dep"}, old)
+		queuedTaskDepsPrio(t, active, "alpha-waiting", "coder", 1, []string{"alpha-mid"}, old)
+
+		got, seen := walkLook(t, cfg, true)
+		if got != claimLookOn {
+			t.Errorf("the walk = %v, want a look that reached the end of the queue", got)
+		}
+		if seen.waiting {
+			t.Error("a chain whose end is parked in blocked/ is not work this project will yet start")
+		}
+		if !strings.Contains(seen.stuck, "alpha-mid.md") {
+			t.Errorf("the walk named %q, want the end of the chain: the ticket waiting on the parked file", seen.stuck)
+		}
+		if strings.Contains(seen.stuck, "alpha-waiting") {
+			t.Errorf("the walk named a ticket three links up the chain: %q", seen.stuck)
+		}
+		if !strings.Contains(seen.stuck, "alpha-dep") {
+			t.Errorf("the walk did not say which dependency the ticket it named is waiting on: %q", seen.stuck)
+		}
+	})
+
+	// The same chain whose end is a file nothing can read. That file is in the queue, which is the
+	// other place a dependency looked fine from; it is reported as itself, in the words that say
+	// what is wrong with it, before the walk that finds its dependent is ever reached.
+	t.Run("a chain that ends in frontmatter nothing can read", func(t *testing.T) {
+		cfg, active, _ := queuedCfg(t, coder)
+		broken := filepath.Join(active, "dep-broken.md")
+		if err := os.WriteFile(broken, []byte("---\nid: [broken\n"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", broken, err)
+		}
+		if err := os.Chtimes(broken, old, old); err != nil {
+			t.Fatalf("chtimes %s: %v", broken, err)
+		}
+		queuedTaskDeps(t, active, "alpha-broken", "coder", []string{"dep-broken"}, old)
+
+		got, seen := walkLook(t, cfg, true)
+		if got != claimLookOn {
+			t.Errorf("the walk = %v, want a look that reached the end of the queue", got)
+		}
+		if seen.waiting {
+			t.Error("a chain whose end nothing can read is not work this project will yet start")
+		}
+		if !strings.Contains(seen.stuck, "dep-broken.md") || !strings.Contains(seen.stuck, "frontmatter nothing can read") {
+			t.Errorf("the walk named %q, want the unreadable file at the end of the chain and what is wrong with it", seen.stuck)
+		}
+		if strings.Contains(seen.stuck, "alpha-broken") {
+			t.Errorf("the walk named the dependent of an unreadable ticket as though it were the fault: %q", seen.stuck)
+		}
+	})
+
+	// A dependency this very walk sent to blocked/, because the agent its header names is not in the
+	// config. Nothing watches blocked/, so the ticket waiting on it is stuck from this tick rather
+	// than from the one after somebody notices - and it is stuck whichever end of the two the walk
+	// came at first, since the answer is settled over everything the walk saw rather than read off
+	// where each file sat when its own ticket was reached.
+	t.Run("a chain that ends in a ticket the walk itself refused", func(t *testing.T) {
+		cfg, active, blocked := queuedCfg(t, coder)
+		queuedTaskDepsPrio(t, active, "alpha-waiting", "coder", 1, []string{"alpha-noagent"}, old)
+		queuedTaskPrio(t, active, "alpha-noagent", "ghost", 5, old)
+
+		got, seen := walkLook(t, cfg, true)
+		if got != claimLookOn {
+			t.Errorf("the walk = %v, want a look that reached the end of the queue", got)
+		}
+		if _, err := os.Stat(filepath.Join(blocked, "alpha-noagent.md")); err != nil {
+			t.Errorf("the ticket naming an agent nobody configured = %v, want it back under blocked", err)
+		}
+		if seen.waiting {
+			t.Error("a ticket waiting on one the walk gave up on is not work this project will yet start")
+		}
+		if !strings.Contains(seen.stuck, "alpha-noagent") {
+			t.Errorf("the walk named %q, and never said which dependency it is stuck on", seen.stuck)
+		}
+	})
+
+	// And the shape that is not stuck at all: a chain whose end is a bare ticket that will start the
+	// moment its agent's slot comes free. Everything behind it is waiting, and a rotation that read
+	// this as drained would end a solo, and a claim on it, over a queue with work going in it.
+	t.Run("a chain whose end only waits on a slot", func(t *testing.T) {
+		cfg, active, _ := queuedCfg(t, coder)
+		queuedTaskDepsPrio(t, active, "alpha-mid", "coder", 1, nil, old)
+		queuedTaskDeps(t, active, "alpha-waiting", "coder", []string{"alpha-mid"}, old)
+
+		got, seen := walkLook(t, cfg, false)
+		if got != claimLookOn {
+			t.Errorf("the walk = %v, want a look that reached the end of the queue", got)
+		}
+		if !seen.waiting {
+			t.Error("a queue whose ticket will run as soon as a slot frees is a queue still working")
+		}
+		if seen.stuck != "" {
+			t.Errorf("the walk called %q stuck, and every dependency of it will yet be finished", seen.stuck)
+		}
+	})
 }

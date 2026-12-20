@@ -24,12 +24,22 @@ import (
 // choose from. The same reasoning makes POST /reload reload the list rather than one file; it
 // rides this listener for the address, and so checks for loopback itself rather than relying
 // on where the server happens to be bound.
+//
+// So do the two solo endpoints, for the same two reasons: solo is decided across a server's
+// projects rather than inside one config, and `orc.ai project solo` is a command run in a shell
+// with no way to reach a process except through the one port that process is already listening
+// on. They are mounted only for a server side that has projects to choose between - a listener
+// pointed at a single config holder has no solo to set, and says 404 rather than pretending.
 func newMCPServer(s serverSide, submissions *submissions) *http.Server {
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		return newAgentServer(s.configForRun, r.Header.Get(runHeader), submissions)
 	}, nil))
 	mux.HandleFunc("POST /reload", reloadHandler(s))
+	if sw, ok := s.(soloSwitch); ok {
+		mux.HandleFunc("POST /solo", soloHandler(sw))
+		mux.HandleFunc("GET /solo", soloStateHandler(sw))
+	}
 
 	return &http.Server{Addr: fmt.Sprintf(":%d", s.current().Server.Port), Handler: mux}
 }

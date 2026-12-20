@@ -139,11 +139,20 @@ func writeServedProjectFile(t *testing.T, dir, model string) {
 
 // stubMailboxLoop replaces the poll every project's loop runs and puts it back when the test
 // ends. The replacement is what a test counts, blocks or panics.
+//
+// The seam carries each project's place in the server's rotation, and this drops it: what these
+// replacements check is which queue was polled, with whose tracker, and whether the loop can be
+// stopped - none of which a cursor is part of. A stub that claims nothing moves the rotation
+// nowhere, so an unused turn stays unused. A test that wants the rotation itself does not go
+// through this seam at all: rotation_test.go drives claimTurn directly.
 func stubMailboxLoop(t *testing.T, poll func(ctx context.Context, holder *configHolder, root string, submissions *submissions, runs *runMap)) {
 	t.Helper()
 
 	previous := runMailboxLoop
-	runMailboxLoop = poll
+	runMailboxLoop = func(ctx context.Context, holder *configHolder, root string,
+		submissions *submissions, runs *runMap, turn *projectTurn) {
+		poll(ctx, holder, root, submissions, runs)
+	}
 	t.Cleanup(func() { runMailboxLoop = previous })
 }
 

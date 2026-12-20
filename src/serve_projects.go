@@ -18,10 +18,16 @@ package main
 // machine's cap, counted from the containers. `agents.<name>.max` is still enforced from that
 // agent's containers machine-wide as well - `capacity.reserve` refuses a claim at the count, and
 // a container carries no label saying which project started it - so two projects each saying
-// `coder: 2` get two coder containers between them, not two each. Splitting that number per
-// project, and saying which project takes the next free slot, is the ticket after this one; until
-// it lands, what the per-project gates do is keep one project's queue from being the reason
-// another project's agent cannot start.
+// `coder: 2` get two coder containers between them, not two each.
+//
+// What the gates leave open is who takes the next free slot, and that is decided here rather
+// than left to which loop happens to be awake: the server holds a rotation cursor over the
+// projects it watches, so the pick moves to the project behind the one that claimed, a queue
+// with nothing claimable in it is passed without spending a turn, and a claim that failed moves
+// nothing. One project named with `orc.ai project solo` is claimed from alone until its queue has
+// nothing left that a scan of it could start from - empty, or holding only what no tick will ever
+// start, which is why the ending comes from the walk over the queue rather than from its names.
+// Both are this process's memory - rotation.go is the rule and the reason.
 //
 // The working directory is not one of these projects. It used to be the project a server ran,
 // and it is still what a command without `-C` reads; for a server it is only where a person
@@ -101,6 +107,13 @@ type servedProject struct {
 	// next server, not a loop that is halfway through a claim.
 	root string
 
+	// turn is this project's standing in the server's rotation: the same cursor for every
+	// project, and this project's place in it. Taken at the watch beside poll, for the same
+	// reason - one loop reads it, and it is the loop's for as long as it runs. A project is
+	// put in the rotation here rather than at its load, because a project in the rotation with
+	// no loop holds a first pick that nobody is there to take.
+	turn *projectTurn
+
 	// poll is this project's mailbox poll, read off the package's seam at the watch and kept.
 	// Kept, not read again each tick: the seam is where a test puts a queue that blocks or
 	// panics, and a test replaces it without any way to reach the loops already running, so a
@@ -138,8 +151,9 @@ func (p *servedProject) claimsNothing() bool {
 	return p.holder == nil || p.holder.claimsStopped()
 }
 
-// projectServer is one server's side of the machine's list: the projects it holds, the loops
-// it has started, and the run ids those loops have claimed.
+// projectServer is one server's side of the machine's list: the projects it holds, the loops it
+// has started, the run ids those loops have claimed, and the rotation - and solo - that decides
+// which of them claims next.
 //
 // It is also what the MCP listener asks its two questions: which project a run belongs to,
 // and what a reload does. Both are answered from here because both are answers about the list
@@ -169,6 +183,11 @@ type projectServer struct {
 
 	// runs records which project each run id was claimed under.
 	runs *runMap
+
+	// turns is the rotation over the projects this server watches, and the solo it may be
+	// running: the answer to "which queue claims next", held by the one process that has to
+	// decide it. Nothing on disk holds either, and a restart starts the round over.
+	turns *claimTurn
 
 	// loops counts the mailbox loops that have been started and not returned, which is what
 	// lets stop report "no poll is running" rather than "I asked them to stop".
@@ -203,6 +222,7 @@ func newProjectServer(machineFile string, machine *configHolder, ctx context.Con
 		ctx:         ctx,
 		submissions: submissions,
 		runs:        newRunMap(),
+		turns:       newClaimTurn(),
 	}
 }
 
@@ -218,17 +238,7 @@ func (ps *projectServer) current() *OrcAiConfig { return ps.machine.current() }
 // mailbox are two sets of gates for one project, which doubles the runs its
 // agents.<name>.max allows and leaves the two of them guessing about each other's claims.
 func (ps *projectServer) listed() []string {
-	var out []string
-	seen := map[string]bool{}
-	for _, entry := range ps.machine.current().Server.Projects {
-		id := projectIdentity(entry)
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		out = append(out, entry)
-	}
-	return out
+	return onceEach(ps.machine.current().Server.Projects)
 }
 
 // load is the startup pass: every project on the list is read, has the two files its agents
@@ -293,6 +303,13 @@ func (ps *projectServer) watchProject(p *servedProject) {
 	}
 	p.watching = true
 	p.poll = runMailboxLoop
+	// The loop's place in the rotation, and the rotation's way of asking this queue whether it
+	// has anything to claim. The probe reads the project's live config rather than the one this
+	// watch logged, so a reload that moves mailbox.poll or the task extensions moves the answer
+	// with it - and it answers for a project whose loop is running, which is the only kind of
+	// project the rotation is allowed to hold.
+	p.turn = &projectTurn{server: ps.turns, dir: p.dir}
+	ps.turns.watch(p.dir, func() bool { return queueHasClaimable(p.holder.current(), p.root) })
 	ctx, stop := context.WithCancel(ps.ctx)
 	p.stop = stop
 	ps.loops.Add(1)
@@ -339,14 +356,20 @@ func (ps *projectServer) stop() {
 }
 
 // mailboxLoopFunc is one project's poll: one look at one queue, with the server's submissions
-// tracker and run map in hand.
+// tracker, its run map and this project's place in its rotation in hand.
 type mailboxLoopFunc = func(ctx context.Context, holder *configHolder, root string,
-	submissions *submissions, runs *runMap)
+	submissions *submissions, runs *runMap, turn *projectTurn)
 
 // runMailboxLoop is the poll every project's loop runs, reached through a variable so a test can
 // make a queue block, or panic, or say nothing at all. Nothing else assigns it, and a loop reads it
 // once, at the watch that starts it - see servedProject.poll for what reading it afresh every tick
 // would race with.
+//
+// It is serveMailbox itself, and not a closure over it: the seam's shape and the poll's are the
+// same now that every mailbox loop is one project's loop with a place in the rotation. What a
+// mailbox polled with no server behind it - a task command's, a mailbox test's - does without a
+// rotation is answered where it has always been answered, by the nil *projectTurn whose every
+// method says "go ahead, you are the only one here". See projectTurn.
 var runMailboxLoop mailboxLoopFunc = serveMailbox
 
 // loop is one project's mailbox poll, run so that nothing the poll itself does can reach the
@@ -467,7 +490,7 @@ func (ps *projectServer) pollProject(ctx context.Context, p *servedProject) (fau
 			fault = r
 		}
 	}()
-	p.poll(ctx, p.holder, p.root, ps.submissions, ps.runs)
+	p.poll(ctx, p.holder, p.root, ps.submissions, ps.runs, p.turn)
 	return nil
 }
 
@@ -716,6 +739,53 @@ func (ps *projectServer) add(p *servedProject) {
 	ps.projects = append(ps.projects, p)
 }
 
+// projectDirs is every project this server holds, in the order it took them on: the list a
+// `project solo` argument has to be a name from.
+func (ps *projectServer) projectDirs() []string {
+	serving := ps.serving()
+	out := make([]string, 0, len(serving))
+	for _, p := range serving {
+		out = append(out, p.dir)
+	}
+	return out
+}
+
+// The three solo calls a running server answers, and the reason they are here rather than in
+// claimTurn: a solo names one of this server's projects, and only this server knows which those
+// are. The rotation holds the state; deciding what a word names is the list's job.
+//
+// None of it touches a config file. Solo is this process's memory, so `orc.ai project solo` is
+// an instruction to a running server rather than an edit to a file - and so a server that is not
+// running cannot be told, which the command says rather than pretending to write it down.
+
+// soloOn names one of this server's projects to be claimed from alone, by the name a ticket
+// reference spells it or by a path. An unknown name is refused, listing what is on the list.
+//
+// A project on the list whose loop is not running is refused too, which is the difference between
+// the projects this server holds and the queues it is rotating. A solo ends when the named queue
+// says it has nothing left to claim, and a queue with no loop never says anything: every other
+// project would wait for new claims behind a mailbox nothing polls, with nothing on the machine to
+// end it. `claimTurn.nextIs` ends a solo it finds in that state - a project whose loop came down
+// after the solo was set is not something the command can know about - and the refusal here is the
+// same rule told to the person rather than found in the log.
+func (ps *projectServer) soloOn(word string) error {
+	dir, err := soloTarget(ps.projectDirs(), word)
+	if err != nil {
+		return err
+	}
+	if !ps.turns.watched(dir) {
+		return fmt.Errorf("project %s is on the list but is not being polled by this server, so a solo over it could never end: it ends when that project's queue has nothing left to claim, and a queue with no loop is never asked", dir)
+	}
+	ps.turns.soloOn(dir)
+	return nil
+}
+
+// soloOff ends solo, and says whether there was one to end.
+func (ps *projectServer) soloOff() bool { return ps.turns.soloOff() }
+
+// soloState is the solo: the directory of the project it names, and whether it is on.
+func (ps *projectServer) soloState() (string, bool) { return ps.turns.soloState() }
+
 // reload is what SIGHUP and POST /reload do on a server that serves a list: the machine's
 // config, then the list it holds, then every project's config over the machine's.
 //
@@ -886,6 +956,10 @@ func (ps *projectServer) pendingRemoval(p *servedProject) {
 	// ended - and which cannot tell, from a count that reads zero both when nothing was ever up and
 	// when the last of two has just gone, which of the two it is reporting.
 	p.removalHadRuns = up > 0
+	// Out of the rotation, and under the same lock that guards a watch starting: a queue nothing
+	// polls must not hold first pick, and its mailbox is left exactly as it stands, so it would look
+	// claimable for as long as this server ran. See claimTurn.unwatch.
+	ps.turns.unwatch(p.dir)
 	ps.mu.Unlock()
 
 	when := fmt.Sprintf("%d run(s) are up, so its mailbox loop ends when the last of them does", up)

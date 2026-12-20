@@ -52,13 +52,18 @@ Flags, after the command word:
   -C path              the project directory (default: the working directory)
   -config path         the machine's config file (default: ~/.config/orc.ai/config.yaml)
 
-serve, and project add, remove and list, are about the machine rather than about one
-project, so none of them takes -C and none of them cares what directory it was run in.
+serve, and project add, remove, list and solo, are about the machine rather than about
+one project, so none of them takes -C and none of them cares what directory it was run in.
 Which projects a server watches is server.projects in the machine's file, which serve
 names with -config. Each project on that list is read from its own directory, over the
 machine's, and one server watches them all on the one port; the directory serve was run in
 is read for nothing. project edits that same list, and takes no flag at all -
 the machine's file is the one at $XDG_CONFIG_HOME.
+
+project solo <name>, and project solo off, are about the server watching that list rather
+than about the file: one project's queue is claimed from alone until a scan of it can start
+nothing, and that is the server's memory - nothing is written, a restart ends it, and a server
+that is not running cannot be told. See "orc.ai project help" for what ends it.
 
 See "orc.ai task help" for the task commands, and "orc.ai project help" for the list of
 projects one server watches.

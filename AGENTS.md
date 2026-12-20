@@ -22,7 +22,7 @@ A name is the base name of the project's directory through every symlink, so two
 with one directory name cannot be told apart by name - the refusal says so, and `-C <dir>`
 is the way to pick one.
 
-`serve`, and `project add|remove|list`, are about the machine: none of them offers `-C`,
+`serve`, and `project add|remove|list|solo`, are about the machine: none of them offers `-C`,
 and none reads the working directory as a project. A server comes up on the built-in
 defaults plus the machine's file and reads no `./config.yaml` at all: the directory it was
 started in is where a person happened to stand, and a process that runs for days cannot take
@@ -44,8 +44,46 @@ mean. `agents.<name>.max` is enforced from that agent's containers machine-wide 
 the gates, because a container carries no label saying which project started it, so two projects
 that both say `coder: 2` get two coder containers between them rather than two each; and
 `agent.max` stays the machine's cap, likewise counted from the containers. Splitting
-`agents.<name>.max` per project, and saying which project takes the next free slot, is the ticket
-after this one.
+`agents.<name>.max` per project is the ticket after this one.
+
+Which project takes the next free slot is the server's rotation, and it is memory: one cursor over
+the queues it watches, pointing at the project that gets first pick, moved to the one behind by a
+project that claims a ticket. Two things are not turns: a queue with nothing claimable in it is not
+in the running at all, because asking an empty queue whether it is empty spends nothing, and an
+attempt that claimed nothing moves the cursor nowhere. A queue whose own tickets could not start -
+its agents full, a dependency unfinished, a plan that will not build - is set aside for the rest of
+the round, because one project's trouble is no reason for another to wait; a poll the machine itself
+refused, at `agent.max` or with containers it could not count, is not set aside, because that answer
+is the same for every queue and the pick should stay with whoever is holding it. A project that comes
+off the machine's list leaves the rotation when its claims stop, along with its loop: its mailbox is
+left exactly as it stands, so its queue looks claimable for ever to a rotation that will never ask it
+again, and a queue that looks claimable and is never asked is a first pick that never passes - the
+round cannot close over it, and every project still being polled waits behind a mailbox nobody reads.
+
+`orc.ai project solo <name>` puts one queue in front of the cursor: the others take no new claims
+while it runs, and it ends by itself, with a line in the log, when that project's own scan finds
+nothing left to start from. Two things answer that, because two things are meant by it: a queue with
+not one bare task file in it, which a listing says and no walk is spent on, and a queue whose files
+a scan went over and started nothing from and could not see starting by themselves - a dependency
+parked in `blocked/`, which nothing watches, frontmatter nothing can read, a run that was refused. A
+chain of tickets is read to its end, because a ticket whose dependency is still in the queue is only
+as startable as that dependency is, and a queue that stops at a link nothing can start stops there
+for good. The line in the log names the ticket in the second case, and the end of a chain rather than
+the ticket at the front of it, because the queue was not empty and saying it was is no use to the
+person who has to go and look. A queue whose tickets wait on an agent's slot, or on a save still
+landing, is a queue still working, and the solo waits on that; what ends a solo is a ticket waiting
+on a person, never one waiting on the machine. `solo off` ends it sooner, and setting a solo over a
+solo ends the first of them, with a line saying which gave way. Solo decides who claims next and
+nothing else, so runs already going in other projects go on going, and a run in flight is not what
+the solo waits for either. A name not on the list is refused, and so is a project the server is
+holding but not polling, because a solo ends when that queue says it has nothing left to claim and a
+queue with no loop never says; a project's directory is the spelling that tells two projects of one
+name apart, and it is the list with every directory once, on both ends, that a name is read
+against. A solo naming a project that comes off the list ends at the moment the project does, with the
+reason in the log, because what ends a solo is that queue's own scan saying it has run out and a queue
+with no loop runs no scan; left on, it would hold the machine with nothing left to end it. None of this is in a config file and a restart forgets it, which is why `project list` and
+`status` ask the running server over loopback - one line when solo is on, and the report they gave
+before, line for line, when it is off or nothing answers.
 
 A project that will not load is a warning naming it and the fault, and never a server that stops.
 At startup that means the project is not watched and the rest of the list is; the entry stays on

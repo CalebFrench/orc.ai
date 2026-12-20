@@ -1325,7 +1325,7 @@ func TestARemovedProjectMidWalkLeavesEvenTheTicketsTheWalkWouldHaveMoved(t *test
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holder, active, newSubmissions(), nil)
+	go serveMailbox(ctx, holder, active, newSubmissions(), nil, nil)
 
 	select {
 	case <-reached:
@@ -1447,7 +1447,7 @@ func TestARemovedProjectAsksForNoCountOnTheTicksItStillWakesFor(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serveMailbox(ctx, holder, active, newSubmissions(), nil)
+	go serveMailbox(ctx, holder, active, newSubmissions(), nil, nil)
 
 	eventually(t, 15*time.Second, "a live tick asking the machine what is up", func() bool {
 		return m.countsMade() >= 2
@@ -1475,5 +1475,56 @@ func TestARemovedProjectAsksForNoCountOnTheTicksItStillWakesFor(t *testing.T) {
 	}
 	if names := taskNames(active, "aaa-untouched-11112222"); len(names) != 1 || names[0] != ticket {
 		t.Errorf("the ticket of a project off the list is now %v, want the bare file it was: %s", names, ticket)
+	}
+}
+
+// A project that comes off the machine's list leaves the rotation as well as the watch list, and a
+// solo naming it ends there. The two tickets meet at this one point: a removal leaves the project's
+// mailbox exactly as it stands, so its queue goes on answering "do you have anything claimable" yes
+// for as long as this server runs, to anyone who asks it, while nothing ever asks it. A queue in that
+// state holds first pick for ever - the round cannot close over a queue that neither spends its look
+// nor claims - so every project still being polled waits on a mailbox nobody reads, which is the one
+// thing the rotation exists to prevent. Before a removal could happen with the server going on there
+// was no such state to leave, and the rotation had no way out of it: watch was called at the loop
+// starting and nowhere else.
+func TestARemovedProjectLeavesTheRotationAndTheSoloThatNamedIt(t *testing.T) {
+	logs := captureLog(t)
+	pair := newServedPair(t, "mailbox:\n  poll: 10ms\n")
+	blockingMailboxLoop(t, newPolling())
+	pair.ps.load()
+	pair.ps.watch()
+	for _, dir := range []string{pair.alpha, pair.beta} {
+		if !pair.ps.turns.watched(dir) {
+			t.Fatalf("%s is not in the rotation, so this says nothing about a project leaving it", dir)
+		}
+	}
+
+	// A solo naming the project that is about to go, because that is the case with nothing else to
+	// end it: what ends a solo is its own queue's scan saying it has run out, and a queue whose loop
+	// has ended runs no scan. Left alone it holds the machine for good.
+	pair.ps.turns.soloOn(pair.beta)
+	if _, on := pair.ps.turns.soloState(); !on {
+		t.Fatal("the solo did not go on, so this says nothing about a project leaving under one")
+	}
+
+	rewriteMachine(t, pair, fmt.Sprintf("server:\n  port: %d\n  projects:\n    - %s\n", pair.port, pair.alpha))
+	if _, err := pair.ps.reload(); err != nil {
+		t.Fatalf("reload that takes beta off: %v", err)
+	}
+
+	if pair.ps.turns.watched(pair.beta) {
+		t.Error("beta is in the rotation after coming off the list, so its queue holds first pick with nothing polling it")
+	}
+	if _, on := pair.ps.turns.soloState(); on {
+		t.Error("the solo still names a project nothing watches, and nothing ever will again")
+	}
+	if !logs.has("solo: over", "taken off the machine's list") {
+		t.Errorf("the solo that went with its project said nothing; the log was:\n%s",
+			strings.Join(logs.lines(), "\n"))
+	}
+	// alpha is what all of this was for: one queue left is a queue with the pick, and the removal of
+	// another project must not have cost it the running of its own tickets.
+	if !pair.ps.turns.nextIs(pair.alpha) {
+		t.Error("the one project left was told to wait")
 	}
 }

@@ -121,7 +121,15 @@ var errCrossDevice = syscall.EXDEV
 // run claimed here can be found again by a submission that arrives at the one listener with
 // nothing but its run id. runs may be nil - a mailbox polled with no server behind it has
 // nobody to tell - and a nil map records nothing.
-func serveMailbox(ctx context.Context, holder *configHolder, root string, submissions *submissions, runs *runMap) {
+//
+// The turn is this project's place in the server's rotation, and it may be nil: a mailbox polled
+// with no server behind it has no rotation to be a turn in, and looks at its queue every tick the
+// way a loop with one queue to watch always did. A poll with one waits for its turn, which is what
+// keeps one project's queue from being worked through while another project's tickets are never
+// looked at, and a server's loop hands its turn over rather than leaving it out - a queue polled
+// without its turn is a queue nothing is rotating, which is the fault rotation.go exists to keep
+// from happening. See rotation.go.
+func serveMailbox(ctx context.Context, holder *configHolder, root string, submissions *submissions, runs *runMap, turn *projectTurn) {
 	// What this project tells the server about the runs it claims: the map, and the holder
 	// the map hands back for them - the project's live config, which is where its ticket is.
 	rec := runs.forProject(holder)
@@ -188,25 +196,101 @@ func serveMailbox(ctx context.Context, holder *configHolder, root string, submis
 		// carries, whether they arrived with a reload or with the process.
 		gates.applyLimits(cfg)
 
-		// A slot free somewhere is the condition for any work at all. With
-		// none, the directory is not even listed, let alone read from.
-		if !gates.anyFree(cfg) {
+		// Whose queue this tick gets to look at, asked before anything else is counted:
+		// waiting for a turn is the cheapest answer to get, and a solo that has run out of
+		// tickets ends here, whether or not this project's own agents are busy and whatever
+		// the machine's containers add up to.
+		if !turn.isNext() {
 			continue
 		}
 
-		// Then the machine's own cap, counted from the containers the daemon says are
-		// up. A docker that will not answer skips the tick rather than counting
-		// nothing: a scan cannot tell an empty machine from an unreachable one, and
-		// starting a run on a count it does not have is the failure that distinction
-		// exists to avoid.
+		// Whether there is another queue in the running for this one to be fair against, which is
+		// what the order of the two questions below turns on. The machine's cap is asked before
+		// this project's own gates only so that a refusal can be booked as the machine's or as
+		// this project's, and that distinction decides nothing when there is nobody behind this
+		// queue to decide it for: a poll with no server behind it, and a server watching one
+		// project, keep the order they have always had, where a tick whose own agents are all
+		// busy costs no visit to the daemon at all.
+		rotates := turn.rotates()
+
+		// With nothing to inform, a slot free somewhere among this project's agents is the
+		// condition for any work of ours at all, and with none the directory is not even listed,
+		// let alone read from, and the machine is not asked what it is holding.
+		if !rotates && !gates.anyFree(cfg) {
+			continue
+		}
+
+		// The machine's own answers: its cap, and whether its containers can be counted at all.
+		// Where a rotation is running this costs a count of the machine's containers on every
+		// tick of every project, including the ticks whose own agents are all busy - one
+		// `docker ps` per project per poll - which is the price of knowing whose "no" a refusal
+		// was, and the whole of what the rotation has to know. A docker that will not answer skips
+		// the tick rather than counting nothing, since a scan cannot tell an empty machine
+		// from an unreachable one and starting a run on a count it does not have is the
+		// failure that distinction exists to avoid.
+		//
+		// Neither answer spends the pick, and both re-arm the round of looks. A machine at
+		// its cap or beyond counting is the same answer for every project the server watches,
+		// so the queue at the head of the line keeps its place - it is waiting for exactly the
+		// slot nobody can have - and a round in which nothing could have been claimed is not
+		// recorded as a round that happened. See rotation.go: this is the difference between
+		// waiting for a turn and losing one.
 		if _, err := caps.beginScan(ctx); err != nil {
+			turn.noRoom()
 			continue
 		}
 		if caps.machineFull(cfg) {
+			turn.noRoom()
 			continue
 		}
 
-		nextTick(ctx, cfg, root, gates, submissions, waits, caps, plans, rec)
+		// Then, where the rotation is running, a slot free somewhere among this project's
+		// agents. With none the directory is not even listed, let alone read from - and this is
+		// the project's own answer, with the machine already known to have room, so it spends the
+		// pick: this queue is not waiting for the next free slot, and the projects behind it are
+		// asked rather than left idle.
+		if rotates && !gates.anyFree(cfg) {
+			turn.spentPick()
+			continue
+		}
+
+		// Every answer the walk can end on is named, because what each one does to the rotation is
+		// the point of asking. A claimResult added later would fall through this switch unnoticed,
+		// and whether a look counted is the one thing here that must not be left to a default. The
+		// three cases below are all of them: claimAgentWaits, the fourth value, is the one answer a
+		// walk cannot end on, because nextTick takes it for itself - this agent has no room, the
+		// queue is waiting, the next ticket is asked - so it is one of these three by the time a
+		// walk returns anything.
+		//
+		// The walk's second answer goes to the turn beside the first, and the two are not
+		// interchangeable: whether this look counted is one question, whether this queue has
+		// anything left in it is another, and only a walk that ran to the end knows the second.
+		result, seen := nextTick(ctx, cfg, root, gates, submissions, waits, caps, plans, rec)
+		switch result {
+		case claimStarted:
+			// The claim moves the server's pick past this project, so the next free slot
+			// goes to whichever project has been waiting longest.
+			turn.claimed()
+		case claimTickOver:
+			// The walk got as far as asking the machine and the machine said no: the count
+			// moved under it, another server took the slot, no run id could be minted. The
+			// pick stays where it was, as it does for the cap above.
+			turn.noRoom()
+		case claimLookOn:
+			// Everything the queue had was looked at and nothing started, for reasons of this
+			// ticket's own: a plan that would not build, a claim that found the file gone, and the
+			// first container the daemon turned down in this walk - which is booked here as this
+			// project's own answer rather than the machine's because the reason may well be this
+			// ticket's, the bind source that exists only for it, and the ticket behind it is what
+			// the daemon would take. See roomLookOn. Its look counted, so the projects behind it
+			// are next.
+			turn.spentPick()
+
+			// And this queue has now been walked to its end, which is the only way anyone knows
+			// whether it still holds work. A walk that stopped partway - claimStarted, or the
+			// machine's claimTickOver - is not an answer to that question, so nothing is said.
+			turn.scanned(seen)
+		}
 	}
 }
 
@@ -235,14 +319,23 @@ func pollInterval(cfg *OrcAiConfig) time.Duration {
 // its intervals is read and parsed on every tick while a slot is free. A task
 // already running wears a .wip name and is not a candidate, and a claimed
 // task's priority is never re-read: this chooses what starts, nothing else.
-func eligibleTasks(root string, exts []string, poll time.Duration) []string {
+//
+// What it passed over comes back with the ordering, because whoever called it has
+// a second question about the queue - is it drained, or is it holding something -
+// and a walk that answers only the ordering cannot tell an empty directory from a
+// directory of tickets it cannot use. See walked.
+func eligibleTasks(root string, exts []string, poll time.Duration) ([]string, walked) {
 	type found struct {
 		path string
 		mod  time.Time
 		prio int
 	}
 	var files []found
+	var passed walked
 
+	// The fault a mailbox that cannot be walked leaves is dropped, here and in queueHasClaimable:
+	// an unreadable queue is indistinguishable from an empty one to this walk, and nothing here
+	// says which it met. See the end of queueHasClaimable for why that is the direction taken.
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
@@ -261,24 +354,33 @@ func eligibleTasks(root string, exts []string, poll time.Duration) []string {
 			return nil
 		}
 		// A fresh mtime means a save that is still landing: not seen yet, and
-		// not read, either.
+		// not read, either. Counted, because it is a ticket that will be here on a
+		// later tick with nobody touching it.
 		if time.Since(info.ModTime()) <= 2*poll {
+			passed.young++
 			return nil
 		}
 		files = append(files, found{path: path, mod: info.ModTime()})
 		return nil
 	})
 
-	// The read and parse: a file that is gone or cannot be read cleanly is out
-	// of the ordering and tried again on a later tick, like one still landing.
+	// The read and parse: a file gone by now is a ticket that is no longer in the
+	// queue, which is an answer in itself. Anything else that cannot be read or
+	// parsed is out of the ordering, like one still landing - and named, because
+	// what would put it right is an edit rather than a later tick.
 	var ready []found
 	for _, f := range files {
 		data, err := os.ReadFile(f.path)
 		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			passed.unreadable = append(passed.unreadable, f.path)
 			continue
 		}
 		header, _, err := task.Parse(data)
 		if err != nil {
+			passed.unreadable = append(passed.unreadable, f.path)
 			continue
 		}
 		f.prio = settledPriority(header.Priority)
@@ -303,7 +405,89 @@ func eligibleTasks(root string, exts []string, poll time.Duration) []string {
 	for _, f := range ready {
 		out = append(out, f.path)
 	}
-	return out
+	return out, passed
+}
+
+// walked is the part of a mailbox walk's answer that is not the ordering: the task
+// files it passed over, split by the thing that would put them right.
+//
+// The split is the whole of the type. A file still inside the save grace becomes
+// eligible on a later tick with nobody touching it; a file whose contents cannot be
+// read or parsed stays bare until somebody edits it. A queue holding the first is
+// not a queue holding the second, and neither is a queue holding nothing - which
+// matters because a solo over a project ends when that project's queue has no more
+// work in it, and this walk is the only thing that has looked at it. See scanLook.
+type walked struct {
+	// young is how many bare task files are still inside the save grace.
+	young int
+
+	// unreadable names the bare task files whose contents could not be read or
+	// parsed, in the order the walk met them. A file that was gone by the time the
+	// walk reached it is not among them: it is not in the queue any more.
+	unreadable []string
+}
+
+// queueHasClaimable is the question the rotation asks of every queue on the machine, including
+// the one it is asked for: is there a bare task file here at all. It is a look at the names and
+// nothing else - no read of a ticket, no parse, no waiting - because the asking is per project per
+// tick and the one queue that is about to be scanned is read properly by the scan itself: running
+// eligibleTasks for every queue to answer a yes or a no would read and parse every candidate in
+// every queue on every tick for one bit.
+//
+// It is therefore wider than the scan, on purpose. A file whose mtime is still inside the save
+// grace, or whose frontmatter will not parse, is claimable-looking here and left alone by the scan,
+// which costs its project a listing of names and nothing else. Counted per look rather than per
+// round, that is: the queue asking is listed once for its own question, and a queue down the line
+// is listed once more for every tick whose walk reaches it, which is up to N listings in a round
+// over N projects. What is kept down is the same listing happening twice for one question, and the
+// whole question going unasked where there is no other queue to be fair about - see
+// turnView.probes and claimTurn.rotates. A look wasted on one queue is not a slot kept from
+// another either way, since a round ends at the next claim anywhere. The other direction is
+// the one that would do damage: a queue pronounced empty while it holds a ticket that is a moment
+// from claimable is a queue the rotation walks past, and under a solo it is a solo ended a second
+// early over a project that still had work in it. That is the direction this probe is wide for.
+// The other direction - a queue still holding a ticket that no scan will ever start - is not this
+// probe's to answer, and is answered by the scan itself instead. See walked and claimTurn.scanned.
+//
+// A queue that cannot be listed at all answers as a queue with nothing in it, and nothing says
+// which: this walk gives up on the fault, the scan that would have read those same files gives up
+// on its own (see eligibleTasks), and no line names a mailbox nobody could open. So a project whose
+// active/ is unreadable, or briefly not there, is never claimed from and says nothing about it, and
+// under a solo it is also the ending that fires - "has nothing left to claim", said of a queue
+// nobody could read. A machine freed is the right answer to a mailbox nobody can read, since
+// holding every other project off it is the same fault turned outward, and a fault that was only a
+// directory being replaced mid-walk is gone by the next tick; what the answer is not, when the
+// fault is real, is a diagnosis. The sentence is written down so the next reader stops looking for
+// the log line that would have told them.
+func queueHasClaimable(cfg *OrcAiConfig, root string) bool {
+	// The extensions are the scan's own field, so the probe and the scan agree about which names
+	// are tickets at all - and about a config that names none, which is the default list here too
+	// rather than no list.
+	exts := cfg.Mailbox.TaskExt
+	found := false
+
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+				if d != nil && d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			return err
+		}
+		if found || d.IsDir() || !task.Plain(d.Name(), exts) {
+			return nil
+		}
+		// A name that cannot be stat'd is one being moved out of the queue as this walk
+		// goes past it, which is a file that is not here.
+		if _, err := d.Info(); err != nil {
+			return nil
+		}
+		found = true
+		return fs.SkipAll
+	})
+	return found
 }
 
 // settledPriority is the priority the scan compares with: 5, the default, when
@@ -318,7 +502,11 @@ func settledPriority(p int) int {
 
 // nextTick does one pass over the active directory: it walks the eligible
 // tasks in order and starts the first whose agent has a slot free, whose agent
-// has room on the machine and whose depends-on are all finished.
+// has room on the machine and whose depends-on are all finished. It answers with
+// the claimResult the walk ended on, which is what the caller uses to decide what
+// the tick did to the server's rotation: a claim moves the pick past this project,
+// a machine that said no leaves it where it was, and a walk that ran out of tickets
+// for reasons of its own spends the look. See rotation.go.
 //
 // A ticket it cannot start is left exactly where it is and the walk goes on to the
 // next one, because the answer that stopped it is usually this ticket's own: a plan
@@ -340,12 +528,40 @@ func settledPriority(p int) int {
 // change of the set it waits on; a task that cannot be resolved at all, or that
 // depends on itself or on a cycle, is refused, because nothing else will ever
 // decide it.
-func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGateSet, submissions *submissions, waits *waitLog, caps *capacity, plans *planFailures, rec *claimedRuns) {
+//
+// Alongside the claimResult it answers what the walk saw, which is a second question and not a
+// fourth value of the first: whether this queue still holds something that could start, or
+// whether what is left in it cannot. See scanLook.
+func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGateSet, submissions *submissions, waits *waitLog, caps *capacity, plans *planFailures, rec *claimedRuns) (claimResult, scanLook) {
 	// noRoom is the agents this walk has already been told have no room, on an answer
 	// their next ticket would get too. Only the polling goroutine writes it, the way
 	// waitLog is its own.
 	noRoom := map[string]bool{}
-	for _, path := range eligibleTasks(root, cfg.Mailbox.TaskExt, cfg.Mailbox.Poll) {
+	var seen scanLook
+
+	// What the walk left waiting on dependencies is decided after the walk, because the ticket one
+	// ticket waits on may be a ticket this walk has not come to yet. See heldWalk.
+	held := newHeldWalk(cfg.Mailbox.TaskExt)
+
+	// What the walk passed over speaks for the queue before its ordering is even reached: a
+	// save still landing is a ticket arriving, and a file nothing can read is a ticket nobody
+	// can run until a person edits it.
+	ready, passed := eligibleTasks(root, cfg.Mailbox.TaskExt, cfg.Mailbox.Poll)
+	if passed.young > 0 {
+		seen.waiting = true
+	}
+	for _, path := range passed.unreadable {
+		seen.heldBy(path, "which has frontmatter nothing can read")
+		// And it is a dead end for anything that waits on it: a ticket behind a file nothing can
+		// read is no nearer starting than that file is.
+		held.finishedWith(path)
+	}
+	// Every ticket the walk read is one whose prospects it knows better than a listing does, so a
+	// dependency that is one of them is judged by what this walk found rather than by the directory
+	// its file happens to be in.
+	held.readEvery(ready)
+
+	for _, path := range ready {
 		// This walk's project came off the machine's list between the tick starting and this
 		// ticket. Asked first, above the two branches that move a ticket out of active for reasons
 		// of its own: the promise a pending removal makes is that the mailbox is left exactly as it
@@ -359,8 +575,13 @@ func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGa
 		// TestARemovedProjectMidWalkLeavesEvenTheTicketsTheWalkWouldHaveMoved failing with the ticket
 		// behind the claim carried out of active and into blocked by a walk that claimed nothing.
 		// Neither reading is the other's spare.
+		//
+		// claimTickOver is the answer that fits a walk cut off this way: it books no claim, so the
+		// server's pick stays where it was, and it is one of the two answers that says nothing about
+		// what the queue holds - which is right, because a walk stopped halfway never read to the end
+		// of it and cannot report a drained queue. See the switch in serveMailbox and claimTurn.scanned.
 		if rec.claimsStopped() {
-			return
+			return claimTickOver, seen
 		}
 
 		agent, ok := taskAgent(cfg, path)
@@ -371,6 +592,7 @@ func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGa
 			if _, err := moveTask(path, cfg.Mailbox.Blocked, cfg.Mailbox.TaskExt); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				log.Printf("mailbox: %v", err)
 			}
+			held.finishedWith(path) // no agent to run it, whatever directory it ends up in
 			continue
 		}
 
@@ -385,6 +607,7 @@ func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGa
 				log.Printf("mailbox: %v", merr)
 			}
 			waits.forget(path)
+			held.finishedWith(path) // the graph will never let this one run, nor anything behind it
 			continue
 		}
 		if len(unmet) > 0 {
@@ -392,10 +615,20 @@ func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGa
 			// holding no slot and blocking nothing, and the line says which
 			// dependencies it is waiting on.
 			waits.note(path, unmet)
+			// Whether that wait ends by itself is not asked here. It used to be, of where the
+			// dependency's file sits - in the queue, or parked in blocked/ - and where a file sits
+			// says nothing about whether it can ever start: a bare ticket in this same queue may be
+			// one no tick will ever start, and then this ticket is stuck the same way. The dependency
+			// may also be a ticket further down this walk, so the answer waits for the walk to be
+			// over and is settled once, over everything the walk saw. See heldWalk.
+			held.waitingOn(path, unmet)
 			continue
 		}
 
+		// Held by an agent with no room this tick, which frees when one of that agent's runs
+		// ends: the wait that ends by itself, and the queue above not drained.
 		if noRoom[agent.Name] {
+			seen.waiting = true
 			// This walk has already been told this agent has no room for another of its
 			// containers. Its next ticket would be asked the same question and get the same
 			// answer from the same count, and every asking costs the machine lock and a
@@ -408,6 +641,7 @@ func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGa
 			// The agent is at its max - or has left the config, and has no gate to
 			// take: the task stays where it is, bare, and is looked at again when a
 			// later tick finds its agent free.
+			seen.waiting = true
 			continue
 		}
 		if caps.agentFull(cfg, agent.Name) {
@@ -415,18 +649,38 @@ func nextTick(ctx context.Context, cfg *OrcAiConfig, root string, gates *agentGa
 			// server may hold this agent's last slot. A wait and not a failure, so the
 			// task keeps its bare name and its turn, and the capacity gate has said as
 			// much in the log with the count behind it.
+			seen.waiting = true
 			continue
 		}
 		switch claimAndStart(ctx, cfg, root, gates, submissions, path, agent, caps, plans, rec) {
-		case claimStarted, claimTickOver:
-			return
+		case claimStarted:
+			return claimStarted, seen
+		case claimTickOver:
+			return claimTickOver, seen
 		case claimAgentWaits:
 			noRoom[agent.Name] = true
+			seen.waiting = true
 		case claimLookOn:
 			// The reason was this ticket's own and says nothing about the ones behind
-			// it, and the ticket is still a bare file with its turn in a later walk.
+			// it, and the ticket is still a bare file with its turn in a later walk - a turn
+			// it will be offered again and refuse again, since a plan that will not build
+			// stays refused however many ticks go by. That is the shape of failure this walk
+			// must not mistake for a drained queue, so it is named and not waited on. A
+			// create turned down and a claim that found the file gone are booked as their own
+			// reasons when they happened, and this names the ticket either way.
+			seen.heldBy(path, "which was refused a run")
+			held.finishedWith(path)
 		}
 	}
+	// The tickets left waiting on dependencies are settled now that the walk has seen every one of
+	// them: which of these waits something here will finish, and which of them is waiting behind a
+	// dead end. A walk that stopped partway - at a claim or at the machine - never reads this, and
+	// says nothing about a queue it did not finish reading.
+	held.report(cfg, &seen)
+
+	// The walk saw everything this queue had and nothing stopped it at the machine: whatever the
+	// reasons were one by one, the machine was never the answer, so this look counts as a look.
+	return claimLookOn, seen
 }
 
 // claimResult is what one attempt at one ticket leaves the walk with, and it exists
@@ -442,6 +696,19 @@ const (
 	// claimLookOn: no run, for a reason that belongs to this ticket - a plan that could
 	// not be made, a create the daemon turned down for the first time in this walk, a
 	// claim that found the file gone. The tickets behind it are somebody else's question.
+	//
+	// The create the daemon turned down is the one of those three that may not be this ticket's
+	// doing at all: the first refusal in a walk is the daemon having a bad second as easily as it
+	// is the bind source that exists only for this ticket, and roomLookOn hedges its own answer the
+	// same way. It is booked as the ticket's anyway, because the answers that really are the
+	// machine's have paths of their own - roomAgentFull, roomMachineFull - and a walk that treated a
+	// create refusal as one of them would stop at a hiccup with every ticket behind it unread.
+	//
+	// What that costs is on the record: a walk that ends this way reports the ticket as one its
+	// scan could not start, so a solo over that queue ends on that tick and names a ticket that
+	// would have run a second later - unless something else in the same walk is waiting, which
+	// holds the solo. Ending is the chosen direction, since a solo that waits on every bad answer
+	// is a machine held by one. See scanLook.heldBy and claimTurn.scanned.
 	claimLookOn
 
 	// claimAgentWaits: this agent has no room for another of its containers, on the
@@ -454,6 +721,44 @@ const (
 	// counted, or no run id could be minted at all.
 	claimTickOver
 )
+
+// scanLook is what a walk over a queue knows about that queue beside the claimResult that says
+// what stopped it: whether anything here could ever start, or only start later.
+//
+// It exists because those two questions come apart, and the rotation is what needs them apart.
+// A claimResult says nothing about whether a queue is drained: claimLookOn is the same answer
+// for a directory with no files in it as for a directory holding one ticket whose dependency
+// sits in the blocked directory, and those are not the same queue to whoever is deciding
+// whether every project on the machine may claim again. See claimTurn.scanned.
+type scanLook struct {
+	// waiting says this queue holds something that may yet start with nobody touching it: a
+	// save still landing, a ticket whose agent has no room this tick, a ticket every dependency
+	// of which may itself yet be finished. A queue with something waiting in it has not been
+	// drained. A ticket waiting behind something that will never start is not in this set,
+	// however far down the chain the thing that will never start is: see heldWalk.
+	waiting bool
+
+	// stuck names one ticket the walk refused for a reason no tick will fix, with the reason
+	// after it. It is for the line that ends a solo: a queue pronounced drained while a bare
+	// file sits in it has to say what it is holding. Where a chain of tickets is stuck this is
+	// the front of it, because the end of a chain is what a person has to go and move, and the
+	// first named is enough - the reason a solo ends is not a list.
+	stuck string
+}
+
+// heldBy names the first ticket this walk could not start and would not fix by waiting, in the
+// words that finish the sentence `solo: over` starts: the name, and what is the matter with it.
+// A file gone by the time the walk comes to report on it is not reported on: it is no longer in
+// the queue, which is the answer this name exists to support.
+func (l *scanLook) heldBy(path, why string) {
+	if l.stuck != "" {
+		return
+	}
+	if _, err := os.Stat(path); err != nil {
+		return
+	}
+	l.stuck = filepath.Base(path) + ", " + why
+}
 
 // mailboxDirs is where a depends-on reference can point: the whole mailbox,
 // active, blocked and complete. A reference is resolved the same way in every
@@ -496,6 +801,204 @@ func dependencyMatches(cfg *OrcAiConfig, refs []string) map[string]bool {
 		}
 	}
 	return done
+}
+
+// dependencyParked says whether one unmet dependency id is a ticket this project will never finish
+// because it is not in this project's hands any more: it resolves to files, and not one of them is
+// in the active queue. A dependency in the queue is the project doing its own work - bare and
+// waiting its turn behind its own dependent, being frozen onto a run, or running right now - and
+// one that resolves only to blocked/ is a ticket somebody parked where nothing watches it.
+//
+// It is half of the question heldWalk asks, and only half: a dependency in the queue is a wait that
+// ends by itself only if that ticket can itself ever start, which is what the walk knows and a
+// listing does not. A dependency matching nothing is not parked and not stuck either - it holds the
+// waiting ticket to nobody, which is this mailbox's answer for work that is not written yet.
+//
+// It costs a resolve, so it is asked once per dependency id per walk that started nothing and
+// memoised across that walk's tickets: a chain of three asks three questions, not nine.
+func dependencyParked(cfg *OrcAiConfig, dirs []string, id string) bool {
+	matches, err := task.Resolve(dirs, id, cfg.Mailbox.TaskExt)
+	if err != nil || len(matches) == 0 {
+		// Not parked, and nothing else to be stuck on either. An id in an unmet set came out of a
+		// resolve that did find files, so this is a dependency whose file went away between the gate
+		// asking and this answer - and a queue misread for one tick is misread no more, while a solo
+		// ended on a misreading holds nothing up but says it did.
+		return false
+	}
+	for _, m := range matches {
+		if projectIdentity(m.Dir) == projectIdentity(cfg.Mailbox.Active) {
+			return false // in the queue, in one of the names the queue wears
+		}
+	}
+	return true
+}
+
+// heldWalk is the part of a walk that cannot be decided while the walk is running, because the
+// dependency a ticket is waiting on may be a ticket this same walk has not come to yet.
+//
+// A ticket held by an unmet dependency is one of two things: a wait that ends by itself, or a wait
+// no tick of this project will ever end. Where the dependency's file sits does not answer which.
+// "In the queue" is the answer that used to be given, and a bare ticket in the queue whose own
+// frontmatter nothing can read, or whose own dependency somebody parked in blocked/, is in the
+// queue and never starts - and then every ticket behind it is the same wait wearing a longer chain.
+// Read that as work still going and a solo over the project never ends, with every other project on
+// the machine held behind a chain that comes to nothing, which is the one thing this rotation
+// refuses everywhere else; and a queue whose tickets are only waiting on a slot is still work going,
+// so the other reading is wrong the other way.
+//
+// So the walk records and the end of the walk decides, once, over everything it saw. The decision
+// is a fixed point rather than a pass, because the walk's order is priority then mtime then name,
+// which is nobody's dependency order: a dependent is met before its dependency as often as after,
+// and the front of a chain looks like a wait on a ticket nobody has found stuck yet until the last
+// link of it has been looked at.
+type heldWalk struct {
+	// exts are the mailbox's, so an id is taken off a name the same way every other command takes
+	// it off.
+	exts []string
+
+	// read holds every ticket this walk read and ordered, by id. A dependency that is one of them
+	// is judged by what this walk found out about it; one that is not is judged by where its files
+	// are, which is all anybody knows about it.
+	read map[string]bool
+
+	// deadEnds holds the ids this walk finished with: no later tick of this project starts them.
+	// Frontmatter nothing can read, an agent the config does not have, a dependency loop, a run
+	// that was refused - and, as the fixed point runs, every ticket waiting behind one of them.
+	deadEnds map[string]bool
+
+	// held is every ticket the walk left bare because of a dependency, in the order it met them.
+	held []heldTicket
+}
+
+// heldTicket is one ticket the walk left waiting: the file, the id its name stands for, and the ids
+// it is waiting on.
+type heldTicket struct {
+	path  string
+	id    string
+	unmet []string
+}
+
+func newHeldWalk(exts []string) heldWalk {
+	return heldWalk{exts: exts, read: map[string]bool{}, deadEnds: map[string]bool{}}
+}
+
+// readEvery names the tickets the walk read, before any of them was moved out or refused: they are
+// the queue as this walk saw it, and a dependency among them is a ticket with a known history.
+func (w *heldWalk) readEvery(paths []string) {
+	for _, path := range paths {
+		w.read[task.Stem(path, w.exts)] = true
+	}
+}
+
+// finishedWith marks a ticket an id no tick of this project will start. It is how a ticket that
+// leaves the walk with nothing to wait for - unreadable, unagentable, in a loop, refused a run -
+// speaks for the tickets behind it as well as for itself.
+func (w *heldWalk) finishedWith(path string) { w.deadEnds[task.Stem(path, w.exts)] = true }
+
+// waitingOn records a ticket the walk left bare because of a dependency, with the ids it waits on,
+// and asks nothing of them yet.
+func (w *heldWalk) waitingOn(path string, unmet []string) {
+	w.held = append(w.held, heldTicket{path: path, id: task.Stem(path, w.exts), unmet: unmet})
+}
+
+// report tells the scan's look, of every ticket the walk left waiting, whether something in this
+// queue will yet finish it or nothing will. One walk calls it once, at its end: a walk that claimed
+// a ticket or was stopped by the machine never saw the rest of the queue, and what it would say
+// about these tickets is about a queue it did not read to the bottom.
+//
+// A ticket with a dependency nothing will finish is named, with the set it waits on after it, and
+// a ticket whose every dependency may yet be finished is the queue waiting - which is the same two
+// answers the walk used to reach for each dependency's directory, asked now of the whole chain.
+func (w *heldWalk) report(cfg *OrcAiConfig, l *scanLook) {
+	if len(w.held) == 0 {
+		return
+	}
+
+	dirs := mailboxDirs(cfg)
+	parked := map[string]bool{} // one resolve per dependency id, whatever number of tickets name it
+	w.settle(cfg, dirs, parked)
+
+	// The blocker is the dependency that decides it, and whether that dependency is itself a ticket
+	// in this queue decides who hears about it first: the line that ends a solo should name the end
+	// of a chain, not a ticket three links up it waiting on a ticket that waits on it.
+	type answer struct {
+		path    string
+		unmet   []string
+		blocker string // a dependency no tick here will finish, empty when every one of them may be
+		queued  bool   // whether that blocker is a ticket in this same queue
+	}
+	answers := make([]answer, 0, len(w.held))
+	for _, h := range w.held {
+		a := answer{path: h.path, unmet: h.unmet}
+		for _, dep := range h.unmet {
+			if !w.deadEnd(cfg, dirs, parked, dep) {
+				continue
+			}
+			a.blocker, a.queued = dep, w.read[dep]
+			break
+		}
+		answers = append(answers, a)
+	}
+
+	// Out of the queue first, then behind a ticket in this same one: heldBy keeps the first name it
+	// is given, and the name a person can act on is the end of the chain rather than a ticket three
+	// links up it.
+	for _, queued := range []bool{false, true} {
+		for _, a := range answers {
+			if a.blocker == "" || a.queued != queued {
+				continue
+			}
+			l.heldBy(a.path, "which waits on a dependency nothing here will finish: "+strings.Join(a.unmet, ", "))
+		}
+	}
+	// And the tickets with nothing dead in front of them are the queue saying it still has work.
+	for _, a := range answers {
+		if a.blocker == "" {
+			l.waiting = true
+		}
+	}
+}
+
+// settle runs the fixed point: a ticket waiting on a dead end is one itself. It grows one set and
+// never shrinks it, which is what ends the loop. This is not cycle detection - a ticket whose
+// dependencies come round on themselves is refused by the gate before it gets here - it is what a
+// chain of two or more means for the ticket at the front of it.
+func (w *heldWalk) settle(cfg *OrcAiConfig, dirs []string, parked map[string]bool) {
+	for changed := true; changed; {
+		changed = false
+		for _, h := range w.held {
+			if w.deadEnds[h.id] {
+				continue
+			}
+			for _, dep := range h.unmet {
+				if w.deadEnd(cfg, dirs, parked, dep) {
+					w.deadEnds[h.id] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+}
+
+// deadEnd answers whether one dependency id is something no scan of this project will finish:
+// either this walk finished with that ticket, or it is not a ticket this walk read at all and every
+// file it resolves to is out of the queue. A ticket the walk read and did not finish with waits on
+// a slot, and a slot comes free; a dependency that resolves to nothing is the file having gone
+// away, which dependencyParked says why it is no reason to call a queue drained either.
+func (w *heldWalk) deadEnd(cfg *OrcAiConfig, dirs []string, parked map[string]bool, id string) bool {
+	if w.deadEnds[id] {
+		return true
+	}
+	if w.read[id] {
+		return false // read, and still a ticket this project has work to do with
+	}
+	if got, ok := parked[id]; ok {
+		return got
+	}
+	got := dependencyParked(cfg, dirs, id)
+	parked[id] = got
+	return got
 }
 
 // unmetIDs is the ids a task's dependencies have resolved to that are not

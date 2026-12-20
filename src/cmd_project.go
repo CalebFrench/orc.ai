@@ -1,12 +1,17 @@
 // This file is the `project` subcommand: the three verbs that edit the list of
 // projects a server watches - add one, drop one, print the list - and the usage that
-// says what each of them does to the machine's config. All three work on that one file
-// for their answer: no ticket moves, no container is started and no server is asked.
-// Reading the list is not only reading the file, since a project can be listed and not
-// served: `list` and `add` read every listed project's own config to say which of them
-// this machine cannot serve, and mark those lines. Nothing outside the machine's config
-// is written, and what a fault says is never written into that file. See project.go for
-// the list itself and project_faults.go for what makes a project unservable.
+// says what each of them does to the machine's config. Those three work on that one file
+// for their answer: no mailbox is read, no ticket moves, no container is started and no
+// server is asked. Reading the list is not only reading the file, since a project can be
+// listed and not served: `list` and `add` read every listed project's own config to say
+// which of them this machine cannot serve, and mark those lines. Nothing outside the
+// machine's config is written, and what a fault says is never written into that file. See
+// project.go for the list itself and project_faults.go for what makes a project unservable.
+//
+// The fourth verb breaks one half of that rule on purpose. `solo` asks the running server,
+// because what it sets is the server's own memory: which of its projects claims next is not
+// something a config can hold between one process and the next. It writes no file either. See
+// cmd_solo.go.
 package main
 
 import (
@@ -22,6 +27,8 @@ const projectUsage = `Usage:
   orc.ai project add <path>     watch a project
   orc.ai project remove <path>  stop watching it, and touch nothing else
   orc.ai project list           what the machine's config watches, one path per line
+  orc.ai project solo <name>    claim from one project alone, until it can start nothing
+  orc.ai project solo off       stop doing that, sooner than waiting for it to end itself
   orc.ai project help           this message
 
 A server watches the projects named in server.projects in ~/.config/orc.ai/config.yaml,
@@ -55,7 +62,34 @@ remove     drop <path> from the list and print the one it dropped. Nothing else:
            it. orc.ai task remove <ref> is the command that takes a task's pieces away.
 
 list       print the paths the file holds, one per line, in the order the file lists
-           them. A file that lists none says so.
+           them. A file that lists none says so. When a running server has solo on, one
+           more line comes after the paths saying which project it names: solo is that
+           server's memory and is nowhere in the file, so the list asks it over the
+           loopback port the machine's config names. With solo off, or with no server
+           answering, the paths are the whole output, as they are for every other line of
+           this file - a list a shell reads one line at a time gains nothing it did not
+           ask for.
+
+solo       name one project, and that project's queue is the only one the running server
+           claims from until its own scan finds nothing left to start from. That is not the same as
+           the queue being empty, and the difference is what the rest of this is about. Runs
+           already going in another project go on going - solo decides who claims next, not what is
+           running - and the soloed project's own runs are not waited for either: a run in flight
+           neither empties a queue nor fills one. What ends the solo is a scan of that queue
+           starting nothing and seeing nothing that will start by itself - the queue empty, or
+           holding only tickets no tick will ever start, a dependency parked in blocked/ or
+           frontmatter nothing can read. A chain of tickets is read to its end, because a ticket
+           whose dependency is still in the queue is only as startable as that dependency is, and
+           the line the ending leaves in the server's log names the end of what it left rather than
+           saying the queue was empty. Tickets waiting on a free slot are a queue still working,
+           and the solo waits on those; solo off ends it the moment you ask, and a solo set over a
+           solo ends the first of them with a line saying which gave way. It is memory and nothing
+           else: no config file is written, a restart ends it, and a server that is not running
+           cannot be told.
+           <name> is the name a ticket reference spells - the project's directory name, symlinks
+           followed - or the project's path, which is how to name one whose directory name two
+           projects share. The word off is not a project: a project whose directory really is
+           named off is soloed by its path.
 
            A project this machine cannot serve is printed with ! in front of its path and the
            fault beside it: its own config will not read, another listed project has its
@@ -74,9 +108,11 @@ being replaced - written on its entries or indented under them - which described
 entries that are no longer there.
 
 Exit codes:
-  0  add listed the path, remove dropped it, list printed what the file holds
-  1  refused: not a directory, already listed, not listed, or the machine's config
-     could not be read or written - which is named, along with the file
+  0  add listed the path, remove dropped it, list printed what the file holds, solo
+     reached the server
+  1  refused: not a directory, already listed, not listed, no project of that name, no
+     server answering that solo was asked of, or the machine's config could not be read
+     or written - which is named, along with the file
   2  usage
 `
 
@@ -100,6 +136,8 @@ func runProject(args []string) int {
 		return projectRemoveCommand(rest)
 	case "list":
 		return projectListCommand(rest)
+	case "solo":
+		return projectSoloCommand(rest)
 	default:
 		fmt.Fprintf(os.Stderr, "orc.ai project: unknown command %q\n\n", cmd)
 		fmt.Fprint(os.Stderr, projectUsage)
@@ -107,7 +145,7 @@ func runProject(args []string) int {
 	}
 }
 
-// projectFlagSet is one of the three commands' flag sets. None of them has a flag: the
+// projectFlagSet is one of the four commands' flag sets. None of them has a flag: the
 // list lives in the machine's config, which is found by $XDG_CONFIG_HOME and not by a
 // -config pointing somewhere else, and the project whose mailbox is being made is named
 // by the path argument, not by the file the caller happens to be standing in.
@@ -140,9 +178,9 @@ func parseProjectArgs(verb string, args []string, want int) (paths []string, cod
 	case want == 0 && fs.NArg() > 0:
 		fmt.Fprintf(os.Stderr, "orc.ai project %s: takes no arguments, got %q\n", verb, fs.Arg(0))
 	case fs.NArg() != want:
-		fmt.Fprintf(os.Stderr, "orc.ai project %s: needs %s\n", verb, projectPathWording(want))
+		fmt.Fprintf(os.Stderr, "orc.ai project %s: needs %s\n", verb, projectArgWording(verb, want))
 	case want == 1 && strings.TrimSpace(fs.Arg(0)) == "":
-		fmt.Fprintf(os.Stderr, "orc.ai project %s: needs %s, and that one is blank\n", verb, projectPathWording(want))
+		fmt.Fprintf(os.Stderr, "orc.ai project %s: needs %s, and that one is blank\n", verb, projectArgWording(verb, want))
 	default:
 		return fs.Args(), 0, true
 	}
@@ -150,11 +188,16 @@ func parseProjectArgs(verb string, args []string, want int) (paths []string, cod
 	return nil, 2, false
 }
 
-// projectPathWording says how many paths a verb takes, in the refusal a person reading it
-// has to be able to finish in their head.
-func projectPathWording(want int) string {
+// projectArgWording says how many arguments a verb takes, in the refusal a person reading it has to
+// be able to finish in their head. add and remove take a path and nothing else; solo takes a name,
+// and a path only as the spelling that tells two projects of one directory name apart, so a refusal
+// that said "one path" would send whoever typed it at a path when a name was what they had.
+func projectArgWording(verb string, want int) string {
 	if want == 0 {
 		return "no path"
+	}
+	if verb == "solo" {
+		return "one project name or path"
 	}
 	return "one path"
 }
@@ -235,6 +278,12 @@ func projectListCommand(args []string) int {
 // it. The file holds the plain path either way - the fault is a fact about the machine's whole
 // list, not about the line somebody wrote - so the mark is put back on every read, which is the
 // only way this command can answer "is the server watching X" with better than a path.
+//
+// One line goes after the paths when the running server says solo is on, and when it is not -
+// including the case where there is no server to ask - nothing goes after them. That is the
+// whole of the shape of this: the list is a file's contents and a script reads it a path at a
+// time, while the one fact that lives in a process gets the one line it has to have, and only
+// when it is a fact.
 func listProjectsTo(w, errW io.Writer) int {
 	// The file is opened once, and the path it opened is the path every project below is read
 	// against: the machine a person is asking about is this one, and a listing that read the
@@ -258,6 +307,15 @@ func listProjectsTo(w, errW io.Writer) int {
 	}
 	for _, r := range readListedProjects(machine.path, paths) {
 		fmt.Fprintln(w, projectListLine(r.entry, r.fault))
+	}
+	// The port is read off the machine's config rather than carried by the list, and a config
+	// that will not load is a config with no port to ask - which leaves the paths, since the
+	// list itself is read out of the file and not out of the loader, and a person with a broken
+	// entry in it is exactly who needs `project list` to keep working.
+	if cfg, err := serveConfig(""); err == nil {
+		if line := soloReportLine(cfg.Server.Port); line != "" {
+			fmt.Fprintln(w, line)
+		}
 	}
 	return 0
 }

@@ -310,7 +310,7 @@ func (f *reloadFixture) startMailbox(t *testing.T, runs *heldRunBook) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		serveMailbox(ctx, f.holder, f.active, newSubmissions(), nil)
+		serveMailbox(ctx, f.holder, f.active, newSubmissions(), nil, nil)
 	}()
 	t.Cleanup(func() {
 		runs.stop()

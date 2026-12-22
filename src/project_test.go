@@ -95,10 +95,15 @@ func newProjectDir(t *testing.T, root, name string) string {
 }
 
 // writeProjectConfigFile makes a directory a project this machine can serve, in the cheapest
-// way there is: a config.yaml that says nothing at all. The list tests that call it are about
-// the order of paths and about the mark on the ones that will not serve, and a directory with no
-// config in it is the second of those, not the first - so a project that is only being counted is
-// given the file that makes it one.
+// way there is: a config.yaml that says the minimum. The list tests that call it are about the
+// order of paths and about the mark on the ones that will not serve, and a directory with no
+// config in it is the second of those, not the first - so a project that is only being counted
+// is given the file that makes it one.
+//
+// The minimum is no longer nothing. One setting - docker.image - is the project's to write and
+// inherits from nowhere, so a config that says nothing at all is a project the server marks `!`
+// and skips, and a fixture that wanted a counted project rather than a marked one would get the
+// mark.
 func writeProjectConfigFile(t *testing.T, dir string) string {
 	t.Helper()
 
@@ -106,7 +111,7 @@ func writeProjectConfigFile(t *testing.T, dir string) string {
 		t.Fatalf("mkdir %s: %v", dir, err)
 	}
 	path := filepath.Join(dir, projectConfigName)
-	if err := os.WriteFile(path, nil, 0o644); err != nil {
+	if err := os.WriteFile(path, []byte("docker:\n  image: "+defaultProjectImage+"\n"), 0o644); err != nil {
 		t.Fatalf("write %s: %v", path, err)
 	}
 	return path
@@ -199,7 +204,7 @@ func TestProjectAddMakesTheMailboxDirectoriesTheProjectNames(t *testing.T) {
 	dir := newProjectDir(t, root, "named")
 
 	if err := os.WriteFile(filepath.Join(dir, "config.yaml"),
-		[]byte("mailbox:\n  blocked: ./mb/drafts\n  active: ./mb/queue\n  complete: ./mb/done\n"), 0o644); err != nil {
+		[]byte("docker:\n  image: "+defaultProjectImage+"\nmailbox:\n  blocked: ./mb/drafts\n  active: ./mb/queue\n  complete: ./mb/done\n"), 0o644); err != nil {
 		t.Fatalf("write the project's config: %v", err)
 	}
 	// One of the three is already there, with a ticket in it.
@@ -457,7 +462,7 @@ agent:
   max: 6
 
 docker:
-  image: orc-ai # the image every run starts from
+  modelBaseURL: http://router.example:8192 # the router every run asks
 
 agents:
   coder:
@@ -508,9 +513,9 @@ mailbox:
 		t.Errorf("agent = {max %d judge %q}, want the file's 6 and the-judge",
 			cfg.Agent.Max, cfg.Agent.Decision.Model)
 	}
-	if cfg.Docker.Image != "orc-ai" || cfg.Agents["coder"].Model != "coder-model" {
-		t.Errorf("docker.image %q or agents.coder.model %q is not the file's",
-			cfg.Docker.Image, cfg.Agents["coder"].Model)
+	if cfg.Docker.ModelBaseURL != "http://router.example:8192" || cfg.Agents["coder"].Model != "coder-model" {
+		t.Errorf("docker.modelBaseURL %q or agents.coder.model %q is not the file's",
+			cfg.Docker.ModelBaseURL, cfg.Agents["coder"].Model)
 	}
 	if strings.Join(cfg.Server.Projects, " ") != dir {
 		t.Errorf("server.projects = %q, want the path just added, %q", cfg.Server.Projects, dir)
@@ -520,7 +525,7 @@ mailbox:
 // A machine whose config does not name a server block at all gains one, at the end of the
 // keys it had: the ones already written stay where they were.
 func TestProjectAddAddsTheServerBlockWhereTheFileHasNone(t *testing.T) {
-	cfgPath := projectTestMachine(t, "docker:\n  image: orc-ai\nagent:\n  max: 2\n")
+	cfgPath := projectTestMachine(t, "docker:\n  modelBaseURL: http://router.example:8192\nagent:\n  max: 2\n")
 	dir := newProjectDir(t, t.TempDir(), "proj")
 
 	if _, err := addProject(dir); err != nil {
@@ -920,7 +925,7 @@ func TestProjectReadingTheListLeavesTheDocumentAsTheFileHadIt(t *testing.T) {
 		"server: {port: 8765}\n",
 		"server:\n  port: 8765\n",
 		"server:\n  projects:\n    - /srv/one\n",
-		"docker:\n  image: orc-ai\n",
+		"docker:\n  modelBaseURL: http://router.example:8192\n",
 	} {
 		cfgPath := projectTestMachine(t, body)
 

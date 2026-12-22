@@ -124,7 +124,8 @@ func newServedPair(t *testing.T, extra string) *servedPair {
 func writeServedProjectFile(t *testing.T, dir, model string) {
 	t.Helper()
 
-	const body = "mailbox:\n" +
+	const body = "docker:\n  image: " + defaultProjectImage + "\n" +
+		"mailbox:\n" +
 		"  blocked: ./tickets/blocked\n" +
 		"  active: ./tickets/active\n" +
 		"  complete: ./tickets/complete\n" +

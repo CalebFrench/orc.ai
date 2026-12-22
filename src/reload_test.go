@@ -546,13 +546,13 @@ func TestReloadRefusesABrokenConfigWithTheOldOneServing(t *testing.T) {
 		},
 		{
 			what:   "an agent with no model",
-			text:   "agents:\n  coder:\n    provider: p\n    model: \"\"\n",
+			text:   "docker:\n  image: " + defaultProjectImage + "\nagents:\n  coder:\n    provider: p\n    model: \"\"\n",
 			says:   "model",
 			status: http.StatusBadRequest,
 		},
 		{
 			what:   "a next map naming nobody",
-			text:   "agents:\n  coder:\n    provider: p\n    model: m\n    next:\n      ghost: \"\"\n",
+			text:   "docker:\n  image: " + defaultProjectImage + "\nagents:\n  coder:\n    provider: p\n    model: m\n    next:\n      ghost: \"\"\n",
 			says:   "ghost",
 			status: http.StatusBadRequest,
 		},

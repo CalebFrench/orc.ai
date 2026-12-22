@@ -180,8 +180,14 @@ func TestProjectThatNamesNothingInheritsEveryMachineDefault(t *testing.T) {
 		t.Fatalf("loadConfig: %v", err)
 	}
 
-	if cfg.Docker.Image != "the-machines-image" || cfg.Docker.ModelBaseURL != "http://router.example:8192" {
-		t.Errorf("docker = {%q %q}, want the machine's image and router", cfg.Docker.Image, cfg.Docker.ModelBaseURL)
+	if cfg.Docker.ModelBaseURL != "http://router.example:8192" {
+		t.Errorf("docker.modelBaseURL = %q, want the machine's router", cfg.Docker.ModelBaseURL)
+	}
+	// The image is the exception, and it is empty rather than inherited: it names an image
+	// built from a repository's own Dockerfile, which is one thing the machine cannot know
+	// about a tree. See projectOnlySettings, and the refusal that reads it.
+	if cfg.Docker.Image != "" {
+		t.Errorf("docker.image = %q, want nothing inherited", cfg.Docker.Image)
 	}
 	if want := filepath.Join(root, "repo"); cfg.Docker.WorkDir != want {
 		t.Errorf("docker.workDir = %q, want %q", cfg.Docker.WorkDir, want)
@@ -297,8 +303,10 @@ agents:
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	if neighbor.Docker.Image != "the-machines-image" {
-		t.Errorf("a project that says nothing has docker.image %q, want the machine's", neighbor.Docker.Image)
+	// Its image, though, is nothing at all - not the machine's and not a built-in - because
+	// that one setting is the project's to write and inherits from nowhere.
+	if neighbor.Docker.Image != "" {
+		t.Errorf("a project that says nothing has docker.image %q, want it unwritten", neighbor.Docker.Image)
 	}
 	if got := neighbor.Agents["coder"].Model; got != "the-machines-model" {
 		t.Errorf("a project that says nothing has agents.coder.model %q, want the machine's", got)
@@ -308,13 +316,129 @@ agents:
 	}
 }
 
+// The other half of the split, and the half that matters more than it looks: three of a
+// project's settings describe what that project *is*, so the machine's file is refused for
+// writing them even as a default. Inherited, each one is a project running in a toolchain
+// it never chose and checked by a script written for somebody else's tree - which is not
+// hypothetical: a project on this machine built its code in another project's image for
+// exactly as long as the machine's file named that image and its own said nothing.
+func TestProjectOnlySettingsAreRefusedInTheMachinesFile(t *testing.T) {
+	for _, tc := range []struct{ setting, text string }{
+		{"docker.image", "docker:\n  image: the-machines-image\n"},
+		{"checks.run", "checks:\n  run: go test ./...\n"},
+		// Written with its run so what this case answers is which file may hold it, not
+		// whether the pair is complete: validateChecks has its own test for that.
+		{"checks.image", "checks:\n  run: go test ./...\n  image: the-machines-check-image\n"},
+	} {
+		t.Run(tc.setting, func(t *testing.T) {
+			global := writeGlobal(t, tc.text)
+			t.Chdir(t.TempDir()) // a directory that is not a project, so nothing else is refused
+
+			_, err := loadConfig("")
+			if err == nil {
+				t.Fatalf("loadConfig: err = nil, want %s refused in the machine's file", tc.setting)
+			}
+			// The setting, the file that wrote it, and where it belongs instead.
+			for _, want := range []string{tc.setting, global, "machine's config", "each project's own config.yaml", "nothing inherits it"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("err = %v, want it to say %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+// A project that wrote a config has to name the image its runs start from, because nothing
+// else can: the value names an artifact built from that repository's Dockerfile. The
+// refusal names the file to write it in, and a directory with no config.yaml is not the
+// project being refused - it is not a project, and it is answered elsewhere.
+func TestProjectMustNameItsOwnImage(t *testing.T) {
+	t.Run("a project that wrote no image is refused", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		dir := t.TempDir()
+		const file = "config.yaml"
+		if err := os.WriteFile(filepath.Join(dir, file), []byte("docker:\n  workDir: .\n"), 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		t.Chdir(dir)
+
+		_, err := loadConfig("")
+		if err == nil {
+			t.Fatal("loadConfig: err = nil, want a project with no docker.image refused")
+		}
+		for _, want := range []string{"docker.image", filepath.Join(dir, file), "nothing supplies it by default"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("err = %v, want it to say %q", err, want)
+			}
+		}
+	})
+
+	t.Run("the project's own image is the one that is read", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		writeLocal(t, "docker:\n  image: its-own-image\n")
+
+		cfg, err := loadConfig("")
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		if cfg.Docker.Image != "its-own-image" {
+			t.Errorf("docker.image = %q, want the project's own", cfg.Docker.Image)
+		}
+	})
+
+	// The load `serve` makes: the machine's file and no project's. It starts no container
+	// of its own, so it has no image to demand, and each project it opens is asked on its
+	// own account. Refusing this one would make a server unable to boot.
+	t.Run("a load with no project is not refused for it", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		t.Chdir(t.TempDir())
+
+		cfg, err := loadConfig("")
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		if cfg.Docker.Image != "" {
+			t.Errorf("docker.image = %q, want the empty string a server with no project holds", cfg.Docker.Image)
+		}
+	})
+}
+
+// Which settings the machine's file may not write even as a default. Everything else a
+// project owns stays defaultable, because a default of those says how the machine does a
+// thing and every path among them is still measured against the project's own directory.
+func TestProjectOnlyReasonClassifiesEachSetting(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{"docker.image", true},
+		{"checks.run", true},
+		{"checks.image", true},
+
+		{"docker.workDir", false},
+		{"docker.agentDir", false},
+		{"docker.modelBaseURL", false},
+		{"docker.mounts", false},
+		{"agent.logDir", false},
+		{"agents.coder.model", false},
+		{"mailbox.active", false},
+		{"mailbox.poll", false},
+		{"server.port", false}, // the server's own, refused the other way round
+	} {
+		if _, ok := projectOnlyReason(tc.path); ok != tc.want {
+			t.Errorf("projectOnlyReason(%q) = %v, want %v", tc.path, ok, tc.want)
+		}
+	}
+}
+
 // machineYamlHoldingEveryProjectSetting is a machine's file that sets one value at every
-// project level there is, under the one directory, so a project that says nothing has
-// every one of them to inherit and a test can name which one it moved.
+// project level the machine may default, under the one directory: a project that says
+// nothing has every one of them to inherit, and a test can name which one it moved. The
+// image is the project setting deliberately absent, because the machine's file is refused
+// for writing it and nothing inherits it: see projectOnlySettings.
 func machineYamlHoldingEveryProjectSetting(root string) string {
 	return fmt.Sprintf(`
 docker:
-  image: the-machines-image
   workDir: %[1]s/repo
   agentDir: %[1]s/agent-dir
   modelBaseURL: http://router.example:8192

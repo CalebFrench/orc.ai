@@ -78,7 +78,9 @@ func writeProjectFile(t *testing.T, dir string) {
 			t.Fatalf("mkdir %s: %v", filepath.Join(dir, "tickets", name), err)
 		}
 	}
-	const body = "# A project's own config: the mailbox is this directory's tickets.\n" +
+	const body = "# A project's own config: the image its runs start from, and the mailbox that is\n" +
+		"# this directory's tickets.\n" +
+		"docker:\n  image: " + defaultProjectImage + "\n" +
 		"mailbox:\n" +
 		"  blocked: ./tickets/blocked\n" +
 		"  active: ./tickets/active\n" +
@@ -705,10 +707,12 @@ func TestServeNeedsNoProjectUnderIt(t *testing.T) {
 			strings.Join(fromProject.Server.Projects, "\n"), got)
 	}
 
-	// And a project's own settings stay out of it. docker.image is a setting the machine
-	// gives and a project may override: standing in a project that overrides it must not
-	// make that override the server's, because the server's other projects would run on
-	// it. The directory a server starts in is where it was started, not a config layer.
+	// And a project's own settings stay out of it. docker.image is a project's setting in
+	// the strict sense now - the machine's file is refused for writing it - so this is the
+	// sharper version of the same question: standing in a project that names one must not
+	// make that image the server's, because the server starts no container of its own and
+	// every project brings its own. The directory a server starts in is where it was
+	// started, not a config layer.
 	project := t.TempDir()
 	if err := os.WriteFile(filepath.Join(project, projectConfigName),
 		[]byte("docker:\n  image: one project's own image\n"), 0o644); err != nil {

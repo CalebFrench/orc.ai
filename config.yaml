@@ -26,6 +26,10 @@
 # sits in, and `-C .` - or no flag at all, here - is what points a command at it.
 
 docker:
+  # The image every run here starts from, built from this repository's own Dockerfile. It is
+  # the project's to name: the machine's config is refused for writing it, and no default
+  # stands behind a project that says nothing.
+  image: orc-ai:latest
   workDir: .
   agentDir: ./orc-agent
   # Appended to the machine's list: the tmpfs and auth.json come from the global file, and

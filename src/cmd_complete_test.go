@@ -956,6 +956,9 @@ func TestCompleteCheckWritesNothingToTheTree(t *testing.T) {
 // without having said how it is checked, and it is the completion that refuses,
 // naming the file to write it in.
 func TestChecksIsTheProjectsOwnSetting(t *testing.T) {
+	// A machine that says nothing, so what this answers is the project's file and not
+	// whatever the person running the test happens to have in ~/.config.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
 	load := func(body string) *OrcAiConfig {
@@ -970,7 +973,7 @@ func TestChecksIsTheProjectsOwnSetting(t *testing.T) {
 		return cfg
 	}
 
-	cfg := load("checks:\n  run: |\n    make check\n  image: gcc:14\n")
+	cfg := load("docker:\n  image: orc-ai-test\nchecks:\n  run: |\n    make check\n  image: gcc:14\n")
 	got, err := resolveChecks(cfg)
 	if err != nil {
 		t.Fatalf("resolveChecks: %v", err)
@@ -1002,11 +1005,22 @@ func TestChecksIsTheProjectsOwnSetting(t *testing.T) {
 		}
 	}
 
-	// A script with no image anywhere is a container with no name to be made from.
-	// The daemon answers that with `no image` and nothing after it, so the two
-	// settings that emptied it are named here instead.
-	cfg = load("checks:\n  run: make check\n  image: \"\"\ndocker:\n  image: \"\"\n")
-	if _, err := resolveChecks(cfg); err == nil {
+	// A script with no image anywhere is a container with no name to be made from, and an
+	// explicitly empty docker.image is that absence written down rather than left out. The
+	// load says so, naming the file to fix: a completion is a long way to go to find it out.
+	if err := os.WriteFile(path, []byte("checks:\n  run: make check\n  image: \"\"\ndocker:\n  image: \"\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(path); err == nil || !strings.Contains(err.Error(), "docker.image") {
+		t.Errorf("loadConfig with both images emptied = %v, want a refusal naming docker.image", err)
+	}
+
+	// The completion refuses the same absence in a config it was handed rather than read, and
+	// names the two settings that could have filled it - the daemon answers an empty name with
+	// `no image` and nothing after it.
+	handed := &OrcAiConfig{projectFile: path}
+	handed.Checks.Run = "make check\n"
+	if _, err := resolveChecks(handed); err == nil {
 		t.Fatal("resolveChecks with both images emptied = nil, want a refusal")
 	} else {
 		for _, want := range []string{"checks.image", "docker.image", path} {

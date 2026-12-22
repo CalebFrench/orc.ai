@@ -41,7 +41,14 @@ import (
 func projectFileWithDirs(t *testing.T, dir, model, agentDir, logDir string) {
 	t.Helper()
 
-	body := "mailbox:\n" +
+	// The image first, and beside it the agent directory when the test names one: a
+	// project has to say the image itself, and one `docker:` block is the only way to say
+	// both.
+	body := "docker:\n  image: " + defaultProjectImage + "\n"
+	if agentDir != "" {
+		body += "  agentDir: " + agentDir + "\n"
+	}
+	body += "mailbox:\n" +
 		"  blocked: ./tickets/blocked\n" +
 		"  active: ./tickets/active\n" +
 		"  complete: ./tickets/complete\n" +
@@ -49,9 +56,6 @@ func projectFileWithDirs(t *testing.T, dir, model, agentDir, logDir string) {
 		"  coder:\n" +
 		"    provider: proxy\n" +
 		"    model: " + model + "\n"
-	if agentDir != "" {
-		body += "docker:\n  agentDir: " + agentDir + "\n"
-	}
 	if logDir != "" {
 		body += "agent:\n  logDir: " + logDir + "\n"
 	}

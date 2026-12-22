@@ -107,7 +107,9 @@ func newUsageMailbox(t *testing.T) usageMailbox {
 	root := t.TempDir()
 	t.Chdir(root)
 
-	const body = `agents:
+	const body = `docker:
+  image: orc-ai-test
+agents:
   coder:
     provider: fake
     model: fake-model

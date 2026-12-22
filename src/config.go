@@ -698,13 +698,40 @@ func (l configLevel) String() string {
 // serverSettings is the whole of the split: the settings a process can only have one
 // of, each with the reason it is the process's rather than the tree's. Everything the
 // config can set that is not in here is a project's, and the machine's value of it is
-// the default a project inherits.
+// the default a project inherits - except for the settings listed in
+// projectOnlySettings, which inherit nothing.
 var serverSettings = map[string]string{
 	"server.port":      "a process binds one port, and every container it starts is told that one",
 	"server.projects":  "the projects one server watches belong to that process, not to a tree",
 	"agent.max":        "it holds to one number of containers up on this machine at once, counted across every project",
 	"agent.showEvents": "one process renders every log line the same way",
 	"mailbox.poll":     "a process scans on one cadence, and it cannot scan two",
+}
+
+// projectOnlySettings are the project's settings that the machine's file may not write
+// even as a default. They are the exception to the rule above, and they are separate
+// because inheriting is not always harmless: the machine's value of most settings says
+// how this machine does a thing, which a project can live with, while the value of these
+// says what a project *is* - the image its containers are built from, the script that
+// decides its tree is sound. Inherited, each is a project running a toolchain it never
+// chose, checked by a script written for somebody else's language: that is how one
+// project came to build its code in another project's image with its own never written.
+//
+// Nothing supplies them, so a project that leaves one out is answered where the setting
+// is asked for - validateImage at load, which makes the project invalid and skips its
+// claims, and resolveChecks at the completion that needs the script.
+var projectOnlySettings = map[string]string{
+	"docker.image": "it names an image built from this repository's own Dockerfile, so a machine-wide value has every project running in somebody else's toolchain",
+	"checks.run":   "it is how one project decides its own tree is sound, and a machine-wide script is the hardcoded gate this setting replaced, arriving by inheritance instead of by name",
+	"checks.image": "it names the image one project's check runs in, and it means nothing without that project's own checks.run",
+}
+
+// projectOnlyReason answers, for a dotted setting path spelled the way configDiff spells
+// them, whether the machine's file may write it even as a default, and the reason it may
+// not.
+func projectOnlyReason(path string) (string, bool) {
+	reason, ok := projectOnlySettings[path]
+	return reason, ok
 }
 
 // settingLevel answers, for a dotted setting path spelled the way configDiff spells
@@ -770,6 +797,12 @@ type OrcAiConfig struct {
 	// about a project's own setting can name the file to write it in, which is the only
 	// advice a person can follow. A load with no project (`serve`) leaves it empty.
 	projectFile string
+
+	// projectWritten says whether that file was there to read. It is what separates a
+	// project that left one of its own settings out - refused, because the setting is the
+	// project's to write - from a directory that is not a project at all, which is
+	// answered by missingProjectConfig instead. Unexported, and no setting of any kind.
+	projectWritten bool
 
 	// Git is where runs get a tree of their own: every agent runs in a worktree of the
 	// repository docker.workDir sits in, at <git.worktreeDir>/<task id> on a branch named
@@ -838,6 +871,11 @@ type OrcAiConfig struct {
 
 	Docker struct {
 		// Image is the container image every run starts from.
+		//
+		// It is the project's to write and nobody else's to supply: project-only, so the
+		// machine's file is refused for naming it and no default stands behind a project
+		// that says nothing. The value names an artifact built from that repository's own
+		// Dockerfile, which is the one thing a machine cannot know about a tree.
 		//
 		// reload: named when a container is created, so the next run is the one on
 		// the new image and a container already up keeps the one it was started from.
@@ -1078,7 +1116,8 @@ func loadLayers(serverFile, projectFile, base string, policy projectConfigPolicy
 	// 8765 because agent containers reach the MCP endpoint through
 	// host.docker.internal, and this is the port open to them.
 	cfg.Server.Port = 8765
-	cfg.Docker.Image = "orc-ai"
+	// No image here, and no machine-wide one either: see projectOnlySettings and
+	// validateImage. A default would be a project running a toolchain it never named.
 	cfg.Docker.WorkDir = "."
 	cfg.Docker.AgentDir = "./orc-agent"
 	cfg.Agent.ShowThinking = true
@@ -1119,6 +1158,12 @@ func loadLayers(serverFile, projectFile, base string, policy projectConfigPolicy
 		} else {
 			cfg.projectFile = projectFile
 		}
+		// And whether it was there at all, which is what tells a project that left a
+		// setting out from a directory that is not a project: the first is refused its
+		// settings, the second is refused by missingProjectConfig.
+		if _, err := os.Stat(projectFile); err == nil {
+			cfg.projectWritten = true
+		}
 		layers = append(layers, configLayerFile{projectFile, policy == projectConfigOptional, projectLayer})
 	}
 
@@ -1145,6 +1190,9 @@ func loadLayers(serverFile, projectFile, base string, policy projectConfigPolicy
 		return nil, err
 	}
 	if err := cfg.validateChecks(); err != nil {
+		return nil, err
+	}
+	if err := cfg.validateImage(); err != nil {
 		return nil, err
 	}
 	if err := cfg.Agent.Decision.validate(); err != nil {
@@ -1226,6 +1274,9 @@ func decodeConfig(path string, cfg *OrcAiConfig, level configLayer) error {
 	if err := refuseServerSettingsIn(path, level, data); err != nil {
 		return err
 	}
+	if err := refuseProjectOnlyIn(path, level, data); err != nil {
+		return err
+	}
 	cfg.applyMountLists(lower)
 	return nil
 }
@@ -1237,8 +1288,9 @@ func decodeConfig(path string, cfg *OrcAiConfig, level configLayer) error {
 // everybody - which is why the refusal names the setting, the file that wrote it and
 // the reason, rather than letting the value pass and stand for nothing.
 //
-// The machine's layer is not checked. It holds the server's settings, and what it
-// holds of a project's is the default every project inherits.
+// The machine's layer holds the server's settings, so this question is not put to it -
+// but another is, by refuseProjectOnlyIn, because what it holds of a project's settings
+// is the default every project inherits and some settings must not be inherited.
 //
 // A reload reports this the way it reports any other load failure, so the live config
 // keeps serving; see configHolder.reload.
@@ -1264,6 +1316,38 @@ func refuseServerSettingsIn(path string, level configLayer, data []byte) error {
 		return nil
 	}
 	return fmt.Errorf("config: %s is a project's config, so it cannot set %s; the machine's config is where that belongs",
+		path, strings.Join(bad, "; "))
+}
+
+// refuseProjectOnlyIn is the other half of the same question: the settings that describe
+// what a project *is* - the image its containers are built from, the script that decides
+// its tree is sound - may not be written by the machine's file even as a default, because
+// a default of those is obeyed by every project and chosen by none. The refusal names the
+// setting, the file that wrote it and the reason, the way the project layer's refusal
+// does, and sends the person to the file where the setting means what it says.
+//
+// A project's layer is not asked this: that is exactly where these belong.
+func refuseProjectOnlyIn(path string, level configLayer, data []byte) error {
+	if level != machineLayer {
+		return nil
+	}
+	written, err := settingPathsIn(data)
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+
+	var bad []string
+	for _, setting := range written {
+		reason, ok := projectOnlyReason(setting)
+		if !ok {
+			continue
+		}
+		bad = append(bad, fmt.Sprintf("%s, because %s", setting, reason))
+	}
+	if len(bad) == 0 {
+		return nil
+	}
+	return fmt.Errorf("config: %s is the machine's config, so it cannot set %s; each project's own config.yaml is where that belongs, and nothing inherits it",
 		path, strings.Join(bad, "; "))
 }
 
@@ -1678,6 +1762,23 @@ func (c *OrcAiConfig) validateChecks() error {
 		return errors.New("config: checks.image is set with no checks.run: it names an image to run the project's check in and leaves the check unwritten")
 	}
 	return nil
+}
+
+// validateImage requires a project that wrote a config to name the image its runs start
+// from. There is no default and nothing inherited: the value names an artifact built from
+// that repository's own Dockerfile, so a machine-wide one - or a built-in one - is a
+// project running in a toolchain it never chose and, worse, one whose absence looks like
+// a working configuration right up until a container starts.
+//
+// A load with no project file is not refused. `serve` reads the machine's config and no
+// project's, starts no container of its own, and opens each project on its own account,
+// where this bites; and a directory with no config.yaml is not a project that forgot its
+// image, which is why projectWritten is the guard rather than the name of a file.
+func (c *OrcAiConfig) validateImage() error {
+	if !c.projectWritten || strings.TrimSpace(c.Docker.Image) != "" {
+		return nil
+	}
+	return fmt.Errorf("config: %s does not say docker.image: it names the image this project's runs start from, and that image is built from this repository's own Dockerfile, so nothing supplies it by default. Write it beside docker.workDir, and build what it names", c.projectFile)
 }
 
 // checkMountSources says, before a task is claimed, whether every declared mount

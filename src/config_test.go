@@ -59,9 +59,30 @@ func mountListOf(entries ...Mount) MountList {
 	return MountList{Entries: entries}
 }
 
+// defaultProjectImage is the image every project layer the tests write names. A project
+// has to name one: docker.image is its own in the strict sense, neither defaulted nor
+// inherited (projectOnlySettings, validateImage), and a fixture that left it out would
+// fail for a reason its test is not about.
+const defaultProjectImage = "the-project-image"
+
+// withProjectImage says that one thing on a project body that does not say it, set beside
+// the `docker:` block the body already wrote when it has one. A body naming an image of
+// its own comes back untouched, so the tests about the image still write what they test.
+func withProjectImage(text string) string {
+	if strings.Contains(text, "image:") {
+		return text
+	}
+	if i := strings.Index(text, "docker:"); i >= 0 {
+		at := i + len("docker:")
+		return text[:at] + "\n  image: " + defaultProjectImage + text[at:]
+	}
+	return "docker:\n  image: " + defaultProjectImage + "\n" + text
+}
+
 func writeLocal(t *testing.T, text string) string {
 	t.Helper()
 
+	text = withProjectImage(text)
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 		t.Fatalf("write: %v", err)
@@ -221,7 +242,10 @@ func TestBothFilesAreOptional(t *testing.T) {
 	// machine where two projects both said nothing would run one container in total,
 	// with each server waiting on the other's. See TestTheDefaultMachineCapDoesNot
 	// SerialiseTheMachine for what the number means to a poll.
-	if cfg.Server.Port != 8765 || cfg.Docker.Image != "orc-ai" || cfg.Agent.Max != 4 {
+	// No image among the defaults, and that is the point: it names an artifact built from a
+	// repository's own Dockerfile, so a default of it would be a guess about somebody else's
+	// tree. See projectOnlySettings and validateImage.
+	if cfg.Server.Port != 8765 || cfg.Docker.Image != "" || cfg.Agent.Max != 4 {
 		t.Errorf("cfg = %+v, want the built-in defaults", cfg)
 	}
 	// The preamble is a default like the rest: agents get told where they are and
@@ -775,7 +799,7 @@ var mountListPlaces = []struct {
 		name: "docker.mounts",
 		layer: func(entries string) string {
 			if entries == "" {
-				return "docker:\n  image: orc-ai\n"
+				return "" // a layer that writes no key at all
 			}
 			return "docker:\n  mounts: " + entries + "\n"
 		},
@@ -913,7 +937,7 @@ func TestMountListsLayerAcrossLayers(t *testing.T) {
 // never sees the alias itself - an anchored list and a reference to it are read the same
 // way, tag and entries alike.
 func TestMountListAliasIsFollowedToItsSequence(t *testing.T) {
-	writeGlobal(t, "docker:\n  image: orc-ai\n")
+	writeGlobal(t, "") // the machine says nothing, and needs to say less than a project
 	writeLocal(t, `
 docker:
   mounts: &shared

@@ -1370,6 +1370,7 @@ func decidedConfigYaml(cfg *OrcAiConfig, routerURL string, hops int) string {
     model: decide-1
 
 docker:
+  image: orc-ai-test
   modelBaseURL: %s
 
 mailbox:

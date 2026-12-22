@@ -26,6 +26,9 @@ import (
 // approveConfig is the config the command tests write: two agents, each with the
 // provider and model validateAgents insists on, and nothing else, so the mailbox
 // directories are the defaults under the test's own working directory.
+// approveConfig is the machine's half of the fixture below: the two agents `approve` may
+// name, which a machine may default and a project may override. It holds no image, because
+// the machine's file is refused for writing one.
 const approveConfig = `agents:
   coder:
     provider: fake
@@ -47,15 +50,27 @@ func newApproveMailbox(t *testing.T) approveMailbox {
 	t.Helper()
 	t.Chdir(t.TempDir())
 
-	path := "config.yaml"
-	if err := os.WriteFile(path, []byte(approveConfig), 0o644); err != nil {
-		t.Fatalf("write config: %v", err)
+	// Two files, because the command reads two layers: `-config` names the machine's, and the
+	// project is the working directory's own config.yaml. One file cannot be both - the
+	// machine's half is refused for writing docker.image, which is the project's to name - so
+	// the fixture writes the pair the way a server would find them.
+	const machineFile = "machine.yaml"
+	if err := os.WriteFile(machineFile, []byte(approveConfig), 0o644); err != nil {
+		t.Fatalf("write the machine's config: %v", err)
 	}
-	cfg, err := loadConfig(path)
+	if err := os.WriteFile(projectConfigName,
+		[]byte("docker:\n  image: "+defaultProjectImage+"\n"), 0o644); err != nil {
+		t.Fatalf("write the project's config: %v", err)
+	}
+	wd, err := os.Getwd()
 	if err != nil {
-		t.Fatalf("loadConfig: %v", err)
+		t.Fatalf("pwd: %v", err)
 	}
-	return approveMailbox{cfg: cfg, cfgPath: path}
+	cfg, err := loadLayers(machineFile, projectConfigName, wd, projectConfigRequired)
+	if err != nil {
+		t.Fatalf("loadLayers: %v", err)
+	}
+	return approveMailbox{cfg: cfg, cfgPath: machineFile}
 }
 
 // draft writes <id><ext>.draft in the blocked directory, the way task new leaves

@@ -1,23 +1,28 @@
 // This file is the `complete` subcommand: the three git commands and a rename
-// that finish a ticket by hand, done in one step and refused together when any
-// one of them does not hold. Git on the host, the same way the worktrees are
-// cut - no agent, no container, and nothing is ever pushed.
+// that finish a ticket by hand, done in one step and refused together when
+// any one of them does not hold. Git on the host, the same way the worktrees
+// are cut, and nothing is ever pushed. The one thing here that does not run
+// on the host is the check of the merged tree: that is the project's own
+// script, in a container of its own - see projectCheck below.
 package main
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/CalebFrench/docker"
 	"github.com/CalebFrench/task"
+	"github.com/moby/moby/api/types/mount"
 )
 
 const completeUsage = `Usage:
@@ -46,9 +51,22 @@ A failure is a refusal that removes nothing:
     and an uncommitted edit would not survive a command that reports success
   - a dirty main is refused for the same reason, and one more: the reset a
     failed check performs is a reset --hard
-  - a merged main that does not build, vet, pass gofmt -l or pass its tests
-    is reset to the commit it had before the merge; nothing is removed and
-    the ticket stays in blocked/
+  - a project that declares no checks.run is refused before anything is
+    merged, with the setting and the file it belongs in named
+  - a check that cannot run - no docker daemon answering, no image to run
+    it in - is refused before anything is merged, with the daemon's reason
+  - a merged main that fails the project's own check is reset to the commit it
+    had before the merge; nothing is removed and the ticket stays in blocked/,
+    and the whole of the check's output is in the refusal
+
+The check is the project's, not this program's. checks.run in the project's
+config.yaml is a shell script, run after the merge in a container made from
+checks.image - or from docker.image when that is unset - with the repository
+mounted read-only at /work and its caches under /tmp, so the script starts at
+the repository's root and has nowhere to write but /tmp. Its exit code is the
+answer. Nothing is built, formatted or tested by the command itself, and the
+host needs no toolchain for any of it: a project that has not written
+checks.run cannot be completed.
 
 A branch that is already in main moves the ticket without a second merge
 commit and says so; a ticket with no branch - work that was never committed
@@ -229,6 +247,19 @@ func completeTaskLocked(cfg *OrcAiConfig, repo, ref string, out io.Writer) (int,
 		}
 	}
 
+	// The project's check is read, and the daemon is asked about the image,
+	// before the merge rather than at the moment of running it. Both of those
+	// can fail, and a completion that cannot check the tree must not merge first
+	// and shrug afterwards: refused here, nothing has happened yet, so the
+	// refusal removes nothing because there is nothing to remove.
+	check, err := resolveChecks(cfg)
+	if err != nil {
+		return 1, err
+	}
+	if err := check.reachable(); err != nil {
+		return 1, fmt.Errorf("the project's check cannot run, so nothing is merged: %v", err)
+	}
+
 	preMerge, err := git(repo, "rev-parse", "HEAD")
 	if err != nil {
 		return 1, err
@@ -242,15 +273,26 @@ func completeTaskLocked(cfg *OrcAiConfig, repo, ref string, out io.Writer) (int,
 		fmt.Fprintf(out, "orc.ai complete: branch %s is already in main; no merge commit\n", id)
 	}
 
-	// The merged main is checked before the ticket moves: a merge that lands a
-	// red main is the same kind of refusal as a conflict, one step later. The
-	// reset is to the pre-merge commit - nothing has been pushed, and the
-	// branch still holds the work - and nothing else is removed.
-	if err := postMergeCheck(filepath.Join(repo, "src")); err != nil {
-		if _, rerr := gitRun(repo, "reset", "--hard", preMerge); rerr != nil {
-			return 1, fmt.Errorf("the merged main fails its checks, and resetting main to %s failed: %v; the failures were:\n%s", preMerge, rerr, err)
+	// The merged main is checked by the project's own script before the ticket
+	// moves: a merge that lands a red main is the same kind of refusal as a
+	// conflict, one step later. The reset is to the pre-merge commit - nothing
+	// has been pushed, and the branch still holds the work - and nothing else is
+	// removed. The whole of the script's output goes into the refusal, so the
+	// answer to a red main is every failure the script reported rather than the
+	// first of them.
+	if err := check.run(repo); err != nil {
+		// A red tree and a check that never ran have the same outcome - main goes
+		// back - and a different first line, because the two send a person to two
+		// different places: one to the suite, one to the daemon.
+		why, said := "the merged main fails its checks", "The failures were"
+		var notRun checkNotRun
+		if errors.As(err, &notRun) {
+			why, said = "the merged main was never checked at all", "The reason was"
 		}
-		return 1, fmt.Errorf("the merged main fails its checks; main was reset to %s, nothing was removed, and the ticket stays in blocked/. The failures were:\n%s", preMerge, err)
+		if _, rerr := gitRun(repo, "reset", "--hard", preMerge); rerr != nil {
+			return 1, fmt.Errorf("%s, and resetting main to %s failed: %v; %s:\n%s", why, preMerge, rerr, said, err)
+		}
+		return 1, fmt.Errorf("%s; main was reset to %s, nothing was removed, and the ticket stays in blocked/. %s:\n%s", why, preMerge, said, err)
 	}
 
 	to, err := moveTask(from, cfg.Mailbox.Complete, exts)
@@ -510,82 +552,167 @@ func mergeBranchIntoMain(repo, branch, preMerge string) (bool, string, error) {
 	return true, mergedAt, nil
 }
 
-// postMergeCheck runs the checks a merged main has to pass before the ticket
-// may move: go build, go vet, gofmt -l and go test, from the repository's src
-// directory, where the module lives. It collects every failure, because the
-// answer to a red main is the whole list, not the first line of it.
+// The check a completion runs is the project's own.
 //
-// The go commands write into the tree they check: go build leaves the main
-// package's binary in its directory. The check is responsible for what it
-// makes - whatever the tree did not have before the run is the check's, and
-// it is taken back before the answer is given, so the tree is what the merge
-// made of it and nothing else.
-func postMergeCheck(srcDir string) error {
-	if fi, err := os.Stat(srcDir); err != nil || !fi.IsDir() {
-		return fmt.Errorf("no module to check at %s", srcDir)
-	}
+// What used to be hardcoded here - go build, go vet, gofmt -l, go test - was
+// this repository's build standing inside the orchestrator, and it gave every
+// other project one of two wrong answers: a red main because `go` is not
+// installed, or a green one because something called `go` happened to exist.
+// The setting is the project's now, and so is the toolchain: the script runs
+// in a container made from the project's image, which is why the host needs
+// no toolchain of its own to finish a ticket.
+//
+// Three moments, in this order:
+//
+//   - resolveChecks reads checks.run and checks.image, and refuses a project
+//     that has written neither. Nothing has been merged when it refuses.
+//   - reachable asks the daemon, still before the merge, whether it can be
+//     reached and whether it holds the image.
+//   - run is the container itself, on the merged tree. Its exit code is the
+//     answer, and its whole output is what a refusal says.
+//
+// The tree is mounted read-only and the caches under /tmp are the only place
+// the script may write. That is why nothing here snapshots the tree and
+// nothing here takes back what the check left: a script that cannot write
+// into the repository leaves nothing to take back, and what it does write
+// lands under /tmp, gone with the container.
+type projectCheck struct {
+	// script is checks.run, exactly as the project wrote it, run as one sh
+	// script.
+	script string
+	// image is checks.image, or docker.image when that is unset.
+	image string
+}
 
-	before, err := dirtyFiles(srcDir)
+// checkWorkDir is where the merged repository is mounted for the check and
+// where the script starts: the same target an agent's tree is mounted at, so
+// a project's check and its agents see a tree at one path.
+const checkWorkDir = "/work"
+
+// checkProbeTimeout bounds the pre-merge look at the daemon. The check itself
+// gets as long as the project's script takes, which is the project's decision
+// rather than this one's; the probe is one request, and a daemon that will
+// not answer it is refused rather than waited on.
+const checkProbeTimeout = 10 * time.Second
+
+// imageReady is the pre-merge probe, a package variable the way every other
+// daemon call in this package is, so a test can put the daemon out of reach
+// without its fixtures having to be refused one.
+var imageReady = docker.ImageReady
+
+// resolveChecks is the project's check read off its config, and the refusal
+// for a project that has not written one. There is no default: an unset
+// checks.run is not a project that wants no checks, it is a project that has
+// not said, and completing it would be a merge reporting success on nothing
+// at all. The refusal names the setting and the file it belongs in, because
+// "write it there" is the only advice a person can follow from a refusal -
+// and an empty checks.run is refused in the same words, since running no
+// checks is a decision a person writes down as one and an empty string is not
+// that sentence.
+//
+// The image is settled here too: checks.image, or docker.image when that is
+// unset, and a refusal when neither is left to name - because the daemon's
+// answer to an empty image is `no image` with nothing after it, which tells a
+// person nothing they can act on.
+func resolveChecks(cfg *OrcAiConfig) (projectCheck, error) {
+	// The file a refusal points at: the project's own config.yaml, or - for a
+	// load that had none - the words for the file that should hold it.
+	file := cfg.projectFile
+	if file == "" {
+		file = "the project's config.yaml"
+	}
+	if strings.TrimSpace(cfg.Checks.Run) == "" {
+		return projectCheck{}, fmt.Errorf("checks.run is not written in %s, or it is written empty, which is refused the same way - so the merged main has nothing to be checked against and nothing will be merged. Write the script there, beside docker.workDir - checks: {run: ...} - and say what this project does to decide its tree is sound: running no checks is a decision a person writes down as one, and nothing written is not that sentence", file)
+	}
+	image := strings.TrimSpace(cfg.Checks.Image)
+	if image == "" {
+		image = strings.TrimSpace(cfg.Docker.Image)
+	}
+	if image == "" {
+		return projectCheck{}, fmt.Errorf("the project's check has no image to run in: checks.image is empty in %s and so is the docker.image it falls back on. Name one of them", file)
+	}
+	return projectCheck{script: cfg.Checks.Run, image: image}, nil
+}
+
+// reachable is the pre-merge question: whether the daemon answers at all, and
+// whether it holds the image the check's container is to be made from. It is
+// asked before the merge because the alternative is worse by a wide margin -
+// a completion that merges, then finds it has no way to check what it merged,
+// leaving a person to choose between an unchecked main and an undo.
+func (c projectCheck) reachable() error {
+	ctx, cancel := context.WithTimeout(context.Background(), checkProbeTimeout)
+	defer cancel()
+	return imageReady(ctx, c.image)
+}
+
+// containerSpec is the check's container: the project's image, the merged
+// repository read-only at /work, the script as the whole of what runs, and
+// the caches the script needs under /tmp.
+//
+// The entrypoint is said out loud because the image's entrypoint is pi. Cmd
+// on its own would be arguments to pi - a run rather than a check - so the
+// container names the program it runs and leaves Cmd to be its arguments: sh
+// -e -c, so the first command of the script that fails ends the script and
+// the completion with it.
+func (c projectCheck) containerSpec(repo string) docker.ContainerSpec {
+	return docker.ContainerSpec{
+		Image:      c.image,
+		Entrypoint: []string{"sh"},
+		Cmd:        []string{"-e", "-c", c.script},
+		WorkDir:    checkWorkDir,
+		// HOME is /tmp for the reason an agent's is: the container runs as the
+		// host's uid, which has no passwd entry in the image, so Docker answers "/"
+		// and nothing is writable there. Every cache the script's tools keep lands
+		// under /tmp with the build cache, and goes with the container.
+		Env: []string{
+			"HOME=" + containerHome,
+			"GOCACHE=" + containerHome + "/go-build",
+			"TMPDIR=" + containerHome,
+		},
+		// The repository as the merge left it, and nothing the check can do to it.
+		Mounts: []mount.Mount{{
+			Type:     mount.TypeBind,
+			Source:   repo,
+			Target:   checkWorkDir,
+			ReadOnly: true,
+		}},
+		User: fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
+		// No managed-by labels. A check container is not a run: the machine's cap
+		// is counted from containers carrying them, so a labelled check would hold
+		// a slot no gate reserved for it and make another container wait on a check
+		// that ends in seconds.
+	}
+}
+
+// checkNotRun is the failure that is not a red tree: the container could not be
+// made, or could not be waited on, so nothing judged the merge at all. It is a
+// type rather than a sentence because the caller has to tell the two apart - the
+// refusal it gives for a suite that said no and for a check that never started
+// are the same reset said in two different voices.
+type checkNotRun struct{ err error }
+
+func (e checkNotRun) Error() string { return e.err.Error() }
+func (e checkNotRun) Unwrap() error { return e.err }
+
+// run is the check: one container, the whole of its output kept, and its exit
+// code answered with. A container that could not be started is the same kind
+// of failure - the tree goes unchecked, so the ticket does not move - but it
+// is named as what it is, because "the daemon refused" and "the suite is red"
+// send a person to two different places.
+func (c projectCheck) run(repo string) error {
+	var out bytes.Buffer
+	code, err := runContainer(context.Background(), c.containerSpec(repo), &out, &out)
 	if err != nil {
-		return err
+		return checkNotRun{fmt.Errorf("the project's check could not run: %v", err)}
 	}
-
-	run := func(args ...string) (string, error) {
-		cmd := exec.Command(args[0], args[1:]...)
-		cmd.Dir = srcDir
-		raw, err := cmd.CombinedOutput()
-		out := strings.TrimSpace(string(raw))
-		if err != nil {
-			if out != "" {
-				return "", fmt.Errorf("%s: %v:\n%s", strings.Join(args, " "), err, out)
-			}
-			return "", fmt.Errorf("%s: %v", strings.Join(args, " "), err)
-		}
-		return out, nil
+	if code == 0 {
+		return nil
 	}
-
-	var failures []string
-	for _, args := range [][]string{
-		{"go", "build", "./..."},
-		{"go", "vet", "./..."},
-		{"go", "test", "./..."},
-	} {
-		if _, err := run(args...); err != nil {
-			failures = append(failures, err.Error())
-		}
+	body := strings.TrimRight(out.String(), "\n")
+	if body == "" {
+		body = "(the script wrote nothing)"
 	}
-	// gofmt -l exits zero even when it names files: any file it lists is a
-	// failure, because the tree a merge lands is the tree that goes forward.
-	if files, err := run("gofmt", "-l", "."); err != nil {
-		failures = append(failures, err.Error())
-	} else if files != "" {
-		failures = append(failures, "gofmt -l: not gofmt clean: "+strings.Join(strings.Fields(files), ", "))
-	}
-	// Take the tree back to what the merge made of it: every file the checks
-	// made in it is gone. The paths are rooted at the repository, which is
-	// where the removal has to start from.
-	root, err := repoRoot(srcDir)
-	if err != nil {
-		return err
-	}
-	if now, err := dirtyFiles(srcDir); err == nil {
-		kept := make(map[string]bool, len(before))
-		for _, f := range before {
-			kept[f] = true
-		}
-		for _, f := range now {
-			if kept[f] {
-				continue
-			}
-			if rerr := os.Remove(filepath.Join(root, f)); rerr != nil {
-				failures = append(failures, "the check left "+f+" behind and it could not be removed: "+rerr.Error())
-			}
-		}
-	}
-	if len(failures) > 0 {
-		return errors.New(strings.Join(failures, "\n"))
-	}
-	return nil
+	return fmt.Errorf("the project's check failed with exit %d:\n%s", code, body)
 }
 
 // dirtyFiles names the files that stand in the way: status --porcelain, one

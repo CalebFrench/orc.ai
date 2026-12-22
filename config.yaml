@@ -35,6 +35,36 @@ docker:
     - {source: /home/cfrench/src/orc.ai/orc-agent/models.json, target: /tmp/.pi/agent/models.json}
     - {source: /home/cfrench/src/orc.ai/orc-agent/mcp.json, target: /tmp/.pi/agent/mcp.json}
 
+# How this project decides its tree is sound. `orc.ai complete` runs this script after it
+# merges a ticket's branch into main and before the ticket may move: the first command that
+# exits non-zero fails the completion, main goes back to the commit it had before the merge,
+# and the whole of the output goes into the refusal. There is no default for it, so a project
+# that writes no checks.run cannot be completed - a merge nobody checked must not look like a
+# merge that passed, and "no checks" is a decision a person writes down as one rather than one
+# the tool takes from a blank.
+#
+# It runs in a container made from checks.image - unset below, so docker.image, the image
+# every run starts from - with this repository mounted read-only at /work and HOME, GOCACHE
+# and TMPDIR under /tmp. That is why finishing a ticket needs only the daemon and the image:
+# the host carries no go toolchain and no C compiler for it, and nothing the check builds can
+# land in the tree, because the tree cannot be written to.
+#
+# `sh -e`, starting at the repository's root whatever docker.workDir says (here they are one
+# directory), so the `cd src` below is load-bearing and not decoration: this module lives in
+# src/, and `go build ./...` at the repository root dies with "directory prefix . does not
+# contain main module or its selected dependencies". Transcribe the shape of the example in
+# the ticket without the cd and every completion in this project goes red.
+# And because -e stops at the first command that fails, a script that wants every failure
+# named in one run has to collect them itself - the shape of that is the gofmt pair below.
+checks:
+  run: |
+    cd src
+    go build ./...
+    go vet ./...
+    unformatted=$(gofmt -l .)
+    test -z "$unformatted" || { printf 'not gofmt clean:\n%s\n' "$unformatted"; exit 1; }
+    go test ./...
+
 agent:
   logDir: ./logs
 

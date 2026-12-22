@@ -50,6 +50,13 @@ type ContainerSpec struct {
 	Env     []string
 	Mounts  []mount.Mount
 
+	// Entrypoint replaces the image's entrypoint. Cmd alone cannot say what the
+	// container runs, because the image's own entrypoint is prepended to it: the
+	// orc.ai image starts pi, so a container that means to run something else -
+	// a project's own check, say - has to name the program it runs and leave Cmd
+	// to be that program's arguments. Empty means the image's entrypoint stands.
+	Entrypoint []string
+
 	// ExtraHosts adds lines to the container's /etc/hosts, as "name:address".
 	// The address "host-gateway" means the host's own gateway address.
 	ExtraHosts []string
@@ -152,6 +159,7 @@ func createContainer(ctx context.Context, cli *client.Client, spec ContainerSpec
 	specConfig := &container.Config{
 		User:       spec.User,
 		Cmd:        spec.Cmd,
+		Entrypoint: spec.Entrypoint,
 		WorkingDir: spec.WorkDir,
 		Env:        spec.Env,
 		Labels:     spec.Labels,
@@ -233,6 +241,31 @@ func runStarted(ctx context.Context, cli *client.Client, id string, spec Contain
 	case res := <-wait.Result:
 		return res.StatusCode, nil
 	}
+}
+
+// ImageReady answers, before a caller commits to anything, the two questions a
+// container run asks of the daemon: can it be reached at all, and does it hold
+// the image the container is to be made from. It pulls nothing - an image is
+// built or fetched by a person's decision, and a completion that quietly pulled
+// one would be a completion running a toolchain nobody chose.
+//
+// The answer is a reason rather than a bool, because the caller refuses with it:
+// a command that must not do the thing it was about to do has to say why in the
+// words the person can act on - start the daemon, or build the image.
+func ImageReady(ctx context.Context, image string) error {
+	cli, err := client.New(client.FromEnv) // honors DOCKER_HOST etc.
+	if err != nil {
+		return fmt.Errorf("the docker daemon cannot be reached: %w", err)
+	}
+	defer cli.Close()
+
+	if _, err := cli.Ping(ctx, client.PingOptions{}); err != nil {
+		return fmt.Errorf("the docker daemon cannot be reached: %w", err)
+	}
+	if _, err := cli.ImageInspect(ctx, image); err != nil {
+		return fmt.Errorf("the docker daemon has no image %s: %w", image, err)
+	}
+	return nil
 }
 
 // Counts is how many of our containers are up right now, in total and per agent.

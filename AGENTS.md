@@ -149,8 +149,10 @@ write nothing to the tree as long as:
 
 A change is handed back only when those commands pass, run from `src/`: `go build ./...`,
 `go vet ./...`, `gofmt -l .` (which must print nothing) and `go test ./...`. The commit agent
-runs the same four, and so does `orc.ai complete` after it merges, so a tree that fails them
-here fails again later with less to go on.
+runs them, and so does the gate that runs after a merge, which is these four written as
+`checks.run` in `config.yaml` - so a tree that fails them here fails again later with less to
+go on. That block, and not this paragraph, is what says what a completion checks; changing
+the gate means editing it.
 
 The exceptions are the commands that rewrite files: `gofmt -w`, `go mod tidy`, `go get`.
 If one of those is what you need and the tree will not take the write, say so in your
@@ -164,6 +166,27 @@ a test that builds a repository has to set up its own environment, the way
 binary). Do not reach for `os.Environ()` in a helper that shells out to git and
 assume it is clean - `TestSuitePassesUnderAmbientGitEnv` fails if the suite ever
 does.
+
+## What a completion checks
+
+`orc.ai complete` merges a finished ticket's branch into `main` and then runs the project's
+own check on the merged tree: `checks.run` in this project's `config.yaml`, one shell script,
+with the first non-zero exit failing the completion. A project that has written no
+`checks.run` - or one written empty - is refused *before* anything is merged, with the setting
+and the file named, because a merge nobody checked must not look like a merge that passed.
+A check that cannot run, because no docker daemon answers or the image is not there, is
+refused in the same place for the same reason.
+
+It runs in a container made from `checks.image`, or `docker.image` when that is unset, with
+the repository mounted read-only at `/work` and `HOME`, `GOCACHE` and `TMPDIR` under `/tmp`,
+so the script starts at the repository's root rather than at `docker.workDir`, the host needs
+no toolchain of its own, and nothing the check builds can land in the tree - which is why
+there is no snapshot of the tree to take back afterwards. When the script fails, `main` goes
+back to its pre-merge commit and the whole of the script's output goes into the refusal.
+
+Nothing about the language is hardcoded: a Go project writes the go commands, a Python or
+Rust or Node project writes its own. `sh -e` stops at the first command that fails, so a
+script that wants every failure named in one run has to collect them itself.
 
 ## devenv lives on the host, not in the container
 

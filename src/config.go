@@ -764,6 +764,13 @@ type OrcAiConfig struct {
 	// they say, not in where they came from.
 	loadedFrom []string
 
+	// projectFile is the project's own config.yaml: the file this load read over the
+	// machine's, or - when an optional one was not there - the file it would have read.
+	// Unexported like loadedFrom, and not a setting of any kind: it is here so a refusal
+	// about a project's own setting can name the file to write it in, which is the only
+	// advice a person can follow. A load with no project (`serve`) leaves it empty.
+	projectFile string
+
 	// Git is where runs get a tree of their own: every agent runs in a worktree of the
 	// repository docker.workDir sits in, at <git.worktreeDir>/<task id> on a branch named
 	// <task id>, mounted read-only or read-write according to workMode. That is what makes
@@ -889,6 +896,38 @@ type OrcAiConfig struct {
 		// as it now reads. Its sources are checked when the config is published.
 		Mounts MountList `yaml:"mounts"`
 	} `yaml:"docker"`
+
+	// Checks is how this project decides its tree is sound. It is the one gate orc.ai
+	// runs on a tree rather than on a run, and it is the orchestrator's only question
+	// about the language the tree is written in - which is why the answer is the
+	// project's to write and not this program's to guess.
+	//
+	// There is no default. A project that declares no checks.run cannot be completed:
+	// `orc.ai complete` refuses with the setting and the file named, because a merge
+	// nobody checked must not look like a merge that passed.
+	//
+	// reload, both fields: a completion reads them when it reaches the gate after its
+	// merge, so a change reaches the next completion and no run in flight.
+	Checks struct {
+		// Run is the shell script the merged tree has to pass, run as one script with
+		// `sh -e` from the repository's root, in a container made from docker.image
+		// (or checks.image) with that repository mounted read-only and its caches under
+		// /tmp. The first non-zero exit fails the completion, and the whole of the
+		// script's output goes into the refusal.
+		//
+		// Unset, or set to nothing, is refused by the completion rather than read as
+		// "no checks": that is a decision a person writes down as one, and an empty
+		// string is not it.
+		Run string `yaml:"run"`
+
+		// Image is the image to run checks.run in, for a project whose check needs a
+		// toolchain its agent image does not carry - a Python project whose agent image
+		// is a Node one. Unset means docker.image, the image every run starts from.
+		//
+		// It names an image and nothing to run in it, so it is refused at load when
+		// checks.run is not set as well.
+		Image string `yaml:"image"`
+	} `yaml:"checks"`
 
 	// Agent is the settings every run shares. reload, except agent.showEvents,
 	// which the loop reads per run and is therefore live.
@@ -1071,6 +1110,15 @@ func loadLayers(serverFile, projectFile, base string, policy projectConfigPolicy
 		if strings.TrimSpace(projectFile) == "" {
 			projectFile = projectConfigDefault // the working directory's own, as ever
 		}
+		// Remembered whether or not it was read, because the refusal that names it is
+		// the answer to a file that does not say something - and it is named as the
+		// directory the load is meant against measures it, which is the path a person
+		// can open.
+		if abs, err := absIn(base, projectFile); err == nil {
+			cfg.projectFile = abs
+		} else {
+			cfg.projectFile = projectFile
+		}
 		layers = append(layers, configLayerFile{projectFile, policy == projectConfigOptional, projectLayer})
 	}
 
@@ -1094,6 +1142,9 @@ func loadLayers(serverFile, projectFile, base string, policy projectConfigPolicy
 		return nil, err
 	}
 	if err := cfg.validateMounts(); err != nil {
+		return nil, err
+	}
+	if err := cfg.validateChecks(); err != nil {
 		return nil, err
 	}
 	if err := cfg.Agent.Decision.validate(); err != nil {
@@ -1607,6 +1658,24 @@ func (c *OrcAiConfig) validateMounts() error {
 		if err := validate("agents."+name, c.Agents[name].Mounts.Entries); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// validateChecks refuses the one shape the checks block can be written in that
+// says nothing: an image named with no script to run in it. `checks.image` picks
+// the image and nothing else, so on its own it is a half-written setting, and the
+// refusal says which half is missing.
+//
+// What it does not refuse is an unset checks.run. That is a project that has not
+// written its check *yet*, which is a thing a directory can be while its config is
+// read for other reasons - a server watching it, a `status` asking after its
+// tickets - and it is refused where it matters, by the completion that has nothing
+// to run. Refusing it at load would take the whole project down, warnings and all,
+// for a setting only one command asks about.
+func (c *OrcAiConfig) validateChecks() error {
+	if strings.TrimSpace(c.Checks.Image) != "" && strings.TrimSpace(c.Checks.Run) == "" {
+		return errors.New("config: checks.image is set with no checks.run: it names an image to run the project's check in and leaves the check unwritten")
 	}
 	return nil
 }

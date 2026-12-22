@@ -3,8 +3,10 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -15,15 +17,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/CalebFrench/docker"
 	"github.com/CalebFrench/task"
+	"github.com/moby/moby/api/types/mount"
 )
 
 // completeFixtures is a throwaway repository with a mailbox shaped like a
 // loaded config: a repository at docker.workDir with a buildable go module in
-// src (so the post-merge check has something real to check), worktrees under
-// git.worktreeDir, and a ticket in blocked/ for the id the test names. The
-// git identity an in-test merge commit needs is set on the process, the way
+// src (so a project check has something of a tree to look at), worktrees under
+// git.worktreeDir, and a ticket in blocked/ for the id the test names. The git
+// identity an in-test merge commit needs is set on the process, the way
 // commitIn sets it for its own commits: a container has no machine identity.
+//
+// The completion's check is the project's own script, and it runs in a
+// container, and this repository's tests have no docker daemon - so the
+// fixtures stand one in (see checkDaemon) and give the project a checks.run
+// that passes. A test that wants another answer, or wants to see the container
+// that was asked for, installs a stand-in of its own with fakeCheck and reads
+// what happened off it.
 func completeFixtures(t *testing.T, id string) *OrcAiConfig {
 	t.Helper()
 
@@ -38,6 +49,12 @@ func completeFixtures(t *testing.T, id string) *OrcAiConfig {
 	cfg.Mailbox = mb.Mailbox
 	cfg.Mailbox.TaskExt = []string{task.MarkdownSuffix}
 
+	// A project that has written its check, in the file a refusal would name.
+	cfg.Docker.Image = "orc-ai-test"
+	cfg.Checks.Run = "exit 0"
+	cfg.projectFile = filepath.Join(repo, "config.yaml")
+	newCheckDaemon().install(t)
+
 	for _, kv := range [][2]string{
 		{"GIT_AUTHOR_NAME", "orc"}, {"GIT_AUTHOR_EMAIL", "orc@example.com"},
 		{"GIT_COMMITTER_NAME", "orc"}, {"GIT_COMMITTER_EMAIL", "orc@example.com"},
@@ -50,8 +67,9 @@ func completeFixtures(t *testing.T, id string) *OrcAiConfig {
 }
 
 // goModuleIn puts a buildable go module in the repository's src directory and
-// commits it: go.mod, a main package, and a test that passes. It is what the
-// post-merge check checks in the throwaway repositories, in miniature.
+// commits it: go.mod, a main package, and a test that passes. It is a project's
+// tree in miniature - enough of one for a check to find a repository rather
+// than an empty directory, and for a branch to land a file in.
 func goModuleIn(t *testing.T, repo string) {
 	t.Helper()
 
@@ -79,15 +97,148 @@ func goModuleIn(t *testing.T, repo string) {
 	}
 }
 
+// The daemon a completion's check runs against. There is none in these tests,
+// so one is stood in, the way fakeMachine stands in the daemon a run's
+// container is made by: the two calls a completion makes are answered - the
+// pre-merge probe of the image, and the container itself.
+//
+// It is not a stub that walks over the spec. The script arrives as the spec's
+// entrypoint and arguments, and they are run for real by the host's shell, in
+// the directory the repository mount names, with the environment the spec
+// carries - so a test that says the project's script decides the completion
+// says it of a script that ran, somewhere, and came back with an exit code.
+//
+// The one thing a stand-in cannot do is make the kernel refuse a write to a
+// directory this process already owns: read-only is a bind mount's to enforce,
+// and there is no mount here. A test that needs that answer supplies it with
+// `answer`, and writes it out of the mount entry the spec carries - so the
+// property under test, whether the repository is mounted read-only, is the
+// thing that decides what happens.
+type checkDaemon struct {
+	mu sync.Mutex
+
+	// specs is every container the completion asked for, in the order it asked,
+	// and probed every image the pre-merge probe named.
+	specs  []docker.ContainerSpec
+	probed []string
+
+	// probeErr is the daemon's answer to the probe: name it the daemon out of
+	// reach, or the image missing, and the completion refuses before the merge.
+	// runErr is the daemon refusing the container itself - it is not made, and
+	// nothing is running it.
+	probeErr error
+	runErr   error
+
+	// answer, when set, stands in for the script: what the container prints and
+	// what it exits with, given the spec it was made from.
+	answer func(spec docker.ContainerSpec) (string, int64)
+}
+
+func newCheckDaemon() *checkDaemon {
+	return &checkDaemon{}
+}
+
+// install puts the stand-in where the completion looks for the daemon, and puts
+// the real calls back when the test ends. The fixtures install one that passes;
+// a test that wants the handle installs its own over the top with fakeCheck.
+func (d *checkDaemon) install(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh is not installed, and the stand-in runs the project's script with it")
+	}
+	ready, run := imageReady, runContainer
+	imageReady = func(_ context.Context, image string) error {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.probed = append(d.probed, image)
+		return d.probeErr
+	}
+	runContainer = func(_ context.Context, spec docker.ContainerSpec, stdout, stderr io.Writer) (int64, error) {
+		d.mu.Lock()
+		d.specs = append(d.specs, spec)
+		answer, refused := d.answer, d.runErr
+		d.mu.Unlock()
+		if refused != nil {
+			return -1, refused
+		}
+		if answer != nil {
+			out, code := answer(spec)
+			io.WriteString(stdout, out)
+			return code, nil
+		}
+		return d.runScript(spec, stdout, stderr)
+	}
+	t.Cleanup(func() { imageReady, runContainer = ready, run })
+}
+
+// fakeCheck installs a stand-in the test can talk to: it replaces the one the
+// fixtures installed for the length of the test, and hands back the record of
+// what the completion asked the daemon for.
+func fakeCheck(t *testing.T) *checkDaemon {
+	t.Helper()
+	d := newCheckDaemon()
+	d.install(t)
+	return d
+}
+
+// runScript is the container as far as the host can be one: the spec's
+// entrypoint and arguments, run in the directory its repository mount names,
+// with the spec's environment plus a PATH so the script's own tools resolve.
+// What it prints and what it exits with are the answers the completion gets.
+func (d *checkDaemon) runScript(spec docker.ContainerSpec, stdout, stderr io.Writer) (int64, error) {
+	if len(spec.Entrypoint) == 0 {
+		return -1, errors.New("the check's container names no entrypoint, and the stand-in runs the program the spec names")
+	}
+	m := mountAt(spec, checkWorkDir)
+	if m.Target != checkWorkDir {
+		return -1, fmt.Errorf("the check's container mounts nothing at %s", checkWorkDir)
+	}
+	cmd := exec.Command(spec.Entrypoint[0], append(spec.Entrypoint[1:], spec.Cmd...)...)
+	cmd.Dir = m.Source
+	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH")}, spec.Env...)
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return int64(exit.ExitCode()), nil
+		}
+		return -1, err
+	}
+	return 0, nil
+}
+
+// underTmp says whether a path is /tmp or below it, which is where a check's
+// scratch has to be: the tree it is judging is mounted read-only.
+func underTmp(p string) bool { return p == "/tmp" || strings.HasPrefix(p, "/tmp/") }
+
+// mountAt is the entry a spec mounts at a target, and the zero mount when it
+// mounts nothing there - a mount entry rather than a bool, because what a test
+// wants to know is the source, the mode and the target together.
+func mountAt(spec docker.ContainerSpec, target string) mount.Mount {
+	for _, m := range spec.Mounts {
+		if m.Target == target {
+			return m
+		}
+	}
+	return mount.Mount{}
+}
+
+// specEnv is what a spec sets one variable to, and "" when it does not set it.
+func specEnv(spec docker.ContainerSpec, name string) string {
+	for _, kv := range spec.Env {
+		if v, ok := strings.CutPrefix(kv, name+"="); ok {
+			return v
+		}
+	}
+	return ""
+}
+
 // TestCompleteMergesAndCleansUp is the whole success path against a throwaway
 // repository: a branch that merges cleanly lands a merge commit on main, the
 // ticket moves to complete/, and the worktree and the branch are gone.
 func TestCompleteMergesAndCleansUp(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
-	}
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go is not installed")
 	}
 	const id = "merge-me-1a4b3c4d"
 	cfg := completeFixtures(t, id)
@@ -161,9 +312,6 @@ func TestCompleteConflictLeavesEverything(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
 	}
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go is not installed")
-	}
 	const id = "clash-9c8b7a6f"
 	cfg := completeFixtures(t, id)
 	repo := cfg.Docker.WorkDir
@@ -233,9 +381,6 @@ func TestCompleteRefusesDirtyWorktree(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
 	}
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go is not installed")
-	}
 	const id = "dirty-tree-00112233"
 	cfg := completeFixtures(t, id)
 	repo := cfg.Docker.WorkDir
@@ -277,9 +422,6 @@ func TestCompleteRefusesDirtyWorktree(t *testing.T) {
 func TestCompleteRefusesDirtyMain(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
-	}
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go is not installed")
 	}
 	const id = "dirty-main-44556677"
 	cfg := completeFixtures(t, id)
@@ -323,9 +465,6 @@ func TestCompleteRefusesDirtyMain(t *testing.T) {
 func TestCompleteAlreadyInMain(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
-	}
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go is not installed")
 	}
 	const id = "already-8899aabb"
 	cfg := completeFixtures(t, id)
@@ -384,9 +523,6 @@ func TestCompleteRefusesWithoutBranch(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
 	}
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go is not installed")
-	}
 	const id = "never-ran-ccbbedef"
 	cfg := completeFixtures(t, id)
 
@@ -406,22 +542,31 @@ func TestCompleteRefusesWithoutBranch(t *testing.T) {
 	}
 }
 
-// TestCompleteResetsRedMain is the refusal one step later: the merge lands,
-// the merged main fails its checks, and main is reset to the commit it had
-// before the merge - nothing removed, the ticket still in blocked/.
+// TestCompleteResetsRedMain is the refusal one step later: the merge lands, the
+// project's own check says no, and main is reset to the commit it had before
+// the merge - nothing removed, the ticket still in blocked/. The whole of the
+// script's output is in the refusal, because the answer to a red main is every
+// failure it reported, not the first line of them.
 func TestCompleteResetsRedMain(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
-	}
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go is not installed")
 	}
 	const id = "red-main-aa00bb11"
 	cfg := completeFixtures(t, id)
 	repo := cfg.Docker.WorkDir
 
-	// The branch lands a failing test: go build, vet and gofmt all pass, and
-	// the suite is what refuses.
+	// The project's check, run by the stand-in daemon in the merged tree. It looks
+	// for the branch's file, so it only finds it because the merge landed first,
+	// and it writes on both streams, because a suite writes on both streams.
+	cfg.Checks.Run = "if test -f src/bad_test.go; then\n" +
+		"  echo '--- FAIL: TestBad'\n" +
+		"  echo 'intentionally red' >&2\n" +
+		"  echo 'FAIL'\n" +
+		"  exit 1\n" +
+		"fi\n"
+
+	// The branch lands a failing test, which is the one thing the check above
+	// looks for.
 	wt, err := worktreeFor(cfg, id)
 	if err != nil {
 		t.Fatalf("worktreeFor: %v", err)
@@ -441,8 +586,17 @@ func TestCompleteResetsRedMain(t *testing.T) {
 	if code == 0 || err == nil {
 		t.Fatalf("completeTask: code %d, err %v; want a refusal", code, err)
 	}
-	if !strings.Contains(err.Error(), "TestBad") && !strings.Contains(err.Error(), "intentionally red") {
-		t.Errorf("err = %v, want the failure printed", err)
+	for _, want := range []string{"--- FAIL: TestBad", "intentionally red", "FAIL", "exit 1"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want the refusal to carry %q: every line the check wrote is in it, not the first\n%s", err, want, err.Error())
+		}
+	}
+	// The top line says a red check. A check that never ran is the other refusal,
+	// and saying it here would send a person to the daemon with a perfectly
+	// reachable one.
+	if head, _, _ := strings.Cut(err.Error(), ";"); !strings.Contains(head, "fails its checks") ||
+		strings.Contains(err.Error(), "never checked at all") {
+		t.Errorf("err = %v, want the first line to say a check that said no, not one that could not run", err)
 	}
 
 	// main is back at the pre-merge commit, with none of the branch's work in it.
@@ -471,47 +625,395 @@ func TestCompleteResetsRedMain(t *testing.T) {
 	}
 }
 
-// TestCompleteRefusesUnformattedMain is the same refusal for the gofmt check:
-// a file that builds and passes its tests but is not gofmt clean still lands
-// a red main, and the file is named.
-func TestCompleteRefusesUnformattedMain(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git is not installed")
-	}
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go is not installed")
-	}
-	const id = "ugly-ffeeddcc"
-	cfg := completeFixtures(t, id)
-	repo := cfg.Docker.WorkDir
+// leaveWorkOnBranch cuts the ticket's worktree and commits one file to it,
+// which is what a run leaves behind and what a completion needs before it has
+// anything to merge. It hands back the worktree, for a test that goes on to
+// look at it.
+func leaveWorkOnBranch(t *testing.T, cfg *OrcAiConfig, id, name string) string {
+	t.Helper()
 
 	wt, err := worktreeFor(cfg, id)
 	if err != nil {
 		t.Fatalf("worktreeFor: %v", err)
 	}
-	ugly := filepath.Join(wt, "src", "ugly.go")
-	if err := os.WriteFile(ugly, []byte("package main\n\nfunc Ugly() int {\n    return 1\n}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(wt, name), []byte("the work\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	commitIn(t, wt, "unformatted")
+	commitIn(t, wt, "the work")
+	return wt
+}
+
+// TestCompleteRunsTheProjectsCheckOnTheMergedMain is the shape of the gate: the
+// project's own script, in a container made from the project's image, with the
+// merged repository mounted read-only at the work directory and its caches
+// under /tmp - and the script's exit code as the answer. The script passes only
+// on the merged tree, so a completion that passes is evidence the check ran
+// against the merge.
+func TestCompleteRunsTheProjectsCheckOnTheMergedMain(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	const id = "checked-11223344"
+	cfg := completeFixtures(t, id)
+	leaveWorkOnBranch(t, cfg, id, "feature.txt")
+
+	// Neither file is where a check would find it before the merge: feature.txt is
+	// the branch's, and src/main.go is what says the tree is the repository rather
+	// than an empty directory the container was dropped into.
+	cfg.Checks.Run = "test -f feature.txt\ntest -f src/main.go\n"
+
+	d := fakeCheck(t)
+	var out bytes.Buffer
+	if code, err := completeTask(cfg, id, &out); err != nil || code != 0 {
+		t.Fatalf("completeTask: code %d, err %v; want a completion that passes its own check", code, err)
+	}
+
+	// checks.image is unset, so the image is the project's docker.image - and the
+	// probe that ran before the merge asked about that one and nothing else.
+	if len(d.probed) != 1 || d.probed[0] != "orc-ai-test" {
+		t.Errorf("the image probe asked about %v, want one call about orc-ai-test", d.probed)
+	}
+	if len(d.specs) != 1 {
+		t.Fatalf("the completion asked for %d containers, want one", len(d.specs))
+	}
+	spec := d.specs[0]
+	if spec.Image != "orc-ai-test" {
+		t.Errorf("image = %q, want the project's docker.image", spec.Image)
+	}
+	if spec.WorkDir != "/work" {
+		t.Errorf("work dir = %q, want the script to start at /work", spec.WorkDir)
+	}
+
+	// The tree is the repository the merge landed in, and it is read-only: the
+	// check judges the tree and cannot join in writing it.
+	root, err := repoRoot(cfg.Docker.WorkDir)
+	if err != nil {
+		t.Fatalf("repoRoot: %v", err)
+	}
+	m := mountAt(spec, "/work")
+	if m.Target != "/work" || m.Source != root {
+		t.Errorf("the container mounts %q at %q, want the repository at %s", m.Source, m.Target, root)
+	}
+	if !m.ReadOnly {
+		t.Error("the repository is mounted writable: a check must not be able to change the tree it is judging")
+	}
+
+	// The script is what runs, and said out loud: the image's entrypoint is pi, so
+	// the container names the program itself and hands the script over as its
+	// argument, with -e so the first command of it that fails ends the script.
+	if len(spec.Entrypoint) != 1 || spec.Entrypoint[0] != "sh" {
+		t.Errorf("entrypoint = %v, want [sh]: the image's entrypoint is pi, and this runs a script", spec.Entrypoint)
+	}
+	if len(spec.Cmd) != 3 || spec.Cmd[0] != "-e" || spec.Cmd[1] != "-c" || spec.Cmd[2] != cfg.Checks.Run {
+		t.Errorf("cmd = %v, want [-e -c <the project's script>]", spec.Cmd)
+	}
+
+	// And the caches, which have to be somewhere a read-only tree is not.
+	for _, name := range []string{"GOCACHE", "TMPDIR"} {
+		if v := specEnv(spec, name); !underTmp(v) {
+			t.Errorf("%s = %q, want it under /tmp: the tree cannot hold what the check writes", name, v)
+		}
+	}
+}
+
+// TestCompleteChecksImageIsTheImageTheCheckRunsIn is the other half of the
+// setting: a project whose check needs a toolchain its agent image does not
+// carry names that image, and the completion asks the daemon about it, and only
+// about it.
+func TestCompleteChecksImageIsTheImageTheCheckRunsIn(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	const id = "other-image-5566aabb"
+	cfg := completeFixtures(t, id)
+	leaveWorkOnBranch(t, cfg, id, "feature.txt")
+	cfg.Checks.Image = "python:3.13"
+
+	d := fakeCheck(t)
+	var out bytes.Buffer
+	if code, err := completeTask(cfg, id, &out); err != nil || code != 0 {
+		t.Fatalf("completeTask: code %d, err %v; want success", code, err)
+	}
+	if len(d.probed) != 1 || d.probed[0] != "python:3.13" {
+		t.Errorf("the image probe asked about %v, want one call about python:3.13", d.probed)
+	}
+	if len(d.specs) != 1 || d.specs[0].Image != "python:3.13" {
+		t.Errorf("the containers asked for = %v, want one made from python:3.13", d.specs)
+	}
+}
+
+// TestCompleteRefusesAProjectWithNoChecks is the refusal for a project that has
+// not written checks.run. It comes before the merge, it names the setting and
+// the file the setting belongs in, and it asks the daemon for nothing: a
+// completion that has no check has no business starting a container either. An
+// empty checks.run is refused the same way, because running no checks is a
+// decision a person writes down as one.
+func TestCompleteRefusesAProjectWithNoChecks(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	const id = "unchecked-99aabbcc"
+	cfg := completeFixtures(t, id)
+	repo := cfg.Docker.WorkDir
+	leaveWorkOnBranch(t, cfg, id, "feature.txt")
 	before, err := git(repo, "rev-parse", "main")
 	if err != nil {
 		t.Fatalf("rev-parse main: %v", err)
 	}
+
+	for _, written := range []struct{ name, run string }{
+		{"unset", ""},
+		{"empty", "  \n\t\n"},
+	} {
+		cfg.Checks.Run = written.run
+		d := fakeCheck(t)
+
+		var out bytes.Buffer
+		code, err := completeTask(cfg, id, &out)
+		if code == 0 || err == nil {
+			t.Fatalf("%s checks.run: completeTask code %d, err %v; want a refusal", written.name, code, err)
+		}
+		for _, want := range []string{"checks.run", cfg.projectFile} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s checks.run: err = %v, want it to name %q", written.name, err, want)
+			}
+		}
+		// Before the merge, which is the point: main is where it was, the ticket is
+		// still blocked, and nothing was asked of the daemon.
+		if after, _ := git(repo, "rev-parse", "main"); after != before {
+			t.Errorf("%s checks.run: main moved from %s to %s; the refusal is meant to come first", written.name, before, after)
+		}
+		if len(d.specs) != 0 || len(d.probed) != 0 {
+			t.Errorf("%s checks.run: asked the daemon for %d containers and %d probes; want neither",
+				written.name, len(d.specs), len(d.probed))
+		}
+		if _, err := os.Stat(filepath.Join(cfg.Mailbox.Blocked, id+task.MarkdownSuffix)); err != nil {
+			t.Errorf("%s checks.run: ticket left blocked/: %v", written.name, err)
+		}
+		if _, err := os.Stat(filepath.Join(cfg.Mailbox.Complete, id+task.MarkdownSuffix)); !os.IsNotExist(err) {
+			t.Errorf("%s checks.run: unchecked ticket landed in complete/: %v", written.name, err)
+		}
+	}
+}
+
+// TestCompleteRefusesWhenTheImageCannotBeReached is the other pre-merge
+// refusal: the project wrote its check, but the daemon cannot be reached or has
+// no image to run it in. The reason is the daemon's own, it comes before the
+// merge, and nothing lands.
+func TestCompleteRefusesWhenTheImageCannotBeReached(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	const id = "no-daemon-12131415"
+	cfg := completeFixtures(t, id)
+	repo := cfg.Docker.WorkDir
+	leaveWorkOnBranch(t, cfg, id, "feature.txt")
+	before, err := git(repo, "rev-parse", "main")
+	if err != nil {
+		t.Fatalf("rev-parse main: %v", err)
+	}
+
+	d := fakeCheck(t)
+	d.probeErr = errors.New("the docker daemon cannot be reached: Cannot connect to the Docker daemon at unix:///var/run/docker.sock")
 
 	var out bytes.Buffer
 	code, err := completeTask(cfg, id, &out)
 	if code == 0 || err == nil {
 		t.Fatalf("completeTask: code %d, err %v; want a refusal", code, err)
 	}
-	if !strings.Contains(err.Error(), "ugly.go") {
-		t.Errorf("err = %v, want the unformatted file named", err)
+	if !strings.Contains(err.Error(), "Cannot connect to the Docker daemon") {
+		t.Errorf("err = %v, want the daemon's own reason in it", err)
 	}
 	if after, _ := git(repo, "rev-parse", "main"); after != before {
-		t.Errorf("main = %s, want %s, the commit it had before the merge", after, before)
+		t.Errorf("main moved from %s to %s; a completion that cannot check must not merge first", before, after)
+	}
+	if len(d.specs) != 0 {
+		t.Errorf("the completion asked for %d containers; the probe refused first", len(d.specs))
 	}
 	if _, err := os.Stat(filepath.Join(cfg.Mailbox.Blocked, id+task.MarkdownSuffix)); err != nil {
 		t.Errorf("ticket left blocked/: %v", err)
+	}
+}
+
+// TestCompleteResetsMainWhenTheCheckCannotRun is the same refusal one step
+// later: the probe answered, the merge landed, and the container itself was
+// refused. An unchecked merge is not a completed one, so main goes back the way
+// it did when the check ran and said no - and the refusal says the check could
+// not run, which is a different errand from a red suite.
+func TestCompleteResetsMainWhenTheCheckCannotRun(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	const id = "no-container-16171819"
+	cfg := completeFixtures(t, id)
+	repo := cfg.Docker.WorkDir
+	leaveWorkOnBranch(t, cfg, id, "feature.txt")
+	before, err := git(repo, "rev-parse", "main")
+	if err != nil {
+		t.Fatalf("rev-parse main: %v", err)
+	}
+
+	d := fakeCheck(t)
+	d.runErr = errors.New("No such image: orc-ai-test")
+
+	var out bytes.Buffer
+	code, err := completeTask(cfg, id, &out)
+	if code == 0 || err == nil {
+		t.Fatalf("completeTask: code %d, err %v; want a refusal", code, err)
+	}
+	if !strings.Contains(err.Error(), "could not run") || !strings.Contains(err.Error(), "No such image") {
+		t.Errorf("err = %v, want the check named as what could not run, with the daemon's reason", err)
+	}
+	// And it says so on the first line, where a person reads it: "fails its
+	// checks" would send them hunting for a red suite that is not red.
+	if head, _, _ := strings.Cut(err.Error(), ";"); !strings.Contains(head, "never checked at all") {
+		t.Errorf("err = %v, want the first line to say the merge was never checked", err)
+	}
+	if after, _ := git(repo, "rev-parse", "main"); after != before {
+		t.Errorf("main = %s, want %s: an unchecked merge is not a completion", after, before)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.Mailbox.Blocked, id+task.MarkdownSuffix)); err != nil {
+		t.Errorf("ticket left blocked/: %v", err)
+	}
+}
+
+// TestCompleteCheckWritesNothingToTheTree is why nothing takes back what a
+// check leaves any more: the tree is mounted read-only, so a check that writes
+// has nowhere to write, and the caches the spec points under /tmp are where its
+// scratch goes instead.
+//
+// The stand-in cannot make the kernel refuse a write to a directory this
+// process owns - only a bind mount can do that - so it answers the write out of
+// the spec's own mount entry. What that leaves a real test is the setting: make
+// the mount writable and the artifact lands in the repository, the tree comes
+// back dirty, and this fails.
+func TestCompleteCheckWritesNothingToTheTree(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	const id = "scratch-ccbbeeef"
+	cfg := completeFixtures(t, id)
+	repo := cfg.Docker.WorkDir
+	leaveWorkOnBranch(t, cfg, id, "feature.txt")
+
+	const artifact = "check-artifact.txt"
+	d := fakeCheck(t)
+	d.answer = func(spec docker.ContainerSpec) (string, int64) {
+		var b strings.Builder
+
+		// A check that writes into the tree gets what a read-only bind answers.
+		m := mountAt(spec, "/work")
+		p := filepath.Join(m.Source, artifact)
+		if !m.ReadOnly {
+			if err := os.WriteFile(p, []byte("written by the check\n"), 0o644); err != nil {
+				return fmt.Sprintf("writing %s: %v\n", p, err), 1
+			}
+			fmt.Fprintf(&b, "wrote %s\n", p)
+		} else {
+			fmt.Fprintf(&b, "writing %s: read-only file system\n", p)
+		}
+
+		// And the caches it was given: the spec's own values have to be under /tmp,
+		// which is the claim, and the file they point at is written under the test's
+		// temp dir instead of the host's - the stand-in runs on this host, and the
+		// host's /tmp is not this test's to fill or to leave files in.
+		for _, name := range []string{"GOCACHE", "TMPDIR"} {
+			dir := specEnv(spec, name)
+			if !underTmp(dir) {
+				return fmt.Sprintf("%s = %q, want a path under /tmp: the tree the check judges is read-only\n", name, dir), 1
+			}
+			scratch := filepath.Join(t.TempDir(), name)
+			f := filepath.Join(scratch, "cache.txt")
+			if err := os.MkdirAll(scratch, 0o755); err != nil {
+				return fmt.Sprintf("mkdir %s: %v\n", scratch, err), 1
+			}
+			if err := os.WriteFile(f, []byte("cache\n"), 0o644); err != nil {
+				return fmt.Sprintf("writing %s: %v\n", f, err), 1
+			}
+			fmt.Fprintf(&b, "cached %s\n", f)
+		}
+		return b.String(), 0
+	}
+
+	var out bytes.Buffer
+	code, err := completeTask(cfg, id, &out)
+	if err != nil || code != 0 {
+		t.Fatalf("completeTask: code %d, err %v; a check that could not write is still a passing check", code, err)
+	}
+	if files, err := dirtyFiles(repo); err != nil || len(files) != 0 {
+		t.Errorf("main's checkout = %v (%v), want it clean: the check could not write into the tree", files, err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, artifact)); !os.IsNotExist(err) {
+		t.Errorf("the check's artifact is in the repository at %s: %v", artifact, err)
+	}
+}
+
+// TestChecksIsTheProjectsOwnSetting is the setting from the file's end, which
+// is where the two halves of it are decided apart. Written, it reaches the
+// completion as the script and the image it will run. Half-written - an image
+// with no script - it is a container that runs nothing, and the load refuses
+// it. Not written, it loads: a project can be watched, listed and asked after
+// without having said how it is checked, and it is the completion that refuses,
+// naming the file to write it in.
+func TestChecksIsTheProjectsOwnSetting(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	load := func(body string) *OrcAiConfig {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := loadConfig(path)
+		if err != nil {
+			t.Fatalf("loadConfig(%q): %v", body, err)
+		}
+		return cfg
+	}
+
+	cfg := load("checks:\n  run: |\n    make check\n  image: gcc:14\n")
+	got, err := resolveChecks(cfg)
+	if err != nil {
+		t.Fatalf("resolveChecks: %v", err)
+	}
+	if got.script != "make check\n" {
+		t.Errorf("script = %q, want the project's script as it wrote it", got.script)
+	}
+	if got.image != "gcc:14" {
+		t.Errorf("image = %q, want checks.image", got.image)
+	}
+
+	// An image names a place to run and not what to run.
+	if err := os.WriteFile(path, []byte("checks:\n  image: gcc:14\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(path); err == nil || !strings.Contains(err.Error(), "checks.run") {
+		t.Errorf("loadConfig of checks.image alone = %v, want a refusal naming checks.run", err)
+	}
+
+	// Nothing written loads, and is the completion's to refuse.
+	cfg = load("docker:\n  image: orc-ai\n")
+	if _, err := resolveChecks(cfg); err == nil {
+		t.Fatal("resolveChecks of a project with no checks.run = nil, want a refusal")
+	} else {
+		for _, want := range []string{"checks.run", path} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("err = %v, want it to name %q", err, want)
+			}
+		}
+	}
+
+	// A script with no image anywhere is a container with no name to be made from.
+	// The daemon answers that with `no image` and nothing after it, so the two
+	// settings that emptied it are named here instead.
+	cfg = load("checks:\n  run: make check\n  image: \"\"\ndocker:\n  image: \"\"\n")
+	if _, err := resolveChecks(cfg); err == nil {
+		t.Fatal("resolveChecks with both images emptied = nil, want a refusal")
+	} else {
+		for _, want := range []string{"checks.image", "docker.image", path} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("err = %v, want it to name %q", err, want)
+			}
+		}
 	}
 }
 
@@ -674,9 +1176,6 @@ func TestCompleteTwoTicketsAtOnceWaitsItsTurnAndBothLand(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
 	}
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go is not installed")
-	}
 	const first, second = "first-in-11112222", "second-in-33334444"
 	cfg := completeFixtures(t, first)
 	repo := cfg.Docker.WorkDir
@@ -776,9 +1275,6 @@ func TestCompleteSameTicketTwiceMergesItOnce(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
 	}
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go is not installed")
-	}
 	const id = "twice-run-4455aabb"
 	cfg := completeFixtures(t, id)
 	repo := cfg.Docker.WorkDir
@@ -844,9 +1340,6 @@ func TestCompleteWaitingNamesTheHolderInTheLog(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
 	}
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go is not installed")
-	}
 	const id = "wait-me-0a1b2c3d"
 	cfg := completeFixtures(t, id)
 	repo := cfg.Docker.WorkDir
@@ -909,9 +1402,6 @@ func TestCompleteWaitingNamesTheHolderInTheLog(t *testing.T) {
 func TestCompleteTakesALockFileLeftByADeadProcess(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
-	}
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go is not installed")
 	}
 	const id = "stale-lock-99aabbcc"
 	cfg := completeFixtures(t, id)
@@ -1117,9 +1607,6 @@ func TestCompleteLockGoesWithTheProcessThatHeldIt(t *testing.T) {
 func TestCompleteRefusalLeavesTheLockFree(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
-	}
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go is not installed")
 	}
 	const id = "refuse-me-55667788"
 	cfg := completeFixtures(t, id)

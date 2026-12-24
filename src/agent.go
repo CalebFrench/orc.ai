@@ -34,6 +34,138 @@ var runContainer = docker.RunContainer
 // in for the container.
 var stopRun = docker.StopRun
 
+// defaultRunDeadlineCheck is how often a running container is asked whether it has
+// outlived its deadline.
+//
+// It is the whole of the bound on how late a stop can be, and it is a bound rather
+// than a timer set for the deadline itself because a timer is the wrong clock for
+// the promise. Go's timers run on the monotonic clock, which does not advance while
+// the machine is suspended, so a timer armed for four hours does not fire for four
+// hours of *awake* time however long the lid stayed shut - and the timer that would
+// notice the deadline is delayed by the very suspend that delayed the deadline.
+// Checking the wall clock on an interval costs one late check instead, and the one
+// check a machine wakes to reads all the missing time at once.
+const defaultRunDeadlineCheck = 10 * time.Second
+
+// runClock is the clock a run's elapsed time is read from and runDeadlineCheck how
+// often a running container is asked whether it has outlived its deadline. A
+// deadline made by newRunDeadline takes both from here, which is how a test lives a
+// run's four hours in a second: it hands the deadline a clock that jumps and
+// shortens the interval to what it is willing to wait on. Both are vars for the same
+// reason runContainer and stopRun are. There is no way to suspend a machine from a
+// test.
+var (
+	runClock         = time.Now
+	runDeadlineCheck = defaultRunDeadlineCheck
+)
+
+// runDeadline is one run's deadline, measured in wall clock time.
+//
+// agents.<name>.timeout is a promise about elapsed time, and the elapsed time a
+// person means is the one the clock on the wall counts - including the hours the
+// machine spent asleep. A time.Timer cannot keep that promise, because the
+// monotonic clock it runs on stops when the machine does; a comparison can. So
+// the deadline records where the run started and asks, every runDeadlineCheck,
+// whether the wall clock has moved that far past it.
+//
+// Because the comparison is against a reading rather than against accumulated
+// ticks, the interval says nothing about what is measured: a suspend delays the
+// ticker along with everything else on the machine, and the first check after it
+// wakes sees the whole of the missing span and ends the run.
+type runDeadline struct {
+	// start is when the run's container started, stripped of the monotonic
+	// reading time.Now carries. The stripping is the whole of the trick: two
+	// times that both carry a monotonic reading are subtracted on that reading,
+	// which ignores the suspended hours, while a time that carries none is
+	// subtracted on the wall clock, which does not.
+	start time.Time
+
+	// timeout is the budget the run was given, agents.<name>.timeout.
+	timeout time.Duration
+
+	// now is the clock the elapsed is read from and interval how often the check
+	// is made. A deadline made by newRunDeadline takes both from the package
+	// variables of the same purpose, which is how a test hands it a clock that
+	// jumps six hours between two checks and watches the deadline fire on the
+	// next one rather than the one after that. The interval is never longer than
+	// the deadline, so the bound on a late stop is never longer than the budget it
+	// is bounding.
+	now      func() time.Time
+	interval time.Duration
+}
+
+// newRunDeadline records where the run starts and gives the deadline that runs
+// from there. The reading is the wall clock's, so everything the finished run is
+// measured against - the history's start as much as the deadline - counts the same
+// elapsed time, and the elapsed a person reads is the elapsed that stopped it.
+func newRunDeadline(timeout time.Duration) runDeadline {
+	// The check interval is the bound on how late a stop can be, so a deadline
+	// shorter than the interval is checked on the deadline instead: a run given
+	// three seconds is not one that gets to keep going for ten. A configured
+	// interval of no use - zero or negative, which only a test can arrange - falls
+	// back to the default here rather than panicking in time.NewTicker, which is
+	// the one place the interval is checked, since a deadline made here is the only
+	// kind a run gets.
+	interval := runDeadlineCheck
+	if interval <= 0 {
+		interval = defaultRunDeadlineCheck
+	}
+	if timeout > 0 && timeout < interval {
+		interval = timeout
+	}
+	return runDeadline{
+		start:    runClock().Round(0),
+		timeout:  timeout,
+		now:      runClock,
+		interval: interval,
+	}
+}
+
+// check reads the deadline against the clock: the run's elapsed, and whether that is
+// at or past the deadline. It is a function of the deadline's own clock rather than
+// of time.Now at the point of comparison, so a test can hand it a clock that jumps
+// an hour and see the deadline fire.
+//
+// The reading is stripped of any monotonic clock reading it came with. Two times
+// that each carry one are subtracted on those readings, and that is the arithmetic
+// that stops when the machine does; a subtraction with at least one side stripped
+// is the wall clock's. newRunDeadline strips the start, and stripping the reading
+// here as well means the comparison is the wall clock's however a deadline was put
+// together - which matters, because nothing in a test can tell a machine that spent
+// the night asleep from one that was never closed, a fake clock's monotonic reading
+// advancing along with its wall one. All a test can decide is what the check does
+// with the elapsed it is handed; this is what makes the elapsed be the right one.
+func (d runDeadline) check() (time.Duration, bool) {
+	elapsed := d.now().Round(0).Sub(d.start)
+	return elapsed, elapsed >= d.timeout
+}
+
+// watch makes that check every interval until it says the deadline has passed,
+// calls fire once with the elapsed at that check, and returns.
+//
+// It returns without calling fire when over closes first: a run that ended on its
+// own is a run no deadline has anything to say about, and it is the run's own end,
+// not the interval, that stops the checking.
+//
+// There is one deadline per run. Nothing re-arms this - not a nudge, not a line of
+// output, not a submission - so fire happens at most once, on this goroutine, which
+// is where the run's container gets stopped.
+func (d runDeadline) watch(over <-chan struct{}, fire func(elapsed time.Duration)) {
+	tick := time.NewTicker(d.interval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-over:
+			return // the run ended on its own: there is nothing left to stop
+		case <-tick.C:
+			if elapsed, passed := d.check(); passed {
+				fire(elapsed)
+				return
+			}
+		}
+	}
+}
+
 // runPlan is what one run is going to be, worked out before the ticket is claimed:
 // the container's spec, the tree mounted at /work and the prompt that goes into it.
 //
@@ -186,10 +318,12 @@ func (f *planFailures) forget(id string) {
 // returns and the server keeps running.
 //
 // The run has a deadline, agents.<name>.timeout, from when the container starts
-// to the end of the whole run, nudges included. A run that passes it is stopped
-// - SIGTERM, then killed after the grace - and the task is told it timed out,
-// the slot and the ticket are let go, and the history records the run with the
-// code the kill produced.
+// to the end of the whole run, nudges included, measured in wall clock time so
+// the hours the machine spent suspended count against it as the hours they took.
+// A run that passes it is stopped - SIGTERM, then killed after the grace - and the
+// task is told it timed out with the elapsed the wall clock had reached, the slot
+// and the ticket are let go, and the history records the run with the code the kill
+// produced.
 //
 // What the run starts is plan, made by planRun before the ticket was claimed: the
 // machine's capacity is reserved with a docker create of this very container, so
@@ -259,38 +393,9 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 		}
 	}()
 
-	// The deadline, from when the container starts to the end of the whole run:
-	// nudges inside the run share it, so a nudge buys no fresh time, and the
-	// clock, not the gap between lines, is what a run must stay inside. When it
-	// passes, the container is stopped and the run's stdin is closed with it: a
-	// supervisor cannot nudge a container it has just killed, and the nudge loop
-	// ends with the run.
-	//
-	// fired is closed, not sent on: the timer's own channel is one-shot, and the
-	// stop and the verdict must both be able to see that the deadline passed.
-	// A timer, not time.After: a run that ends in minutes would otherwise keep
-	// the timer's internal resources until the deadline it outlived.
-	timeout := agent.RunTimeout()
-	fired := make(chan struct{})
-	over := make(chan struct{})
-	defer close(over)
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	go func() {
-		select {
-		case <-over:
-			return // the run ended before its deadline: nothing to stop
-		case <-timer.C:
-		}
-		close(fired) // the verdict reads this: the timer's own channel is one-shot
-		log.Printf("agent[%s]: run %s passed its %s deadline; stopping the container", id, run, timeout)
-		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*docker.StopGrace)
-		defer stopCancel()
-		if _, err := stopRun(stopCtx, run, docker.StopGrace); err != nil {
-			log.Printf("agent[%s]: stop %s after the timeout: %v", id, run, err)
-		}
-		closeNow()
-	}()
+	// The deadline is armed where the container starts, below: it counts from that
+	// moment, and a run that gives up on its log file before it has a container has
+	// no run for a deadline to be measured over.
 
 	// A run that stops without submitting gets told to carry on or submit, a bounded
 	// number of times. The run is over when it has submitted, when the nudges are
@@ -397,7 +502,45 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	// hand-back above stands down, because a container whose run has begun is removed
 	// by the run that is ending, not twice over.
 	reachedContainer = true
-	start := time.Now()
+
+	// The deadline, from here - the container's start - to the end of the whole run:
+	// nudges inside the run share it, so a nudge buys no fresh time, and the wall
+	// clock, not the gap between lines and not the awake time the process has seen,
+	// is what a run must stay inside. When it passes, the container is stopped and the
+	// run's stdin is closed with it: a supervisor cannot nudge a container it has just
+	// killed, and the nudge loop ends with the run.
+	//
+	// fired is closed, not sent on: the verdict reads it once the container is gone,
+	// and the close is also what makes spent safe to read there - it is written on the
+	// checking goroutine, before the close, and read only by a verdict that saw the
+	// channel closed. spent is the elapsed at the stop, which is the elapsed the ticket
+	// is told: on a machine that slept through part of the run it is more than the
+	// deadline, and the entry says both.
+	deadline := newRunDeadline(agent.RunTimeout())
+	timeout := deadline.timeout
+	start := deadline.start
+	fired := make(chan struct{})
+	over := make(chan struct{})
+	defer close(over)
+	var spent time.Duration
+	go deadline.watch(over, func(elapsed time.Duration) {
+		// Rounded to the second, the way every other elapsed this project prints for
+		// a person is - and the way `orc.ai watch` prints start-to-end - so the
+		// sentence in the ticket and the line in the watch report give one number
+		// rather than 6h0m3.412s beside 6h0m3s. Rounding cannot make a run read
+		// shorter than its budget, because the elapsed is only ever read here, at or
+		// past the deadline.
+		spent = elapsed.Round(time.Second)
+		close(fired) // the verdict reads this: the check runs once and then is done
+		log.Printf("agent[%s]: run %s passed its %s deadline after %s of wall clock; stopping the container", id, run, timeout, spent)
+		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*docker.StopGrace)
+		defer stopCancel()
+		if _, err := stopRun(stopCtx, run, docker.StopGrace); err != nil {
+			log.Printf("agent[%s]: stop %s after the timeout: %v", id, run, err)
+		}
+		closeNow()
+	})
+
 	code, err := runContainer(ctx, spec, pw, os.Stderr)
 	// The container is gone: the protocol's orderly shutdown goes now. A nudge
 	// whose write is still out cannot block on a pipe nothing reads - it fails
@@ -410,6 +553,7 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 
 	// The verdict is the clock: the run outlived its deadline if it had passed by
 	// the time the container was over, whatever the container's exit code says.
+	// Reading fired closed is what licenses reading spent with it.
 	timedOut := false
 	select {
 	case <-fired:
@@ -440,12 +584,16 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 			// The timeout entry stands in for the one a run that merely stopped would
 			// get: the run was killed, and the entry says why, with the heading naming
 			// the writer so nobody reads it as something the agent said.
-			entry := fmt.Sprintf("Timed out after %s, the deadline agents.%s.timeout gives this agent's runs. The container was stopped with SIGTERM and, still running, killed %s later, so the exit code the history records is the kill's rather than an answer.\n\nAgent: %s\nRun: %s\nLog: %s",
-				timeout, agent.Name, docker.StopGrace, agent.Name, run, dest)
+			// The elapsed the entry reports is the wall clock's at the stop rather than
+			// the deadline itself, because on a machine that was suspended the two are
+			// not the same number and the one a person is asking about is how long the
+			// run was really there.
+			entry := fmt.Sprintf("Timed out after %s of wall clock, against the %s deadline agents.%s.timeout gives this agent's runs. The container was stopped with SIGTERM and, still running, killed %s later, so the exit code the history records is the kill's rather than an answer.\n\nAgent: %s\nRun: %s\nLog: %s",
+				spent, timeout, agent.Name, docker.StopGrace, agent.Name, run, dest)
 			if err := appendResults(taskPath, timeoutAuthor, run, entry, false); err != nil {
 				log.Printf("agent[%s]: %v", id, err)
 			}
-			log.Printf("agent[%s]: run %s timed out after %s", id, run, timeout)
+			log.Printf("agent[%s]: run %s timed out after %s", id, run, spent)
 		case cancelled:
 			// The container is gone with the run still in flight, and the supervisor
 			// never ended the run: it was stopped from outside, a cancel. The entry
@@ -488,8 +636,11 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 		Run:   run,
 		Agent: agent.Name,
 		Start: start,
-		End:   time.Now(),
-		Exit:  int(code),
+		// The deadline's own clock, so the elapsed a person reads off start and end
+		// is the elapsed that stopped the run - including what the machine spent
+		// asleep through it - rather than a second reading that happens to agree.
+		End:  deadline.now(),
+		Exit: int(code),
 	}
 	if timedOut {
 		entry.Timeout = timeout

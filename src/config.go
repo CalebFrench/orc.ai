@@ -74,10 +74,19 @@ type AgentSpec struct {
 	// to the end of the whole run, nudges included: a nudge is another turn on the
 	// same run, so it buys no fresh time, and a container that has said nothing for
 	// the whole of it is stopped exactly like one that has said everything - the check
-	// is a clock, not a gap between lines. When a run passes it the container is
-	// stopped and the task says so. A duration, as in 30m or 1h30m. Unset means
+	// is a clock, not a gap between lines. The elapsed it counts is the wall clock's,
+	// so the time the machine spends suspended counts against the run as the time it
+	// took; a deadline that passed during a suspend is found at the next check after
+	// the machine wakes, and the checks are ten seconds apart - on the deadline
+	// itself when the deadline is shorter - which is the whole of how late a stop can
+	// be. When a run passes it the container is stopped and the task says so, with the
+	// elapsed the wall clock had reached. A duration, as in 30m or 1h30m. Unset means
 	// DefaultAgentTimeout, not no timeout; a value of zero or less, or one that does
 	// not parse as a duration, is refused at load like a bad workMode.
+	//
+	// The same number bounds two waits, and only one of them is counted this way: how
+	// long a run waits for one of this agent's slots is a time.Timer, so that wait
+	// counts awake time. See lockAgents.
 	//
 	// reload: the deadline is set when the run starts, so a change applies to the
 	// runs that start after it and never to one already counted down.

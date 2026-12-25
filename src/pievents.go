@@ -23,7 +23,7 @@ import (
 )
 
 // Event is one of: Raw, Text, Thinking, ToolCall, ToolResult, Done, Settled,
-// PromptRejected.
+// PromptAccepted, PromptRejected.
 type Event interface{ isEvent() }
 
 // Raw is a record in the stream, by type and nothing else. It is emitted for
@@ -61,15 +61,38 @@ type Done struct{}
 // waiting" - json mode ended the same fact with a process exit.
 type Settled struct{}
 
-// PromptRejected is pi's response that the prompt command was refused: no
-// run started for it. Error is pi's reason, when it gave one.
-type PromptRejected struct{ Error string }
+// PromptRejected is pi's response that a prompt command was refused: nothing was
+// delivered for it. Error is pi's reason, when it gave one.
+//
+// ID is the id the command was sent with, and it is the whole of what tells one
+// refusal from another. The supervisor sends three prompt commands - the run's own,
+// a nudge, the deadline's ask - and the refusal of the run's own means no run ever
+// started, while the refusal of one of the others is a message a busy run did not
+// take, inside a run that is going and has every reason to carry on.
+type PromptRejected struct {
+	ID    string
+	Error string
+}
 
 func (e PromptRejected) String() string {
 	if e.Error == "" {
 		return "prompt rejected, no reason given"
 	}
 	return "prompt rejected: " + e.Error
+}
+
+// PromptAccepted is pi's response that a prompt command was taken: started, queued,
+// or handled by an extension. Disposition is pi's word for which - "started" for a
+// run that began, "queued" for a message waiting inside a run already going, and
+// "handled" for one an extension command or input handler consumed.
+//
+// It is an event because "a line went down the pipe" is not "the run was told". pi
+// reads stdin as lines arrive rather than at turn boundaries, and answers a prompt
+// that cannot be delivered with a refusal, so the only way to know an extra command
+// reached the run is to read what pi said about it.
+type PromptAccepted struct {
+	ID          string
+	Disposition string
 }
 
 func (Raw) isEvent()            {}
@@ -79,6 +102,7 @@ func (ToolCall) isEvent()       {}
 func (ToolResult) isEvent()     {}
 func (Done) isEvent()           {}
 func (Settled) isEvent()        {}
+func (PromptAccepted) isEvent() {}
 func (PromptRejected) isEvent() {}
 
 // DecodeError is yielded for a line that couldn't be parsed. It's
@@ -135,11 +159,17 @@ type wirePart struct {
 
 type wireEvent struct {
 	Type string `json:"type"`
-	// The response record's fields: pi's answer to a command on stdin.
+	// The response record's fields: pi's answer to a command on stdin. The disposition
+	// a successful prompt answer carries is what the run did with it - started, queued
+	// or handled - and it is the only evidence there is that a command sent after the
+	// run began was taken at all.
 	ID      string `json:"id"`
 	Command string `json:"command"`
 	Success bool   `json:"success"`
 	Error   string `json:"error"`
+	Data    struct {
+		Disposition string `json:"disposition"`
+	} `json:"data"`
 	Message struct {
 		Role    string          `json:"role"`
 		Content json.RawMessage `json:"content"`
@@ -213,15 +243,17 @@ func decode(w wireEvent) ([]Event, error) {
 
 	case "response":
 		// The one record rpc adds and --mode json never has: pi's answer to
-		// the command the supervisor sent. A success says nothing about the
-		// run - it has only just started - and renders nothing, the way the
-		// json mode's session header did. A failure means the prompt was
-		// refused and no run will ever start, and that is the one case the
-		// run log must show.
+		// the command the supervisor sent. Both halves of the answer are the
+		// supervisor's business rather than the log's, and both are keyed by
+		// the id of the command they answer: a success says the message was
+		// taken, and renders nothing, the way the json mode's session header
+		// did; a failure says it was refused, which the run log must show,
+		// and which ends the run only when the command refused was the one
+		// that was to start it.
 		if w.Success {
-			return nil, nil
+			return []Event{PromptAccepted{ID: w.ID, Disposition: w.Data.Disposition}}, nil
 		}
-		return []Event{PromptRejected{Error: w.Error}}, nil
+		return []Event{PromptRejected{ID: w.ID, Error: w.Error}}, nil
 	}
 	return nil, nil
 }

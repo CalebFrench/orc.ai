@@ -413,6 +413,12 @@ func (w *watcher) finish(e task.HistoryEntry) (int, bool) {
 	default:
 		w.say("%s: run %s finished: exit %d in %s", w.id, e.Run, e.Exit, elapsed)
 	}
+	// A timed-out run whose work arrived inside the grace window is not a lost run: the
+	// exit code is still the stop's, and saying only "timed out" would read as though
+	// nothing came of it.
+	if e.Late {
+		w.say("%s: run %s handed in results after the deadline; they are on the ticket", w.id, e.Run)
+	}
 
 	logPath, err := runLogPath(w.cfg, w.id, e.Agent, e.Run)
 	switch {

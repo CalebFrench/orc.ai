@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/CalebFrench/docker"
@@ -119,6 +120,77 @@ func newRunDeadline(timeout time.Duration) runDeadline {
 		now:      runClock,
 		interval: interval,
 	}
+}
+
+// graceRemaining is what is left of a run's grace window at the moment its deadline was
+// noticed: the window measured from the deadline, not from the noticing.
+//
+// The difference is what a suspend costs. The deadline passes while the machine is
+// asleep, the check that would have fired comes round after the wake-up, and the seconds
+// in between are gone: a window restarted at the ask would hand the run the whole of that
+// sleep as extra deadline, and a window measured this way hands it only what its own
+// deadline still leaves. Zero or less answers "nothing left", and a window turned off by
+// agent.gracePeriod answers zero however late the notice is - there was never a window to
+// spend, which is the difference whyNotAsked is for.
+func graceRemaining(window, elapsed, timeout time.Duration) time.Duration {
+	if window <= 0 {
+		return 0
+	}
+	return window - (elapsed - timeout)
+}
+
+// runUp is whether the run's container is still there to be talked to: a closed channel
+// means the call that ran it has returned, which is all the supervisor ever knows of a
+// container - there is no asking a quiet one whether it is gone, and a write to a gone one
+// hangs on a pipe nothing reads until the run's own close fails it.
+func runUp(over <-chan struct{}) bool {
+	select {
+	case <-over:
+		return false
+	default:
+		return true
+	}
+}
+
+// wholeSeconds is d rounded up to the whole second it is stated in, so a promise made to
+// a run never says less than it has. Rounding to the nearest turns a window with 300ms
+// left into "0s", which is the one sentence the ask cannot say: it is asking the run to
+// use the time it has.
+func wholeSeconds(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	whole := d.Truncate(time.Second)
+	if whole != d {
+		whole += time.Second
+	}
+	return whole
+}
+
+// whyNotAsked is the reason a deadline stops its run without asking it for anything, in
+// the sentence a person reads out of the log: four different endings look the same from
+// the outside - the run is stopped and nothing was written to it - and say different
+// things. A window turned off is a decision somebody made in a config file; results
+// already on the ticket mean the one thing the ask asks for has happened; a window spent
+// before the deadline was even noticed says the machine, not the run, was the one holding
+// the clock; a container already gone says there was nobody left to ask. An empty answer
+// means none of them applies and there is a window left to ask in.
+//
+// The order is the order a person can act on: the setting first, because it is the one
+// thing they can change, and the reasons the machine or the run produced after it.
+func whyNotAsked(window, left time.Duration, submitted, containerGone bool) string {
+	switch {
+	case window <= 0:
+		return fmt.Sprintf("agent.gracePeriod is %s, which turns the window off", window)
+	case submitted:
+		return "its results were already filed, so there is nothing left to ask it for"
+	case left <= 0:
+		return fmt.Sprintf("the %s window agent.gracePeriod gives was spent %s before the deadline was even noticed",
+			window, (-left).Round(time.Second))
+	case containerGone:
+		return "its container had already gone"
+	}
+	return ""
 }
 
 // check reads the deadline against the clock: the run's elapsed, and whether that is
@@ -320,10 +392,31 @@ func (f *planFailures) forget(id string) {
 // The run has a deadline, agents.<name>.timeout, from when the container starts
 // to the end of the whole run, nudges included, measured in wall clock time so
 // the hours the machine spent suspended count against it as the hours they took.
-// A run that passes it is stopped - SIGTERM, then killed after the grace - and the
-// task is told it timed out with the elapsed the wall clock had reached, the slot
-// and the ticket are let go, and the history records the run with the code the kill
-// produced.
+//
+// Passing it asks the run for its work before it is stopped. One message goes down the
+// same stdin the nudges went down - a steer, since a run at its deadline is in the middle
+// of a turn and pi refuses a message that does not say how it should be queued - telling
+// the run to call SubmitResults now with whatever it has - half-done included - and to
+// start nothing new. agent.gracePeriod says how long from the deadline that leaves it.
+// The window ends when a turn ends, when
+// the container goes, or when its length is up, whichever comes first, and a container
+// still up at the end of it is stopped - SIGTERM, then killed after the grace - with the
+// slot and the ticket let go. What the entry says is read off what happened rather than
+// from this paragraph: a run killed at the end of its window carries the code the kill
+// produced, and one whose container had already gone carries its own code and no story
+// about a stop nobody made. A run that filed nothing by the end is told it timed out with
+// the elapsed the wall clock had reached; a run that filed something keeps its own entry
+// on the ticket, and the history says both that the deadline passed and that the work
+// arrived after it.
+//
+// What the run said about its own completion is what decides where the ticket goes next,
+// late or not: a submission that says goal_completed true is routed by agents.<name>.next
+// like any other, and one that says false is left in blocked with the partial work on it,
+// because a stage the workflow chooses is a stage somebody is ready to hand work to and
+// the run just said it is not. A window turned off with agent.gracePeriod stops the run at
+// its deadline as it did before the window existed, and a window already spent when a
+// suspended machine notices its deadline is spent: nothing is asked of a run that has no
+// time left to answer in.
 //
 // What the run starts is plan, made by planRun before the ticket was claimed: the
 // machine's capacity is reserved with a docker create of this very container, so
@@ -382,7 +475,9 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 
 	// One command goes now, on its own goroutine because a pipe write waits for the
 	// reader and the container is not attached until runContainer is called.
-	command, err := promptCommand(run, plan.prompt)
+	// No streaming behaviour: this prompt is written before pi has read anything, so there
+	// is no turn for it to arrive in the middle of.
+	command, err := promptCommand(run, plan.prompt, "")
 	if err != nil {
 		log.Printf("agent[%s]: %v", id, err)
 		return
@@ -410,6 +505,10 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	// run a person stopped on purpose must not carry the
 	// ended-without-submitting entry, so the reason the nudge went unsent is what
 	// comes back, not only whether it was sent.
+	// pastDeadline says the run's clock has run out. It is the nudge loop's reason to stop
+	// before the deadline's own ask goes out: a nudge written between the deadline and the
+	// stop tells a run to carry on with a job that has run out of time.
+	var pastDeadline atomic.Bool
 	nudges := 0
 	endedByUs := false
 	type nudgeOutcome int
@@ -419,11 +518,19 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 		nudgeFailed                     // the write failed: the container is gone, the run was stopped
 	)
 	nudge := func() nudgeOutcome {
-		if submissions.has(run) || nudges >= agent.NudgeCount() {
+		// A run whose clock has run out is not asked to carry on with anything. The ask
+		// has said, or is about to say, that the one thing left is to hand in what it has,
+		// and "continue it" said to the same run a moment later is the opposite message
+		// down the same pipe.
+		if submissions.has(run) || pastDeadline.Load() || nudges >= agent.NudgeCount() {
 			return nudgeSpent
 		}
 		nudges++
-		cmd, err := promptCommand(fmt.Sprintf("%s-nudge-%d", run, nudges), nudgePrompt)
+		// followUp because a nudge goes out at a turn boundary, where the run is idle and
+		// the message starts a turn of its own; naming the behaviour is what keeps it that
+		// way in the race where the run has already started the next one by the time the
+		// write lands, instead of being refused for arriving mid-turn.
+		cmd, err := promptCommand(fmt.Sprintf("%s-nudge-%d", run, nudges), nudgePrompt, followUpBehavior)
 		if err != nil {
 			log.Printf("agent[%s]: %v", id, err)
 			return nudgeSpent
@@ -439,8 +546,60 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 		}
 		return nudgeAsked
 	}
+	// askSent says the deadline has put its one request to the run - which says nothing
+	// about the run hearing it. From that moment nothing else asks it of anything: a run
+	// that has been told to hand in what it has and is then nudged to "carry on, or
+	// submit" has been told two opposite things, and the nudge loop and the grace window
+	// share one pipe to say them through.
+	var askSent atomic.Bool
+	// runWasTold says the run was told: pi answered the ask by taking it. It is what the
+	// timeout entry is written from, and it is not what a write answers. pi reads stdin as
+	// the lines arrive rather than at a turn boundary, and it refuses a prompt that comes
+	// mid-turn with nothing saying how to queue it - so a line that went down the pipe into
+	// a container which refused it is a run that was never asked anything.
+	var runWasTold atomic.Bool
+	// askAnswer carries pi's answer to the ask and nothing else, for the deadline's
+	// goroutine, which reads it before it believes there is a window to wait in. One
+	// message of buffer, because a run is asked once.
+	askAnswer := make(chan promptAnswer, 1)
+
+	// onAskAnswer keeps the ask's answer and drops the rest: the run's own prompt and its
+	// nudges are answered on the same stream and are nobody's business here. Dropping is
+	// deliberate and not a leak - the renderer must never block on a supervisor that has
+	// other things to do than read pi's opinions of commands it sent.
+	onAskAnswer := func(a promptAnswer) {
+		if a.ID != run+gracePromptSuffix {
+			return
+		}
+		select {
+		case askAnswer <- a:
+		default:
+		}
+	}
+
+	// graceTurn carries the news the grace window waits on: a turn ended with the
+	// request out. It holds one message because the window is over as soon as it has
+	// heard any news, and a window that is not listening must not be what holds a turn
+	// up.
+	graceTurn := make(chan struct{}, 1)
+
 	onRunOver := func(settled bool) {
 		if settled {
+			if askSent.Load() {
+				// The deadline has already asked this run for its results, so a turn
+				// boundary is the end of the grace window whether or not the run handed
+				// anything in at it: the ask was one message, answered once, and there is
+				// no second ask to wait for. The deadline's goroutine stops the container;
+				// closing stdin here is the protocol's way of saying nothing more is
+				// coming, which is how a run that did submit is told it may go.
+				endedByUs = true
+				select {
+				case graceTurn <- struct{}{}:
+				default:
+				}
+				closeNow()
+				return
+			}
 			switch nudge() {
 			case nudgeAsked:
 				return // it is being asked to finish: the run is not over
@@ -491,7 +650,7 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	go func() {
 		defer close(done)
 		defer closeNow() // the stream ended without saying so: nothing more is coming
-		if err := render(pr, out, cfg.Agent.ShowThinking, cfg.Agent.ShowEvents, onRunOver); err != nil {
+		if err := render(pr, out, cfg.Agent.ShowThinking, cfg.Agent.ShowEvents, run, onRunOver, onAskAnswer); err != nil {
 			log.Printf("agent[%s]: render %s: %v", id, dest, err)
 		}
 	}()
@@ -506,9 +665,10 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	// The deadline, from here - the container's start - to the end of the whole run:
 	// nudges inside the run share it, so a nudge buys no fresh time, and the wall
 	// clock, not the gap between lines and not the awake time the process has seen,
-	// is what a run must stay inside. When it passes, the container is stopped and the
-	// run's stdin is closed with it: a supervisor cannot nudge a container it has just
-	// killed, and the nudge loop ends with the run.
+	// is what a run must stay inside. Passing it asks the run for its work before the
+	// container is taken away, and the run's stdin is closed with the stop: a supervisor
+	// cannot ask anything of a container it has just killed, and whatever nudge loop is
+	// left ends with the run.
 	//
 	// fired is closed, not sent on: the verdict reads it once the container is gone,
 	// and the close is also what makes spent safe to read there - it is written on the
@@ -520,28 +680,248 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	timeout := deadline.timeout
 	start := deadline.start
 	fired := make(chan struct{})
+	// checked closes when the one check that fired is done writing: spent and early come
+	// before fired, but what the window decided - the window the run was told, whether the
+	// container had to be taken away - is written after it, and the verdict reads all of
+	// it. A container that went while the window was open is the case that matters: the
+	// run's end does not wait for the window, so the verdict would otherwise be reading
+	// over the shoulder of the goroutine still writing it.
+	checked := make(chan struct{})
 	over := make(chan struct{})
+	// The run is not over until the deadline's goroutine is done with it, and the wait
+	// for that is deferred here, ahead of close(over), so it runs after the close: a run
+	// that ended on its own has a goroutine sitting in the checking loop for nothing but
+	// that close, and waiting for it before the close would be waiting for the ticker.
+	//
+	// What it is waiting for is a fire still in progress. That goroutine is the one that
+	// asks this run for its work, stops its container and closes its stdin, and a run that
+	// returned with one of those still out standing would leave the machine's idea of how
+	// to stop a container - a package value the tests stand in for - in a goroutine nobody
+	// is waiting for, and hand the slot back over a container still being stopped. Nothing
+	// in the fire can outlast this wait by more than the stop's own bound: the container is
+	// gone by the time the run gets here, and a window watching for a container that has
+	// gone is a window already ended.
+	deadlineOver := make(chan struct{})
+	defer func() { <-deadlineOver }()
 	defer close(over)
+	// containerOver closes the moment the container is gone, which is a different
+	// moment from the run's end: the verdict, and the hand-off after it, can take a
+	// while, and a grace window that waited on the run would be waiting on work the
+	// deadline has nothing to do with.
+	containerOver := make(chan struct{})
 	var spent time.Duration
-	go deadline.watch(over, func(elapsed time.Duration) {
-		// Rounded to the second, the way every other elapsed this project prints for
-		// a person is - and the way `orc.ai watch` prints start-to-end - so the
-		// sentence in the ticket and the line in the watch report give one number
-		// rather than 6h0m3.412s beside 6h0m3s. Rounding cannot make a run read
-		// shorter than its budget, because the elapsed is only ever read here, at or
-		// past the deadline.
-		spent = elapsed.Round(time.Second)
-		close(fired) // the verdict reads this: the check runs once and then is done
-		log.Printf("agent[%s]: run %s passed its %s deadline after %s of wall clock; stopping the container", id, run, timeout, spent)
+	// early is whether the work was already filed when the deadline passed. It
+	// travels through the same close as spent does, and for the same reason: a
+	// submission that lands afterwards is work handed in late, which the ticket is
+	// told about separately from a run that never handed anything in.
+	var early bool
+	// containerStopped is whether the deadline took the container away. The timeout entry
+	// reads it rather than assuming: a run whose container had already gone was stopped by
+	// nothing, and an entry that promises a SIGTERM and a kill that never happened sends a
+	// person reading the log looking for a stop the machine never made.
+	var containerStopped bool
+	// askedFor is the window the run was told about at the deadline: what was left of it
+	// then, which is not the configured length when a suspended machine notices its
+	// deadlines late. The ask says this number and the timeout entry repeats it, so the
+	// run and the person reading the ticket are talking about the same one.
+	var askedFor time.Duration
+
+	// The window a run gets to hand in what it has, read here, once, with the
+	// deadline it follows: a reload reaches the next run's window and leaves a window
+	// already running the length it started with.
+	window := cfg.Agent.GraceWindow()
+
+	// askForResults is the deadline's one request: one message telling the run to
+	// submit what it has, now, and to start nothing new. It answers whether the request
+	// reached the pipe, which is not the same as the run being told - pi's answer, read
+	// off askAnswer, answers that - and it is given the window's own timer, because the
+	// write has to be inside the window rather than in front of it.
+	askForResults := func(left time.Duration, end <-chan time.Time) bool {
+		// steer because the ask wants to land as early as it can: a steer is delivered
+		// when the turn in progress finishes the tool calls it has already asked for, while
+		// a followUp waits for that turn to stop doing everything it had in hand. A run
+		// whose window is minutes cannot spend the whole of one waiting to be told.
+		cmd, err := promptCommand(run+gracePromptSuffix, gracePrompt(left), steerBehavior)
+		if err != nil {
+			log.Printf("agent[%s]: %v", id, err)
+			return false
+		}
+		// Marked before the write, and left marked if the write fails: what a failed
+		// write means is a container nothing reads any more, and either way the nudge
+		// loop is done with - a run that has been told to hand in what it has must not
+		// also be told to carry on.
+		askSent.Store(true)
+		// The write is bounded by the window it is written in, which a pipe makes a matter
+		// of decision rather than of syntax: a pipe hands its bytes to a reader or blocks, and
+		// a container up but reading nothing - one way a run comes to its deadline at all -
+		// would block here for as long as it stayed up. This goroutine is the one that owns
+		// stopping the container, so a blocked write would leave the deadline holding a run it
+		// promised to stop, holding a slot nobody is any longer asking work from. Giving up
+		// closes our end of the pipe, which is both the shutdown the protocol understands and
+		// the error that frees the write.
+		landed := make(chan error, 1)
+		go func() { _, err := stdinW.Write(cmd); landed <- err }()
+		select {
+		case err := <-landed:
+			if err != nil {
+				log.Printf("agent[%s]: run %s could not be asked to hand in what it has: %v", id, run, err)
+				return false
+			}
+		case <-containerOver:
+			closeNow()
+			log.Printf("agent[%s]: run %s is stopped without being asked: its container went before the ask could be written", id, run)
+			return false
+		case <-end:
+			closeNow()
+			log.Printf("agent[%s]: run %s is stopped without being asked: the window ran out before the ask could be written", id, run)
+			return false
+		}
+		log.Printf("agent[%s]: run %s is asked to submit what it has within %s and to start nothing new",
+			id, run, wholeSeconds(left))
+		return true
+	}
+
+	stopContainer := func() {
 		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*docker.StopGrace)
 		defer stopCancel()
 		if _, err := stopRun(stopCtx, run, docker.StopGrace); err != nil {
 			log.Printf("agent[%s]: stop %s after the timeout: %v", id, run, err)
 		}
-		closeNow()
-	})
+	}
+
+	go func() {
+		defer close(deadlineOver)
+		deadline.watch(over, func(elapsed time.Duration) {
+			defer close(checked)
+			// Rounded to the second, the way every other elapsed this project prints for
+			// a person is - and the way `orc.ai watch` prints start-to-end - so the
+			// sentence in the ticket and the line in the watch report give one number
+			// rather than 6h0m3.412s beside 6h0m3s. Rounding cannot make a run read
+			// shorter than its budget, because the elapsed is only ever read here, at or
+			// past the deadline.
+			spent = elapsed.Round(time.Second)
+			early = submissions.has(run)
+			pastDeadline.Store(true)
+			close(fired) // the verdict reads this: the check runs once and then is done
+			log.Printf("agent[%s]: run %s passed its %s deadline after %s of wall clock", id, run, timeout, spent)
+
+			// One line for what the window saw, so the two places it is written cannot
+			// drift: the run handed something in or it did not, and how the window came to
+			// its end.
+			report := func(how string) {
+				if submissions.has(run) {
+					log.Printf("agent[%s]: run %s was asked and submitted inside the window: %s", id, run, how)
+				} else {
+					log.Printf("agent[%s]: run %s was asked and handed in nothing: %s", id, run, how)
+				}
+			}
+
+			// What is left of the window decides the rest: measured from the deadline and not
+			// from here, because the seconds between the two are the machine's and not the
+			// run's. whyNotAsked answers the four ways there is nothing to ask about, and
+			// says which one this is, since a run stopped without being asked reads the same
+			// from the ticket whichever of them it was.
+			left := graceRemaining(window, elapsed, timeout)
+			if why := whyNotAsked(window, left, early, !runUp(containerOver)); why != "" {
+				log.Printf("agent[%s]: run %s is stopped without being asked to hand in what it has: %s", id, run, why)
+			} else {
+				// The window is the deadline's, so its timer is armed for what the elapsed
+				// left rather than for the window whole, and armed before the ask is written:
+				// everything from here - the write included, and waiting for pi's answer -
+				// spends the run's remaining time and adds nothing to it.
+				end := time.NewTimer(left)
+				defer end.Stop()
+				askedFor = wholeSeconds(left)
+				if askForResults(left, end.C) {
+					// pi answers a prompt command before anything of the turn that command lands
+					// in, so the answer is the first thing there is to hear, and it is what says
+					// whether the run was told at all. A refusal ends the waiting: the window is
+					// for an answer to a request, and a container held open for an answer to a
+					// request the run never received is a slot held for nothing.
+					how, told := "", false
+					// pendingAnswer is pi's reply if it is already on the channel, asked for
+					// without waiting. The select below cannot rank its cases, and one pair of
+					// them happens together: an answer that is what ended the turn arrives at the
+					// same moment as the container going, and "was the run told" is the fact the
+					// timeout entry is written from, so it is asked for directly rather than left
+					// to which of two ready cases the runtime picks.
+					pendingAnswer := func() bool {
+						select {
+						case a := <-askAnswer:
+							return a.OK
+						default:
+							return false
+						}
+					}
+					select {
+					case a := <-askAnswer:
+						told = a.OK
+						if !told {
+							log.Printf("agent[%s]: run %s was stopped without being told: the ask was refused - %s",
+								id, run, a.Note)
+						}
+					case <-containerOver:
+						if told = pendingAnswer(); !told {
+							how = "its container went before it answered the ask"
+						}
+					case <-end.C:
+						if told = pendingAnswer(); !told {
+							how = "the window ran out before the answer came"
+						}
+					}
+					if !told && how != "" {
+						report(how)
+					}
+					if told {
+						runWasTold.Store(true)
+						// The window ends on whichever of these comes first: its own length, a
+						// turn ending with the request answered or ignored, or the container
+						// going. Going is the good ending - a run that filed, took the closed
+						// stdin and left is not a run to stop - and it is the only one of the
+						// three that leaves nothing to stop.
+						select {
+						case <-graceTurn:
+							how = "the turn it was asked in ended"
+							// A run that handed its work in at the ask is leaving: the settle is
+							// what closes the protocol, so its container has been told to go and is
+							// on its way out. Taking a run away mid-exit would record the kill's
+							// code beside work that arrived and was filed, so what the window has
+							// left is instead how long it is given to be gone by. That is the bound,
+							// and not a courtesy: past the window a container ignoring its own
+							// shutdown is one to take away, and this is the last place left that can
+							// ask for it.
+							if submissions.has(run) {
+								select {
+								case <-containerOver:
+									how = "its container went"
+								case <-end.C:
+									how = "the window ran out"
+								}
+							}
+						case <-containerOver:
+							how = "its container went"
+						case <-end.C:
+							how = "the window ran out"
+						}
+						report(how)
+					}
+				}
+			}
+			// One stop for the run, whichever way the window ended - and one only, so a run
+			// that answered the ask and then outstayed the window is not stopped twice over.
+			// Re-read here, rather than reused from the decision above: a run that filed, took
+			// the closed stdin and left in the meantime has nothing left to signal, and that is
+			// the good ending rather than a stop to be asked for.
+			if runUp(containerOver) {
+				containerStopped = true
+				stopContainer()
+			}
+			closeNow()
+		})
+	}()
 
 	code, err := runContainer(ctx, spec, pw, os.Stderr)
+	close(containerOver)
 	// The container is gone: the protocol's orderly shutdown goes now. A nudge
 	// whose write is still out cannot block on a pipe nothing reads - it fails
 	// instead, which is what the verdict reads as a cancel - and the run cannot
@@ -550,21 +930,45 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	closeNow()
 	pw.Close() // EOF for the renderer, whatever happened to the container
 	<-done
-
-	// The verdict is the clock: the run outlived its deadline if it had passed by
-	// the time the container was over, whatever the container's exit code says.
-	// Reading fired closed is what licenses reading spent with it.
+	// Nothing here waits on the deadline itself: a run that ended inside its clock has a
+	// checking goroutine that is still waiting to hear that it passed, and the run's own
+	// end is what stops it. What is waited on, and only where the deadline fired, is the
+	// check finishing - which cannot outlast the window it is holding, nor the stop's own
+	// bound.
 	timedOut := false
 	select {
 	case <-fired:
 		timedOut = true
+		<-checked
 	default:
+	}
+
+	// The verdict is the clock: the run outlived its deadline if it had passed by
+	// the time the container was over, whatever the container's exit code says.
+	// Reading fired closed is what licenses reading spent with it, and reading
+	// checked closed is what licenses reading everything the window wrote.
+	// Work that arrived after the deadline is a second fact about the run, beside the
+	// fact that it timed out: the clock ran out and the results came anyway, inside the
+	// window agent.gracePeriod gives for handing them in. Reading early is licensed by
+	// the same closed channel that licenses reading spent, and a run that never reached
+	// its deadline has no late work by definition - which is why the read sits inside
+	// the guard rather than beside it.
+	late := false
+	if timedOut {
+		late = !early && submissions.has(run)
 	}
 
 	if err != nil {
 		log.Printf("agent[%s]: container failed: %v", id, err)
 	} else {
 		log.Printf("agent[%s]: container exited with code %d", id, code)
+	}
+	// Work that came back after the deadline is worth a line wherever the run ended up,
+	// and it is the one verdict a timeout entry cannot give: a run that handed in nothing
+	// and a run that handed in half a job both passed their deadline, and this is what
+	// tells them apart.
+	if late {
+		log.Printf("agent[%s]: run %s handed in work after the deadline, inside the %s window agent.gracePeriod gives it", id, run, window)
 	}
 	// Held on to because the hand-off at the end reads it, by which time err is the
 	// next statement's own again.
@@ -588,8 +992,26 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 			// the deadline itself, because on a machine that was suspended the two are
 			// not the same number and the one a person is asking about is how long the
 			// run was really there.
-			entry := fmt.Sprintf("Timed out after %s of wall clock, against the %s deadline agents.%s.timeout gives this agent's runs. The container was stopped with SIGTERM and, still running, killed %s later, so the exit code the history records is the kill's rather than an answer.\n\nAgent: %s\nRun: %s\nLog: %s",
-				spent, timeout, agent.Name, docker.StopGrace, agent.Name, run, dest)
+			// A run that was asked for its work and answered nothing is a different failure
+			// from one the clock took without a word, and the difference belongs on the ticket
+			// rather than only in the log: it says the run was given its window and let it go,
+			// which is what a person deciding whether to send it again needs to know.
+			// Two things this entry used to assert whatever had happened: that the
+			// container was stopped, and that the run was asked. Neither is always true - a
+			// container that had already gone was stopped by nothing, and an ask pi refused
+			// told the run nothing - and an entry that describes a stop and a request which
+			// did not happen sends a person looking for the wrong thing in the log.
+			stopSentence := "Its container had already gone, so nothing was stopped and the exit code the history records is the container's own."
+			if containerStopped {
+				stopSentence = fmt.Sprintf("The container was stopped with SIGTERM and, still running, killed %s later, so the exit code the history records is the kill's rather than an answer.", docker.StopGrace)
+			}
+			askedSentence := ""
+			if runWasTold.Load() {
+				askedSentence = fmt.Sprintf(" It was asked at the deadline to submit what it had within %s and to start nothing new, and that window ended with nothing submitted.",
+					askedFor)
+			}
+			entry := fmt.Sprintf("Timed out after %s of wall clock, against the %s deadline agents.%s.timeout gives this agent's runs. %s%s\n\nAgent: %s\nRun: %s\nLog: %s",
+				spent, timeout, agent.Name, stopSentence, askedSentence, agent.Name, run, dest)
 			if err := appendResults(taskPath, timeoutAuthor, run, entry, false); err != nil {
 				log.Printf("agent[%s]: %v", id, err)
 			}
@@ -645,6 +1067,12 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	if timedOut {
 		entry.Timeout = timeout
 	}
+	// Both facts travel, because a run that timed out and then handed its work in is
+	// not the run that timed out with nothing to show for itself: the first has an entry
+	// of its own on the ticket to read, the second has only the supervisor's.
+	if late {
+		entry.Late = true
+	}
 	if cancelled {
 		entry.Cancelled = true
 	}
@@ -653,7 +1081,11 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	// carries nothing new, so every ticket written before the argument existed still
 	// reads as finished. A submission that arrived before a restart of the server is no
 	// longer in the tracker, and its claim survives in the heading the submission wrote.
-	if completed, submitted := submissions.goalCompleted(run); submitted && !completed {
+	//
+	// The claim is read once, here, and again below to decide whether the workflow gets
+	// a say in what happens to the ticket.
+	completed, submitted := submissions.goalCompleted(run)
+	if submitted && !completed {
 		entry.GoalCompleted = &completed
 	}
 	if err := recordHistory(frozen, entry); err != nil {
@@ -673,8 +1105,30 @@ func runAgent(ctx context.Context, cfg *OrcAiConfig, agent AgentSpec, run string
 	// and ended on its own terms has any to say: one that failed, ran out of its time
 	// or was cancelled leaves its ticket in blocked for a person, which is what every
 	// run did before there were workflows.
-	if runFailed || code != 0 || !submissions.has(run) {
+	//
+	// Two of those endings are read more finely now that a run can hand work in past its
+	// deadline. A run that says its own work is unfinished gets no workflow answer at
+	// all - `next` is not consulted, because goal_completed false is the agent's own word
+	// that the job is not done, and it is what the deadline's ask asks for. The partial
+	// work is on the ticket, and the ticket stays in blocked for the person who has to
+	// decide what to do about half a job: routing it on would hand the next agent a
+	// ticket whose own author says it is not ready. And a run that submitted, said the
+	// work is finished, and was then stopped by its deadline does get its next stage:
+	// there the exit code is the stop's rather than the run's, and work that arrived
+	// inside the window is work, so the deadline is not a reason to hold it back.
+	if !submitted {
 		return
+	}
+	if !completed {
+		log.Printf("agent[%s]: run %s says its work is unfinished, so nothing is handed on: %s stays in %s with the partial result on it",
+			id, run, id, cfg.Mailbox.Blocked)
+		return
+	}
+	if runFailed || code != 0 {
+		if !timedOut {
+			return
+		}
+		log.Printf("agent[%s]: run %s was stopped by its deadline after submitting: the exit code is the stop's, so its next stage runs", id, run)
 	}
 	handOff(ctx, cfg, agent, to)
 }
@@ -1041,7 +1495,7 @@ func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, repo, workSource,
 	// The one command the run sends pi, framed for rpc mode: one JSON object
 	// terminated by LF, the run id as its id. Encoding can only fail on a
 	// string that holds invalid UTF-8, which a prompt never does.
-	stdin, err := promptCommand(run, prompt)
+	stdin, err := promptCommand(run, prompt, "")
 	if err != nil {
 		return docker.ContainerSpec{}, err
 	}
@@ -1062,7 +1516,8 @@ func containerSpec(cfg *OrcAiConfig, agent AgentSpec, run, id, repo, workSource,
 		// stdin, session events out on stdout - and the run's one prompt goes in as
 		// the prompt command. The supervisor is the client that way, so talking to a
 		// run later is a matter of sending another command rather than replacing the
-		// transport a second time. Nothing else is ever sent in this run.
+		// transport a second time - a nudge, the deadline's ask - which is also why every
+		// command after the run's own has to say how pi should queue it.
 		//
 		// A run is ephemeral and unattended: nothing to resume, and no one to answer
 		// pi's project-local trust question. Without both, pi tries to write a session
@@ -1086,6 +1541,33 @@ const nudgePrompt = `You stopped without calling SubmitResults, so nothing you h
 user. If there is work left, continue it. When you are done - or if you cannot go on - call
 SubmitResults with what you have.`
 
+// gracePromptSuffix names the deadline's request in the protocol, where a nudge is
+// `<run>-nudge-N`. It is not a nudge number because it is not a nudge: a log line naming
+// `test-coder-1-nudge-2` cannot tell a run that was encouraged to keep going from one that
+// was told the clock had run out, and the two want very different answers.
+const gracePromptSuffix = "-grace"
+
+// gracePrompt is what a run that passed its deadline is asked for: one message telling it
+// to submit now with whatever it has and to start nothing new. It is narrower than
+// nudgePrompt on purpose - a nudged turn may still go and do something, while at the
+// deadline there is one thing to do and no time for anything else.
+//
+// It asks for goal_completed false because handing in unfinished work is what is being
+// asked for, and a run left to guess what the supervisor wants of a job it did not finish
+// guesses "say it is finished". A run whose work is in fact finished may answer true, and
+// is routed on the answer it gave rather than on the one that was asked for.
+func gracePrompt(left time.Duration) string {
+	return fmt.Sprintf(`Your run has passed its deadline. Its container is stopped in %s whatever
+happens next.
+
+Call SubmitResults now with what you have. Say what is missing and set goal_completed false:
+that argument exists for work handed in unfinished, and half a result reaching somebody is
+worth more than a whole one reaching nobody. If the work is in fact finished, say true.
+
+Start nothing new: no edits, no commands, no new files, no new reading. Submit, then stop.`,
+		wholeSeconds(left))
+}
+
 // nudgeAuthor is the name a supervisor-written entry is filed under. It is not an agent's
 // name on purpose: a run that had to be told to submit did not write its own ending.
 const nudgeAuthor = "orc.ai"
@@ -1101,16 +1583,34 @@ const timeoutAuthor = "orc.ai (timeout)"
 // something the agent said - or as a run that merely stopped.
 const cancelAuthor = "orc.ai (cancel)"
 
-// promptCommand is the one command a run sends pi: the prompt, framed as one
-// JSON object terminated by LF, carrying the run id as its id. pi answers it
-// with a response record that carries the same id, and then streams the run's
-// session events on stdout. Nothing else is ever sent.
-func promptCommand(run, prompt string) ([]byte, error) {
+// The two ways pi takes a message written while a turn is already running. They are
+// named here because which one a command means is a fact about that command's timing and
+// not a word to be retyped: a nudge wants a turn of its own once the run stops, and the
+// deadline's ask wants to land as early as it can. Left out of a command that arrives
+// mid-turn they are not a default but a refusal - pi answers "Agent is already
+// processing. Specify streamingBehavior" and delivers nothing.
+const (
+	steerBehavior    = "steer"
+	followUpBehavior = "followUp"
+)
+
+// promptCommand is a `prompt` command framed for pi's rpc stdin: one JSON object
+// terminated by LF, carrying id as its id - the run's id for the prompt that starts the
+// run, `<run>-nudge-N` for a nudge, `<run>-grace` for the deadline's ask. pi answers
+// every one with a response record carrying the same id, and streams the run's session
+// events on stdout.
+//
+// behavior is what to do with the message if a turn is in progress: steerBehavior queues
+// it for the next tool boundary, followUpBehavior for the point where the run stops. The
+// run's own prompt is the only command that cannot arrive mid-turn, since pi has read
+// nothing before it, and it goes with none.
+func promptCommand(id, prompt, behavior string) ([]byte, error) {
 	rec, err := json.Marshal(struct {
-		ID      string `json:"id"`
-		Type    string `json:"type"`
-		Message string `json:"message"`
-	}{ID: run, Type: "prompt", Message: prompt})
+		ID                string `json:"id"`
+		Type              string `json:"type"`
+		Message           string `json:"message"`
+		StreamingBehavior string `json:"streamingBehavior,omitempty"`
+	}{ID: id, Type: "prompt", Message: prompt, StreamingBehavior: behavior})
 	if err != nil {
 		return nil, fmt.Errorf("encode the prompt command: %v", err)
 	}

@@ -205,6 +205,26 @@ const DefaultNudges = 2
 // not say: one hour, a starting point rather than a measurement.
 const DefaultAgentTimeout = time.Hour
 
+// DefaultGracePeriod is how long a run that passed its deadline is given to hand in what
+// it has, on a machine that names no agent.gracePeriod.
+//
+// Three minutes because the window has to cover the rest of the turn that is running when
+// the deadline fires plus one answer's worth of writing the results down: shorter than
+// this and the ask catches runs mostly mid-tool-call, whose answer cannot arrive in time
+// whatever it says; longer, and a container that answers nothing holds a machine slot for
+// minutes at the end of every timed-out run.
+const DefaultGracePeriod = 3 * time.Minute
+
+// GraceWindow is the gracePeriod in force: DefaultGracePeriod where the machine names
+// none, and the named value otherwise, which is how a zero or a negative turns the
+// deadline's ask off rather than silently meaning the default.
+func (a AgentSettings) GraceWindow() time.Duration {
+	if a.GracePeriod == nil {
+		return DefaultGracePeriod
+	}
+	return *a.GracePeriod
+}
+
 // RunTimeout is this agent's run deadline: the configured timeout, or the
 // default when the spec was never validated - a nil there is the default, not
 // a run that never stops.
@@ -478,6 +498,31 @@ type AgentSettings struct {
 	// reload that raises it can let a queued ticket start on the next tick and one
 	// that lowers it stops new claims while the runs already going finish.
 	Max int `yaml:"max"`
+
+	// GracePeriod is how long a run that has passed its agents.<name>.timeout is given
+	// to hand in what it has before its container is stopped. At the deadline the run
+	// is asked once, in one message, to call SubmitResults immediately with whatever it
+	// has - half-done work and all - and to start nothing new, and the window is the
+	// time from the deadline in which that submission can arrive.
+	//
+	// The window is measured from the deadline and not from the moment the ask is
+	// written, because the delay between the two is the machine's and not the run's: a
+	// supervisor suspended when the deadline passed wakes to a window already partly
+	// spent, and a window restarted at the ask would hand the run the whole sleep as
+	// extra deadline. A window already spent when the deadline is noticed stops the run
+	// with no ask at all, since what the ask is for can no longer arrive inside it.
+	//
+	// Zero or less turns the mechanism off: the run is stopped at its deadline exactly
+	// as it was before the setting existed, and no ask is written.
+	//
+	// The window is spent inside the run's slot. The container is still up, so it
+	// counts against agents.<name>.max and the machine's agent.max for as long as the
+	// run is being asked to hand work in: a run in its window is a container, and
+	// nothing about it is free because it has been told to stop.
+	//
+	// reload: read when a run's deadline is armed, so a change is the next run's; a
+	// window already running keeps the length it started with.
+	GracePeriod *time.Duration `yaml:"gracePeriod"`
 
 	// Instance is the agent running the task a prompt is being built for. It
 	// exists only during rendering and is not a config setting.

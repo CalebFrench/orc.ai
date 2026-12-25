@@ -36,7 +36,7 @@ func TestRenderShowsEventTypesWhenAsked(t *testing.T) {
 	}, "\n") + "\n"
 
 	var quiet strings.Builder
-	if err := render(strings.NewReader(stream), &quiet, false, false, nil); err != nil {
+	if err := render(strings.NewReader(stream), &quiet, false, false, "run", nil, nil); err != nil {
 		t.Fatalf("render: %v", err)
 	}
 	if strings.Contains(quiet.String(), "turn_start") {
@@ -47,7 +47,7 @@ func TestRenderShowsEventTypesWhenAsked(t *testing.T) {
 	}
 
 	var noisy strings.Builder
-	if err := render(strings.NewReader(stream), &noisy, false, true, nil); err != nil {
+	if err := render(strings.NewReader(stream), &noisy, false, true, "run", nil, nil); err != nil {
 		t.Fatalf("render: %v", err)
 	}
 	for _, want := range []string{"[turn_start]", "[message_end]", "[agent_settled]", "hello"} {

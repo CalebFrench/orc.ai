@@ -117,6 +117,17 @@ type HistoryEntry struct {
 	// heading says it was a cancel.
 	Cancelled bool `yaml:"cancelled,omitempty"`
 
+	// Late is set when the run's submission arrived after the deadline that stopped it,
+	// which is to say it was handed in inside the window agent.gracePeriod gives a run
+	// for submitting what it has. It only ever travels with Timeout: the run ran out of
+	// time and the work came anyway.
+	//
+	// The two together describe a different run from one that timed out with nothing to
+	// show. This one has an entry of its own on the ticket, written by the run, and what
+	// happened next was decided by what that entry said; the other has only the
+	// supervisor's timeout entry. Reading the timeout alone would say the work was lost.
+	Late bool `yaml:"late,omitempty"`
+
 	// GoalCompleted is false when the run handed its results in and said the work was
 	// incomplete: out of time, blocked, or a piece left out on purpose. It is what the
 	// run claimed about its own work, in its submission's goal_completed argument, and
@@ -168,6 +179,9 @@ func (e HistoryEntry) MarshalYAML() (any, error) {
 	}
 	if e.Cancelled {
 		content = append(content, node("cancelled", ""), node("true", "!!bool"))
+	}
+	if e.Timeout > 0 && e.Late {
+		content = append(content, node("late", ""), node("true", "!!bool"))
 	}
 	if e.GoalCompleted != nil && !*e.GoalCompleted {
 		content = append(content, node("goal_completed", ""), node("false", "!!bool"))

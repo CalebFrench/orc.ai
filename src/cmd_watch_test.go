@@ -203,6 +203,64 @@ func TestWatchSaysCancelledRatherThanFinished(t *testing.T) {
 	}
 }
 
+// A run that passed its deadline and handed its work in inside the grace window is both
+// things at once, and the watch says both: the clock ran out and the exit code is the
+// stop's, and there is a submission on the ticket to read. Saying only the first would
+// leave a person watching a run that finished its reporting to decide the run was lost.
+func TestWatchSaysLateResultsRatherThanALostRun(t *testing.T) {
+	cfg := watchTestCfg(t)
+	late, err := task.NewRunID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := runWithHistory(t, late, 137)
+	entry.Timeout = 30 * time.Minute
+	entry.Late = true
+	writeTask(t, cfg.Mailbox.Blocked, task.Header{
+		ID:      watchTestID,
+		Agent:   "human",
+		History: []task.HistoryEntry{entry},
+	}, "# "+watchTestID+"\n")
+
+	var out safeBuffer
+	code, err := watchTask(context.Background(), cfg, watchTestID, watchOptions{RunState: noDaemon}, &out)
+	if err != nil {
+		t.Fatalf("watchTask: %v", err)
+	}
+	if code != watchExitFailed {
+		t.Errorf("exit code = %d, want 1: the run was stopped, not finished\noutput:\n%s", code, out.String())
+	}
+	s := out.String()
+	if !strings.Contains(s, "run "+late+" timed out after 30m0s: exit 137 in 2m0s") {
+		t.Errorf("the state line does not say the run timed out:\n%s", s)
+	}
+	if !strings.Contains(s, "run "+late+" handed in results after the deadline; they are on the ticket") {
+		t.Errorf("the watch does not say the work arrived after the deadline:\n%s", s)
+	}
+
+	// The run that was asked and answered nothing keeps the one line it always had:
+	// there is nothing on the ticket to send a person to.
+	quiet, err := task.NewRunID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	silent := runWithHistory(t, quiet, 137)
+	silent.Timeout = 30 * time.Minute
+	writeTask(t, cfg.Mailbox.Blocked, task.Header{
+		ID:      watchTestID,
+		Agent:   "human",
+		History: []task.HistoryEntry{silent},
+	}, "# "+watchTestID+"\n")
+
+	var quietOut safeBuffer
+	if _, err := watchTask(context.Background(), cfg, watchTestID, watchOptions{RunState: noDaemon}, &quietOut); err != nil {
+		t.Fatalf("watchTask: %v", err)
+	}
+	if got := quietOut.String(); strings.Contains(got, "after the deadline") {
+		t.Errorf("a run that handed in nothing is reported as late work:\n%s", got)
+	}
+}
+
 // A queued task - plain in active, no run yet - says so and keeps waiting
 // until the watch is interrupted.
 func TestWatchWaitsOnAQueuedTask(t *testing.T) {

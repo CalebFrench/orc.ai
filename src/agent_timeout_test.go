@@ -190,6 +190,9 @@ func TestRunAgentStopsAContainerThatOutlivesItsTimeout(t *testing.T) {
 	cfg, agent, wip := rpcFixture(t)
 	timeout := 2 * time.Second
 	agent.Timeout = &timeout
+	// The grace window is off here: this test is the deadline and the stop with nothing
+	// between them. What goes between them is agent_grace_test.go.
+	withWindow(t, cfg, 0)
 	deadlineChecksEvery(t, 20*time.Millisecond)
 
 	script := filepath.Join(t.TempDir(), "staller.sh")
@@ -337,6 +340,9 @@ func TestRunAgentNudgesDoNotBuyAFreshDeadline(t *testing.T) {
 	agent.Nudges = 1
 	timeout := 2 * time.Second
 	agent.Timeout = &timeout
+	// Off for the same reason and with the same covering test: the question here is one
+	// deadline per run, and a window would answer a different one.
+	withWindow(t, cfg, 0)
 	deadlineChecksEvery(t, 20*time.Millisecond)
 
 	script := filepath.Join(t.TempDir(), "fake-pi.sh")
@@ -664,6 +670,10 @@ func TestRunDeadlineIsWallClockElapsedNotAwakeTime(t *testing.T) {
 	cfg, agent, wip := rpcFixture(t)
 	const timeout = 4 * time.Hour
 	interval := 20 * time.Millisecond
+	// Off, and it matters here in particular: the window is real time, and a fake clock
+	// cannot walk it, so a run waiting out a window of three minutes is a test that waits
+	// three minutes to say nothing new.
+	withWindow(t, cfg, 0)
 	clock, stopAsked, done, logged := stalledRun(t, cfg, agent, wip, timeout, interval)
 
 	clock.jump(3*time.Hour + 59*time.Minute)
@@ -684,7 +694,9 @@ func TestRunDeadlineIsWallClockElapsedNotAwakeTime(t *testing.T) {
 
 	// The line a person reads is the one a deadline passing while awake writes, and
 	// it says which of the two clocks the elapsed came off.
-	const wantLine = "run " + rpcTestRun + " passed its 4h0m0s deadline after 4h0m0s of wall clock; stopping the container"
+	// The sentence ends where the fact does, and the next line says what is done about
+	// it: with agent.gracePeriod off there is nothing to ask, so it names the setting.
+	const wantLine = "run " + rpcTestRun + " passed its 4h0m0s deadline after 4h0m0s of wall clock"
 	if got := logged.String(); !strings.Contains(got, wantLine) {
 		t.Errorf("the log does not say the run passed its deadline in wall clock time:\n%s", got)
 	}
@@ -735,6 +747,7 @@ func TestRunDeadlineJumpStopsOnTheNextCheck(t *testing.T) {
 	cfg, agent, wip := rpcFixture(t)
 	const timeout = 2 * time.Hour
 	interval := 200 * time.Millisecond
+	withWindow(t, cfg, 0)
 	clock, stopAsked, done, logged := stalledRun(t, cfg, agent, wip, timeout, interval)
 
 	// A few checks before the deadline: a run is never stopped by a check alone,
@@ -760,7 +773,7 @@ func TestRunDeadlineJumpStopsOnTheNextCheck(t *testing.T) {
 	<-done
 
 	if got := logged.String(); !strings.Contains(got,
-		"run "+rpcTestRun+" passed its 2h0m0s deadline after 6h0m0s of wall clock; stopping the container") {
+		"run "+rpcTestRun+" passed its 2h0m0s deadline after 6h0m0s of wall clock") {
 		t.Errorf("the log does not say what the wall clock reached:\n%s", got)
 	}
 

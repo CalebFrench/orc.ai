@@ -75,3 +75,59 @@ func TestParseFrontmatter(t *testing.T) {
 		})
 	}
 }
+
+// TestParseClosesTheHeaderAtItsOwnLine is which --- a header ends at: the first line
+// after the opener, which is the header's own closing delimiter, and not one the
+// body carries underneath it. A body that opens with --- therefore keeps its block,
+// and the ticket is still routed by the header written above it - the fact `task
+// new` leans on when it refuses such a body as an ambiguous shape rather than as a
+// mis-read that happens. A --- further down a body is nothing but text, for the same
+// reason.
+func TestParseClosesTheHeaderAtItsOwnLine(t *testing.T) {
+	header := Header{ID: "real-1a2b3c4d", Agent: "coder", Priority: 5}
+
+	tests := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "a whole block posing as a header",
+			body: "---\nid: spoofed-00000000\nagent: nobody\n---\n\nthe ticket\n",
+		},
+		{
+			name: "the delimiter alone",
+			body: "---\n",
+		},
+		{
+			name: "the delimiter and prose",
+			body: "---\nthe ticket\n",
+		},
+		{
+			name: "crlf throughout",
+			body: "---\r\nid: spoofed-00000000\r\nagent: nobody\r\n---\r\nthe ticket\r\n",
+		},
+		{
+			name: "a rule further down",
+			body: "the ticket\n\n---\n\nmore\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data, err := Encode(header, []byte(tt.body))
+			if err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+			h, got, err := Parse(data)
+			if err != nil {
+				t.Fatalf("Parse: %v\nthe file:\n%s", err, data)
+			}
+			if h.ID != header.ID || h.Agent != header.Agent || h.Priority != header.Priority {
+				t.Errorf("header = %+v, want the encoded one and not one the body posed as:\n%s", h, data)
+			}
+			if string(got) != tt.body {
+				t.Errorf("body = %q, want %q", got, tt.body)
+			}
+		})
+	}
+}

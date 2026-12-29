@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -43,7 +44,7 @@ const (
 // reference typed with a project on the front means that project's ticket in whichever
 // command it was typed into.
 const taskUsage = `Usage:
-  orc.ai task new [-C dir] [-config file] [-agent name] [-priority n] <name>
+  orc.ai task new [-C dir] [-config file] [-agent name] [-priority n] [-body file] <name>
   orc.ai task send [-C dir] [-config file] <ref> <agent>
   orc.ai task cancel [-C dir] [-config file] <ref>
   orc.ai task remove [-C dir] [-config file] [-f] <ref>
@@ -64,6 +65,33 @@ new        create <id><ext>.draft in the mailbox's blocked directory and print
            its path, where <id> is the name plus 8 random hex chars, <ext> the
            mailbox's first task extension (default .md), and the name is one
            word containing only [a-zA-Z0-9_-]
+
+           The ticket's text is the optional part: -body <file> takes it from a
+           file, and standard input holds it when standard input is not a
+           terminal - which is how a ticket is written from somewhere with no
+           editor of its own, over a connection, from a script, from a pipe.
+           Neither is required, and a line with neither writes today's template
+           with its two _TBD sections exactly as it always did: the two sources
+           are there for the caller that has the text, not to change what a
+           person at a keyboard gets.
+
+           Text from -body and from a pipe at once is refused - two sources is a
+           command line that cannot be read - while -body with nothing on stdin
+           is one source and writes. Text that is empty, or whitespace only, is
+           no text and gets the template.
+
+           What the text says is what the file says: the frontmatter above it,
+           the ## Plan section below it, and nothing changed in between. A text
+           whose first line is --- is refused: that line is the frontmatter
+           delimiter and the header is written for you above your text, so the
+           draft would carry a second one. The reader here closes the header at
+           its own line, so such a ticket is still claimed by the agent this
+           command was given - but a file holding two delimiter lines leaves
+           every other reader of the draft to guess which pair the header sits
+           between, and a draft should not depend on that guess. Start the text
+           with the ticket's title instead. A text longer than 65536 bytes is
+           written in full with a warning on stderr: something is wrong with the
+           ticket, and dropping the end of it quietly is wrong with it twice.
 send       set the task's agent, then move it into the mailbox's active
            directory, which hands it to that agent. <ref> is the task's full
            id, or a pattern with *. A pattern that matches several tasks is
@@ -149,6 +177,7 @@ Flags:
                      projects (default ~/.config/orc.ai/config.yaml)
   -agent string      first agent to run it (default "human")
   -priority int      priority, 1 is highest (default 5)
+  -body path         the file holding the ticket's text, for task new only
   -f                 task remove only: past every refusal, and ask nothing
   -json              task show only: one machine-readable JSON object in place
                      of the prose
@@ -630,12 +659,16 @@ func agentNames(cfg *OrcAiConfig) []string {
 	return names
 }
 
-// taskNew creates one task draft from a name.
+// taskNew creates one task draft from a name, and from the ticket's text when the
+// command was handed any: the text is what a person composes, and a `task new`
+// that could only ever write the template was a command no caller without an editor
+// could use. See ticketBodyText for where the text comes from and what refuses it.
 func taskNew(args []string) {
 	fs := flag.NewFlagSet("orc.ai task new", flag.ExitOnError)
 	machineFile, projectDir := projectFlags(fs)
 	agent := fs.String("agent", defaultTaskAgent, "first agent to run it")
 	priority := fs.Int("priority", defaultTaskPrio, "priority, 1 is highest")
+	bodyPath := fs.String("body", "", "a file holding the ticket's text")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, taskUsage) }
 	fs.Parse(args)
 
@@ -654,6 +687,16 @@ func taskNew(args []string) {
 		os.Exit(2)
 	}
 
+	// The text next, before a project is opened or an id minted: what is wrong with
+	// the ticket's own words is answered first, and nothing has been written by the
+	// time it is said. A refusal here leaves no draft, because a refusal here is
+	// reached before the first open of the draft's file.
+	text, err := ticketBodyText(*bodyPath, os.Stdin, stdinIsTerminal(os.Stdin), os.Stderr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "orc.ai task new: %v\n", err)
+		os.Exit(2)
+	}
+
 	// The draft lands in the selected project's blocked directory, which is the whole
 	// point of -C here: a ticket written from anywhere is written to one project.
 	sel, err := selectProject(*machineFile, *projectDir)
@@ -669,11 +712,140 @@ func taskNew(args []string) {
 		os.Exit(2)
 	}
 
-	path, err := writeTaskDraft(cfg, id, name, *agent, *priority)
+	path, err := writeTaskDraftBody(cfg, id, name, *agent, *priority, text)
 	if err != nil {
 		log.Fatalf("orc.ai task new: %v", err)
 	}
 	fmt.Println(path) // stdout, so it can be used in a shell substitution
+}
+
+// maxSaneTicketBytes is the size a ticket's text may reach before `task new` says
+// something about it. The number is a judgement, not a limit of any sort: 64 KiB is
+// a ticket with room to argue, and a body past it is a log, a dataset or the wrong
+// file pointed at by mistake.
+//
+// It warns and writes all of it. Truncating the ticket somebody composed is the
+// quieter half of the same fault twice over - the ticket is wrong, and the file no
+// longer says so - and the one remedy that works is the person reading the line and
+// going to look at what they handed over.
+const maxSaneTicketBytes = 64 << 10
+
+// ticketBodyText is the text a `task new` was handed for the draft, from whichever
+// of its two sources holds it, and nil when neither does - which is today's
+// template, byte for byte, since a draft written at a keyboard must not have changed
+// because a network caller needed a body.
+//
+// The sources are `-body path` and standard input, and stdin is read only when tty
+// says it is not one (see stdinIsTerminal): reading a terminal waits for an EOF that
+// comes only when the person gives up on the line.
+//
+// The rule for a command line holding both is refusal rather than precedence,
+// because there is no reading of it that is not a guess about which file the caller
+// meant - and the guess has to be made before the write, since the two are equally
+// readable. What is counted is text rather than flags: a -body file with nothing in
+// it says nothing, so a pipe beside it is one source and not two, and text that is
+// empty or all whitespace is no text whichever source it came from. A caller that
+// said nothing asked for the template, which is what it gets.
+//
+// Two things about the text itself are refused rather than fixed:
+//
+//   - a first line of ---, which is the frontmatter delimiter. The header is
+//     written above this text, so the draft would carry a second delimiter line.
+//     No reader in this program is fooled by that: ParseFrontmatter closes the
+//     header at the header's own delimiter, so the ticket comes back with the
+//     agent and priority this command was given and the text keeps its --- block
+//     as body. What the second line costs is that the shape is then a fact only
+//     about this reader - a person editing the draft, and anything outside this
+//     repository that reads a leading --- block as metadata, has to settle which
+//     of the two lines the header is between, and that is their convention and
+//     not the file's. Escaping it would put characters in the ticket that nobody
+//     typed, and a ticket is read by people as well as parsed, so the line is
+//     refused with what to do about it said.
+//   - nothing else. A body is markdown; only that one line can be read as anything
+//     but the ticket's text.
+//
+// A body longer than maxSaneTicketBytes gets a line on warn - which is the caller's
+// stderr, not the draft's - and is returned whole. A body of that size exactly is the
+// last one said nothing about.
+func ticketBodyText(bodyPath string, in io.Reader, tty bool, warn io.Writer) ([]byte, error) {
+	var (
+		text []byte
+		from string
+	)
+
+	if bodyPath != "" {
+		data, err := os.ReadFile(bodyPath)
+		if err != nil {
+			return nil, fmt.Errorf("-body: %w", err)
+		}
+		// A file holding nothing is a caller saying nothing through this flag,
+		// which leaves the other flag as the one source rather than making two.
+		if len(bytes.TrimSpace(data)) > 0 {
+			text, from = data, "-body "+bodyPath
+		}
+	}
+
+	if !tty && in != nil {
+		piped, err := io.ReadAll(in)
+		if err != nil {
+			return nil, fmt.Errorf("standard input: %w", err)
+		}
+		if len(bytes.TrimSpace(piped)) > 0 {
+			if from != "" {
+				return nil, fmt.Errorf("-body %s and standard input both hold the ticket's text; give it one way, the file the flag names or the pipe", bodyPath)
+			}
+			text, from = piped, "standard input"
+		}
+	}
+
+	if len(bytes.TrimSpace(text)) == 0 {
+		return nil, nil
+	}
+
+	if opensOnFrontmatter(text) {
+		return nil, fmt.Errorf("%s opens with ---, which is a task file's frontmatter delimiter: this command writes the ticket's own header above its text, so the draft would carry a second delimiter line and every reader after it would be left guessing which pair of them the header sits between. Start the text with the ticket's title or its description, not with ---.", from)
+	}
+
+	if len(text) > maxSaneTicketBytes {
+		fmt.Fprintf(warn, "orc.ai task new: warning: %s holds %d bytes, past the %d a ticket sensibly runs to; all of it is written, nothing is dropped - check this is the text you meant\n",
+			from, len(text), maxSaneTicketBytes)
+	}
+	return text, nil
+}
+
+// opensOnFrontmatter reports whether text's first line is the frontmatter delimiter:
+// "---" with or without a CR before the newline, which is exactly the line
+// ParseFrontmatter reads as one - a rule wider than that would refuse a horizontal
+// rule, and one narrower would let the delimiter through on a body written under
+// Windows. A text that is only --- and no newline is refused with the rest because it
+// is the same first line: the Plan section goes under the text, so the file has a
+// newline after it either way. See ticketBodyText for why the line is refused rather
+// than escaped, and for what a draft carrying it would and would not be misread as.
+func opensOnFrontmatter(text []byte) bool {
+	line, _, _ := bytes.Cut(text, []byte("\n"))
+	return strings.TrimSuffix(string(line), "\r") == "---"
+}
+
+// stdinIsTerminal answers whether a command's standard input is the keyboard behind
+// the line, which is what tells `task new` whether reading it would wait for a
+// person rather than for the end of a pipe.
+//
+// The check is the one the standard library offers without a dependency: a
+// character device is the terminal, and a pipe, a file and a socket are not. It has
+// one false positive worth naming - /dev/null is a character device, so a process
+// started with no stdin at all reads as though it had a terminal - and that answers
+// the right question anyway: /dev/null holds no text, and the draft a caller with no
+// text asked for is the template. An input that cannot be asked about at all is
+// treated the same way, as the answer that reads nothing.
+func stdinIsTerminal(in *os.File) bool {
+	fi, err := in.Stat()
+	if err != nil {
+		return true
+	}
+	// ModeCharDevice rather than a comparison against ModeType, because a character
+	// device carries ModeDevice with it and the two together are not equal to either
+	// one alone.
+	return fi.Mode()&os.ModeCharDevice != 0
 }
 
 // taskSend hands a blocked task to an agent.
@@ -828,23 +1000,52 @@ func newTaskID(name string) (string, error) {
 	return checked + "-" + hex.EncodeToString(b[:]), nil
 }
 
-// writeTaskDraft writes <id><ext>.draft in the configured blocked directory, <ext>
-// the mailbox's first task extension - a draft has to be a task file the moment it
-// is sent. It refuses to overwrite a file, which should only happen if the random
-// suffix collides.
+// writeTaskDraft writes a draft holding today's template: the form every caller
+// that has no ticket text to give wants, and the one a person at a keyboard gets.
 func writeTaskDraft(cfg *OrcAiConfig, id, name, agent string, priority int) (string, error) {
-	dir := cfg.Mailbox.Blocked
-	path := filepath.Join(dir, id+cfg.Mailbox.TaskExt[0]+task.DraftSuffix)
+	return writeTaskDraftBody(cfg, id, name, agent, priority, nil)
+}
 
-	body, err := task.NewTicketBody(task.TicketData{
-		ID:       id,
-		Name:     name,
-		Agent:    agent,
-		Priority: priority,
-		Now:      time.Now(),
-	})
-	if err != nil {
-		return "", err
+// writeTaskDraftBody writes <id><ext>.draft in the configured blocked directory,
+// <ext> the mailbox's first task extension - a draft has to be a task file the moment
+// it is sent - holding text as the ticket's words: the frontmatter above them, the
+// ## Plan section below them, and nothing of them changed. An empty text is the
+// template rather than an empty ticket, which is what makes a caller that handed over
+// nothing indistinguishable from a draft written by hand.
+//
+// It refuses to overwrite a file, which should only happen if the random suffix
+// collides, and it is all of it or none of it by the route the other task commands
+// already use for a partial publish: the bytes go to <id><ext>.frozen - the editing
+// name, which no watcher acts on - and unfreeze renames it to the draft, one rename
+// within one directory, which is the moment the draft exists. A command that dies
+// halfway therefore leaves a frozen file and never a half-written draft, and every
+// path out of here takes that frozen file with it, so what a failed `task new` leaves
+// is the mailbox that had no draft in it.
+//
+// freeze itself is not the way in: it renames a file that already exists, and a new
+// draft has no file yet to take out of circulation. What is borrowed is the name and
+// the publish, which is the half that makes the write atomic.
+func writeTaskDraftBody(cfg *OrcAiConfig, id, name, agent string, priority int, text []byte) (string, error) {
+	dir := cfg.Mailbox.Blocked
+	ext := cfg.Mailbox.TaskExt[0]
+	path := filepath.Join(dir, id+ext+task.DraftSuffix)
+	frozen := filepath.Join(dir, id+ext+task.FrozenSuffix)
+
+	body := text
+	if len(bytes.TrimSpace(body)) == 0 {
+		var err error
+		body, err = task.NewTicketBody(task.TicketData{
+			ID:       id,
+			Name:     name,
+			Agent:    agent,
+			Priority: priority,
+			Now:      time.Now(),
+		})
+		if err != nil {
+			return "", err
+		}
+	} else {
+		body = task.WithPlan(body)
 	}
 
 	data, err := task.Encode(task.Header{ID: id, Agent: agent, Priority: priority}, body)
@@ -855,21 +1056,34 @@ func writeTaskDraft(cfg *OrcAiConfig, id, name, agent string, priority int) (str
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+
+	f, err := os.OpenFile(frozen, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		if errors.Is(err, fs.ErrExist) {
-			return "", fmt.Errorf("%s already exists", path)
+			return "", fmt.Errorf("%s is already being edited", frozen)
 		}
 		return "", err
 	}
 	if _, err := f.Write(data); err != nil {
 		f.Close()
+		os.Remove(frozen)
 		return "", err
 	}
 	if err := f.Close(); err != nil {
+		os.Remove(frozen)
 		return "", err
 	}
-	return path, nil
+
+	to, err := unfreeze(frozen, filepath.Base(path))
+	if err != nil {
+		// The publish refused - a draft is standing at the name, which is the one
+		// thing O_EXCL on the frozen name could not see. Nothing of this command is
+		// left to be found: the draft that could not be published whole is a draft
+		// that was never made.
+		os.Remove(frozen)
+		return "", err
+	}
+	return to, nil
 }
 
 // listTaskRuns is how a cancel finds a task's containers: docker.TaskRuns is

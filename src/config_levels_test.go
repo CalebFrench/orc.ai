@@ -11,17 +11,18 @@ import (
 
 // The split between the two levels the config is written at.
 //
-// Five settings belong to the process, because a process can only have one of each: the
-// port it listens on, the projects it watches, the cap on the containers up on the
-// machine, how it renders a log and how often it scans. Everything else is about a tree,
-// a mailbox or an agent, and belongs to a project - where the machine's value is the
-// default and the project's own value, if it writes one, wins for its own runs.
+// Six settings belong to the process, because a process can only have one of each: the
+// port it listens on, the projects it watches, the ring those projects may be opened
+// from, the cap on the containers up on the machine, how it renders a log and how often
+// it scans. Everything else is about a tree, a mailbox or an agent, and belongs to a
+// project - where the machine's value is the default and the project's own value, if it
+// writes one, wins for its own runs.
 //
-// The tests here are the two halves of that: the five refused in a project's file and
+// The tests here are the two halves of that: the six refused in a project's file and
 // read from the machine's, and the project's settings inherited, then overridden one at
 // a time.
 
-// Each of the five settings a process can only have one of is refused in a project's
+// Each of the six settings a process can only have one of is refused in a project's
 // file, with the setting and the file both named: a second opinion on the port, the cap
 // or the cadence would be obeyed by nobody or by everybody, and a value that is read by
 // nobody and left in the file by hand is worse than a file that says so and does not
@@ -33,6 +34,7 @@ func TestServerSettingsAreRefusedInAProjectConfig(t *testing.T) {
 	}{
 		{"server.port", "server:\n  port: 9010\n"},
 		{"server.projects", "server:\n  projects: [/srv/another-project]\n"},
+		{"server.projectsRoots", "server:\n  projectsRoots: [/srv/projects]\n"},
 		{"agent.max", "agent:\n  max: 8\n"},
 		{"agent.showEvents", "agent:\n  showEvents: true\n"},
 		{"mailbox.poll", "mailbox:\n  poll: 2s\n"},
@@ -55,7 +57,7 @@ func TestServerSettingsAreRefusedInAProjectConfig(t *testing.T) {
 	}
 }
 
-// The same five, read from the machine's file, which is the one that may say them - and
+// The same six, read from the machine's file, which is the one that may say them - and
 // the file a refusal sends the person to.
 func TestServerSettingsAreReadFromTheMachinesFile(t *testing.T) {
 	writeGlobal(t, `
@@ -64,6 +66,8 @@ server:
   projects:
     - /srv/one/config.yaml
     - /srv/two/config.yaml
+  projectsRoots:
+    - /srv/projects
 agent:
   max: 8
   showEvents: true
@@ -81,6 +85,9 @@ mailbox:
 	}
 	if got := strings.Join(cfg.Server.Projects, " "); got != "/srv/one/config.yaml /srv/two/config.yaml" {
 		t.Errorf("server.projects = %q, want the machine's two", got)
+	}
+	if got := strings.Join(cfg.Server.ProjectsRoots, " "); got != "/srv/projects" {
+		t.Errorf("server.projectsRoots = %q, want the machine's one", got)
 	}
 	if cfg.Agent.Max != 8 {
 		t.Errorf("agent.max = %d, want the machine's 8", cfg.Agent.Max)

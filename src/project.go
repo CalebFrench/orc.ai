@@ -37,10 +37,11 @@ import (
 	"go.yaml.in/yaml/v4"
 )
 
-// The two keys the list sits under, as the machine's config spells them.
+// The keys the list and its ring sit under, as the machine's config spells them.
 const (
-	serverKeyInConfig   = "server"
-	projectsKeyInConfig = "projects"
+	serverKeyInConfig        = "server"
+	projectsKeyInConfig      = "projects"
+	projectsRootsKeyInConfig = "projectsRoots"
 )
 
 // defaultMachineConfigMode is the permission bits of a machine's config that has to be
@@ -258,6 +259,48 @@ func (m *machineConfig) projects() ([]string, error) {
 	return out, nil
 }
 
+// projectsRoots is server.projectsRoots as the file holds it, each entry expanded the
+// way a docker.mounts source is - a leading ~ walked to the home directory, an absolute
+// path cleaned - in the order the file lists them. A file that never mentions the key
+// holds no roots, which is what `project add` reads as "not ringed" when a person typed
+// it and as "refused" when the caller is the operator surface: see project_roots.go.
+//
+// The shape refusals match projects(): this setting is read off the same document the
+// add writes, by a command that never runs the loader, so a list written as a scalar, an
+// alias, or an entry that is not a path is said here in the file's own terms rather than
+// obeyed as nothing.
+func (m *machineConfig) projectsRoots() ([]string, error) {
+	server, err := m.serverNode(false)
+	if err != nil || server == nil {
+		return nil, err
+	}
+	value, held := yamlMappingLookup(server, projectsRootsKeyInConfig)
+	if held > 1 {
+		return nil, fmt.Errorf("%s: %s is written %d times in it: one list, written out once, is what this command reads", m.path, projectsRootsSetting, held)
+	}
+	if value == nil {
+		return nil, nil
+	}
+	if value.Kind == yaml.ScalarNode && value.Tag == "!!null" {
+		return nil, nil // `projectsRoots:` with nothing under it names no roots
+	}
+	if value.Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf("%s: %s is %s, not a list of directories", m.path, projectsRootsSetting, yamlKindWords(value))
+	}
+	out := make([]string, 0, len(value.Content))
+	for i, entry := range value.Content {
+		if entry.Kind != yaml.ScalarNode || entry.Tag == "!!null" {
+			return nil, fmt.Errorf("%s: %s[%d] is %s, not a directory", m.path, projectsRootsSetting, i, yamlKindWords(entry))
+		}
+		expanded, err := expandProjectsRoot(entry.Value)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %s[%d]: %w", m.path, projectsRootsSetting, i, err)
+		}
+		out = append(out, expanded)
+	}
+	return out, nil
+}
+
 // setProjects rewrites server.projects to exactly the paths given, in this order, and
 // makes the key and the block it lives in when the file has neither.
 //
@@ -466,6 +509,20 @@ func listedProjects() ([]string, error) {
 type addProjectResult struct {
 	Added string
 
+	// NoProjectConfig says the directory held no config.yaml of its own, so the mailbox
+	// it got is the default one rather than one the project named. It is carried for the
+	// caller that cannot see the machine: the CLI says the same fact with the `created`
+	// lines it prints, and a reply that travels further than a terminal has to name the
+	// three directories in words. A directory holding a config that will not load is not
+	// this case - that one is Mailbox.ConfigProblem.
+	NoProjectConfig bool
+
+	// DefaultMailbox is the three default mailbox directories the project took because
+	// it held no config, whether this add made them or they were already standing -
+	// which is the whole mailbox the reply has to name, not just the half that got
+	// created now. Empty when the project's own config said where its tickets live.
+	DefaultMailbox []string
+
 	// Mailbox is the project's mailbox as this command found it - the directories it
 	// had to make, and, if the project's config refused to be read, why the defaults
 	// stood in for what it would have named.
@@ -482,14 +539,27 @@ type addProjectResult struct {
 	Unservable []projectFault
 }
 
-// addProject puts dir in the machine's list of watched projects: the path made absolute
-// first, then the three mailbox directories the project will need, then the file with
-// one more entry in it.
+// addProject puts dir in the machine's list of watched projects under the keyboard
+// rules: what a person typed, and what a person can go and look at afterwards.
+func addProject(arg string) (addProjectResult, error) {
+	return addProjectUnder(arg, keyboardProjectAdd)
+}
+
+// addProjectUnder puts dir in the machine's list of watched projects: the path made
+// absolute first, then the ring - server.projectsRoots, as the rules read it - then the
+// three mailbox directories the project will need, then the file with one more entry in
+// it.
 //
 // It refuses a path that is not a directory, and one that is already listed - under
 // that spelling or another, since a symlink and the directory it points at are one
 // project and would be watched twice.
-func addProject(arg string) (addProjectResult, error) {
+//
+// The ring is asked before anything is created, and the creation is everything after it:
+// a path outside every root leaves no mailbox directories and no list entry, because the
+// gate stands above the mailbox step and the save, which are the only two writes this
+// command makes. A refusal that mkdir'd tickets/ on its way out is the exact harm the
+// ring was cut for.
+func addProjectUnder(arg string, rules projectAddRules) (addProjectResult, error) {
 	dir, err := absProjectPath(arg)
 	if err != nil {
 		return addProjectResult{}, err
@@ -509,6 +579,21 @@ func addProject(arg string) (addProjectResult, error) {
 	if err != nil {
 		return addProjectResult{}, err
 	}
+
+	// The ring before the list and before either write: "may a project be opened here"
+	// is the machine's answer, and a machine whose roots are miswritten is told so even
+	// about a path that is already on the list. dir is absolute and cleaned by
+	// absProjectPath - which is also what every later step works on - and the gate
+	// resolves what symlinks remain out of it, so containment is the filesystem's and
+	// not the string's. See project_roots.go for the whole of that reasoning.
+	roots, err := machine.projectsRoots()
+	if err != nil {
+		return addProjectResult{}, err
+	}
+	if err := rules.gateWithinRoots(dir, roots, machine.path); err != nil {
+		return addProjectResult{}, err
+	}
+
 	current, err := machine.projects()
 	if err != nil {
 		return addProjectResult{}, err
@@ -516,6 +601,17 @@ func addProject(arg string) (addProjectResult, error) {
 	if held, ok := matchProject(current, dir); ok {
 		return addProjectResult{}, fmt.Errorf("%s is already listed as %s", dir, held)
 	}
+
+	// And the directory's own promise before its mailbox is made: under the message
+	// rules a directory with no config.yaml is refused until the caller says it means
+	// the default mailbox, so the refusal creates nothing either. It is asked after the
+	// already-listed lookup because a listed project's news is that it is listed.
+	if err := rules.gateProjectConfig(dir); err != nil {
+		return addProjectResult{}, err
+	}
+	// Whether that promise was made is a fact about the directory, kept for the reply:
+	// a config that exists but will not load is Mailbox.ConfigProblem's to say.
+	noConfig := holdsNoProjectConfig(dir)
 
 	// The new list is assembled in memory first, because that is where the file's
 	// shape gets objected to - a server.projects holding something that is not a list
@@ -555,7 +651,10 @@ func addProject(arg string) (addProjectResult, error) {
 	// would send a person to add a project that is already on the list. They are the same list either
 	// way - `machine.projects` reads the tree `setProjects` reshaped a moment ago and never goes near
 	// the file - so all this changes is what can come back from it.
-	res := addProjectResult{Added: dir, Mailbox: mailbox}
+	res := addProjectResult{Added: dir, Mailbox: mailbox, NoProjectConfig: noConfig}
+	if noConfig {
+		res.DefaultMailbox = defaultProjectMailbox(dir)
+	}
 	for _, r := range readListedProjects(machine.path, list) {
 		if r.fault == nil {
 			continue
@@ -722,8 +821,10 @@ func projectIdentity(path string) string {
 // - reached under the project rather than under whatever directory the command was run
 // from, since it is that project's own tickets these are meant to hold.
 //
-// They are only ever reached on the way past a config that refused to load, which is why
-// they are spelled out again here rather than read from a loader that has just failed.
+// They are reached on the way past a config that refused to load, past a directory that
+// holds no config at all (the message rules' gate names them, and addProjectResult
+// carries them so the operator reply can), and nowhere else - which is why they are
+// spelled out here rather than read from a loader that has just failed or was never run.
 func defaultProjectMailbox(root string) []string {
 	return []string{
 		filepath.Join(root, "tickets", "blocked"),

@@ -783,11 +783,12 @@ func (l configLevel) String() string {
 // the default a project inherits - except for the settings listed in
 // projectOnlySettings, which inherit nothing.
 var serverSettings = map[string]string{
-	"server.port":      "a process binds one port, and every container it starts is told that one",
-	"server.projects":  "the projects one server watches belong to that process, not to a tree",
-	"agent.max":        "it holds to one number of containers up on this machine at once, counted across every project",
-	"agent.showEvents": "one process renders every log line the same way",
-	"mailbox.poll":     "a process scans on one cadence, and it cannot scan two",
+	"server.port":          "a process binds one port, and every container it starts is told that one",
+	"server.projects":      "the projects one server watches belong to that process, not to a tree",
+	"server.projectsRoots": "the ring a project may be opened from is the whole machine's answer, not one tree's",
+	"agent.max":            "it holds to one number of containers up on this machine at once, counted across every project",
+	"agent.showEvents":     "one process renders every log line the same way",
+	"mailbox.poll":         "a process scans on one cadence, and it cannot scan two",
 }
 
 // projectOnlySettings are the project's settings that the machine's file may not write
@@ -818,8 +819,8 @@ func projectOnlyReason(path string) (string, bool) {
 
 // settingLevel answers, for a dotted setting path spelled the way configDiff spells
 // them - agent.decision.model, agents.coder.max - which level of the config owns it.
-// The server's five are all exact leaves, so everything below a name the file invents,
-// an agent's own max among them, is a project's.
+// The server's settings are all exact leaves, so everything below a name the file
+// invents, an agent's own max among them, is a project's.
 func settingLevel(path string) configLevel {
 	if _, ok := serverSettings[path]; ok {
 		return serverLevel
@@ -949,6 +950,36 @@ type OrcAiConfig struct {
 		// polling each project in it for tickets - and serving it to something that
 		// asks are later tickets.
 		Projects []string `yaml:"projects"`
+
+		// ProjectsRoots is the directories a project may be opened from: the ring
+		// around `orc.ai project add`. A path outside every root is refused with the
+		// path, the roots and this setting named, and with nothing created - no mailbox
+		// directories, no list entry. Containment is decided on the filesystem, not on
+		// the spelling: symlinks are resolved out of both sides before the compare, so
+		// a path that only a string agrees is inside does not pass. See
+		// project_roots.go, which is where the gate lives.
+		//
+		// Entries expand the way docker.mounts sources do - a leading ~ is the home
+		// directory, an absolute path is cleaned - because a root is a thing a person
+		// writes by hand; a relative one after that expansion is refused, since the
+		// machine's file has no directory to measure it from, which is the same
+		// reasoning validateProjects states for server.projects.
+		//
+		// Unset means two things, because the two callers are two things: at a keyboard
+		// `project add` goes where the person typed it, as it always has, while the
+		// operator surface - an add made by a model reading a message, with no eyeballs
+		// on the machine and no remove beside it - refuses with this setting's name in
+		// the error. A machine that has never heard of roots is not a machine where a
+		// message opens a project in an arbitrary directory.
+		//
+		// server-level, like projects and the port, and for the same shape of reason:
+		// the ring is the machine's answer to where projects may open, and one server
+		// per machine can hold one answer.
+		//
+		// restart in spirit, though nothing here reloads it: the gate reads the
+		// machine's file fresh on every add, so a written root binds the next add the
+		// way it is written; no run, container or watch reads it at all.
+		ProjectsRoots []string `yaml:"projectsRoots"`
 	} `yaml:"server"`
 
 	Docker struct {
@@ -1561,6 +1592,19 @@ func (c *OrcAiConfig) resolvePathsIn(base string) error {
 	// git.worktreeDir is deliberately left empty when it is unset: its default is a sibling
 	// of the repository, which git has to be asked for, so it is worked out in worktreeRoot
 	// when a worktree is first needed rather than here.
+
+	// server.projectsRoots expands the way a mount source does - ~ first, then the
+	// clean - because the setting is handwritten and a ring whose first entry is a
+	// directory literally named `~` is a ring around nothing. A relative entry survives
+	// neither: unlike a mount source there is no run behind it that knows a tree to
+	// resolve it against, so it is refused here and said from every add the file binds.
+	for i, root := range c.Server.ProjectsRoots {
+		expanded, err := expandProjectsRoot(root)
+		if err != nil {
+			return fmt.Errorf("config: %s[%d]: %w", projectsRootsSetting, i, err)
+		}
+		c.Server.ProjectsRoots[i] = expanded
+	}
 
 	// Only the shape of the source is settled here, not its directory: ~ expands and an
 	// absolute path is cleaned, and a relative one is left for the run, which is the only

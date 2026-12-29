@@ -46,6 +46,24 @@ add        make <path> absolute, and refuse it if it is not a directory or if it
            ./tickets/complete when it names none - and the path is appended to the list.
            The path is printed, and each directory that had to be made.
 
+           When the machine's config names server.projectsRoots - the directories a
+           project may be opened from - <path> must stand inside one of them, judged on
+           the filesystem rather than on the spelling: symlinks are resolved out of both
+           sides, so a path whose link or .. walks it out of a root is outside it.
+           One outside every root is refused with the path, the roots and the setting
+           named, and with nothing created: no mailbox directories, no list entry. Roots
+           unset leave this command as it has always been - a person at a keyboard goes
+           where they type - while a project add that reaches the machine away from one,
+           over the operator port, is refused until the setting is written: a machine
+           with no roots is not a machine where a message opens a project anywhere. The
+           same split runs on a directory with no config.yaml: here it takes the default
+           mailbox and the created lines say so, and the ported surface has to be told
+           it means that before it may make one.
+
+           remove and list are not ringed: neither creates anything, and refusing a
+           remove would strand an entry outside every root with no way off the list
+           short of editing the config by hand.
+
            The list is then read again, every project of it, and every one this machine
            cannot serve is warned about on stderr - the project just added if it is one, and
            any other that has been listed and unservable all along. Listed and watched are
@@ -110,9 +128,10 @@ entries that are no longer there.
 Exit codes:
   0  add listed the path, remove dropped it, list printed what the file holds, solo
      reached the server
-  1  refused: not a directory, already listed, not listed, no project of that name, no
-     server answering that solo was asked of, or the machine's config could not be read
-     or written - which is named, along with the file
+  1  refused: not a directory, already listed, a path outside every
+     server.projectsRoots, not listed, no project of that name, no server answering that
+     solo was asked of, or the machine's config could not be read or written - which is
+     named, along with the file
   2  usage
 `
 

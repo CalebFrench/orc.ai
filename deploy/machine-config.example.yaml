@@ -22,9 +22,10 @@
 # setting was written to remove. Each project names its own; one that does not is marked
 # invalid and claims nothing.
 #
-# Five settings here are the machine's because a process can only have one of them — a
+# Six settings here are the machine's because a process can only have one of them — a
 # project's file that names any of them is refused rather than ignored: `server.port`,
-# `server.projects`, `agent.max`, `agent.showEvents`, `mailbox.poll`.
+# `server.projects`, `server.projectsRoots`, `agent.max`, `agent.showEvents`,
+# `mailbox.poll`.
 
 server:
   # The one port every container on this machine reaches its own server on, through
@@ -38,6 +39,28 @@ server:
   projects:
     - /srv/orc.dev/orc.ai
     - /srv/orc.dev/orc.man
+
+  # The directories a project may be opened from — the ring around `orc.ai project add`.
+  # A path outside every root is refused with the path, the roots and this setting named,
+  # and with nothing created: no `tickets/` directories, no entry in `projects`.
+  # Containment is the filesystem's, not the string's — symlinks are resolved out of both
+  # sides before the compare, so a path spelled inside a root whose link or `..` walks it
+  # out of one is outside it.
+  #
+  # Entries expand like `docker.mounts` sources — a leading `~` is the home directory,
+  # not a directory literally named "~" — and every entry must be absolute once expanded:
+  # this is the machine's list, so there is no directory to measure a relative one from.
+  #
+  # Unset means two different things, because the two callers are two different things:
+  # at a keyboard, `project add` goes where you type it, as it always has; a `project add`
+  # that reaches the machine away from a keyboard, over the operator port, is refused with
+  # this setting's name in the error until you write it — a machine that has never set
+  # roots is not a machine where a text message opens a project in an arbitrary
+  # directory. `project list` and `project remove` are never ringed: neither creates
+  # anything, and refusing a remove would strand an entry with no way off the list.
+  projectsRoots:
+    - ~/src
+    - /srv/orc.dev
 
 agent:
   # The machine's cap, counted from container labels so it holds across every server and

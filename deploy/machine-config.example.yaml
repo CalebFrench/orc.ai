@@ -1,0 +1,153 @@
+# An example of the machine's own config — what is true of this box, for every project that
+# runs orc.ai on it: one router, one judge, one cap on containers, and the stages every
+# project gets. Copy it to
+#
+#   $XDG_CONFIG_HOME/orc.ai/config.yaml        (usually ~/.config/orc.ai/config.yaml)
+#
+# which is what every command reads, or name another path with `-config path`. Nothing in
+# this file is a secret: the model credentials are the file `docker.mounts` names below, and
+# the judge's key is what `agent.decision.keyFile` points at. Both are read from the host and
+# never written into a prompt or a log.
+
+# A project's own `config.yaml` is read on top of this one: scalars and maps are overridden,
+# an agent named by a project replaces that whole agent, and a list appends unless it says
+# `!override` (`!reset []` clears it). What a project writes for itself is `docker.workDir`,
+# its mailbox directories, and the files it mounts — and every path in a project's file is
+# measured against that project's own directory, so a checkout works wherever it lands. That
+# layer is documented in `project-config.example.yaml`, in each repository's own `deploy/`.
+#
+# Two settings are never read from here, and this file is refused for writing them even as a
+# default: `docker.image`, because the image is built from a project's own Dockerfile, and
+# `checks.run` / `checks.image`, because a machine-wide check is the hardcoded gate that
+# setting was written to remove. Each project names its own; one that does not is marked
+# invalid and claims nothing.
+#
+# Five settings here are the machine's because a process can only have one of them — a
+# project's file that names any of them is refused rather than ignored: `server.port`,
+# `server.projects`, `agent.max`, `agent.showEvents`, `mailbox.poll`.
+
+server:
+  # The one port every container on this machine reaches its own server on, through
+  # host.docker.internal. Restart to change: it is a bound socket.
+  port: 8765
+
+  # The projects this server watches, as absolute paths. `orc.ai project add <path>` edits
+  # this list, `orc.ai project list` reads it, and `serve` says which list it came up on.
+  # A relative entry is refused: this is the machine's list, so the directory a command was
+  # typed in is the wrong thing to measure it from.
+  projects:
+    - /srv/orc.dev/orc.ai
+    - /srv/orc.dev/orc.man
+
+agent:
+  # The machine's cap, counted from container labels so it holds across every server and
+  # every project here. A slot is taken by creating the run's container under a lock every
+  # server waits behind, and a full machine leaves its tickets bare in active/.
+  max: 4
+
+  # pi's record types in the run log. Off makes a log readable.
+  showEvents: false
+
+  # The model that picks a stage when an agent's `next` offers more than one. Needed only by
+  # a `next` with two or more answers; a one-way stage graph never asks.
+  decision:
+    model: <a small model from the router's catalog>
+    # Tokens of the ticket, then of the run's submission, spent inside `limit`. The question
+    # is asked in whatever the two leave, and a budget that outgrows the model's context is
+    # refused when the file loads.
+    ticket: 3000
+    result: 3000
+    limit: 8192
+    # The key, as a file holding the key and nothing else. Name this or `keyEnv`, never
+    # both. Read when a decision is made, and never logged.
+    keyFile: ~/.config/orc.ai/router-key
+    # keyEnv: ORC_ROUTER_KEY
+
+docker:
+  # Asked at startup, and on every reload; the answer becomes the pi model catalog written
+  # into each project's `docker.agentDir/models.json`, which is what the runs read. The URL
+  # is the router's root — `<url>/v1/models` is what gets asked.
+  modelBaseURL: http://127.0.0.1:8080
+
+  # What every container gets of this host besides /work: `type` (bind, the default, or
+  # tmpfs), `source`, `target`, `mode` (ro unless it says rw), and `base` — which directory
+  # a relative source hangs under, `worktree` (the run's own tree, the default) or `project`
+  # (the checkout the config was read from). A project's list adds to this one entry by
+  # entry, replacing at the target.
+  mounts:
+    # pi writes a session directory and a trust lock as it starts, so this has to be writable
+    # without making anything on the host writable: a tmpfs is gone with the run. The files
+    # pi reads are mounted read-only over it, by each project — which is what `base: project`
+    # is for, since the catalog and the MCP config are written into the checkout as the
+    # server starts and so sit on no branch, in no run's worktree.
+    - {type: tmpfs, target: /tmp/.pi/agent}
+    - {source: ~/.pi/agent/auth.json, target: /tmp/.pi/agent/auth.json}
+
+git:
+  # Per-ticket worktrees, as <git.worktreeDir>/<task id>, on a branch named <task id>.
+  # Deliberately outside the checkout: a scratch tree inside it is status noise at best and a
+  # stray untracked tree at worst. One directory for every project on this machine, named by
+  # ticket alone. Unset means a sibling of the repository named <repo>-wt.
+  #
+  # Absolute, and no ~ expansion here: this setting is not expanded, so a leading ~ arrives
+  # as a directory literally named "~".
+  worktreeDir: /var/lib/orc.ai/worktrees
+
+  # The identity a run commits under, exported to every container as the four GIT_AUTHOR_*
+  # and GIT_COMMITTER_* variables. Optional, but a commit agent with neither finds no
+  # identity — the container's HOME is /tmp, which holds no .gitconfig.
+  authorName: orc.ai
+  authorEmail: orc.ai@localhost
+
+# The stages. Every project gets these, and a project that wants a different one names an
+# agent of the same name to replace it whole.
+#
+# `provider` and `model` are spelled the way the router's catalog spells them — that catalog
+# is what `docker.modelBaseURL` answers, written into the project's agent directory at
+# startup, and a name the catalog does not serve is refused when a run is planned.
+#
+# `prompt` below is placeholder text. It is the policy of this pipeline — what a coder may
+# touch, what a reviewer may run, what a commit agent may not do to history — and it belongs
+# to whoever runs the machine, so write it there rather than trusting these lines.
+agents:
+  coder:
+    provider: <provider>
+    model: <model id>
+    # The one agent that changes the tree; every other agent gets /work read-only.
+    workMode: rw
+    max: 2
+    timeout: 4h
+    # One answer, so no decision is asked: a finished coder run always goes to review.
+    next: {review: ""}
+    prompt: |
+      Implement the task that follows, and nothing it did not ask for. Leave the tree
+      uncommitted — committing is another agent's job.
+
+  review:
+    provider: <provider>
+    model: <model id>
+    max: 2
+    timeout: 4h
+    # Two answers, so the judge decides between them: read `agent.decision` above. A `next`
+    # value is the reason handed to the stage it names. `blocked` is not an agent — it is the
+    # mailbox directory a ticket waits in for a person.
+    next:
+      coder: there are defects to fix
+      blocked: the work stands as it is, and a person decides what happens next
+    # No workMode: read-only by default, so a reviewer cannot edit what it is judging.
+    prompt: |
+      Review one task; do not do it. Say in the first line whether you would take it as it
+      stands, then name what is in the way. Fix nothing.
+
+  commit:
+    provider: <provider>
+    model: <model id>
+    max: 1
+    timeout: 4h
+    # Stages and commits, so it needs the tree and the git directory writable.
+    workMode: rw
+    gitDir: true
+    next: {complete: ""}
+    prompt: |
+      Commit this task's work on its branch, then rebase the branch onto main and run the
+      project's checks before and after. Do not push.

@@ -1,65 +1,11 @@
-# This project's corner of the machine's config: ~/.config/orc.ai/config.yaml holds the
-# image, the router, the judge, the machine's cap and the three agents, and this file adds
-# or overrides only what is about this repository.
-
-# The five settings a process can only have one of are the machine's, so naming them here
-# is refused rather than ignored: server.port, server.projects, agent.max,
-# agent.showEvents and mailbox.poll. The port containers reach this server on, through
-# host.docker.internal, is one of them; so is the cap on how many containers are up.
-
-# No secrets belong here: the model's credentials are ~/.pi/agent/auth.json, which the
-# container mounts. Only docker.workDir and the mailbox directories need a restart to
-# change; SIGHUP or POST /reload re-reads the rest.
-
-# A server reads this file when this checkout is one of the directories in the machine's
-# `server.projects`: it comes up on the built-in defaults plus ~/.config/orc.ai/config.yaml,
-# and then reads each listed project's config.yaml over that, with that project's directory as
-# the base for every relative path. So the runs of this checkout get `agent.logDir` and the two
-# `docker.mounts` below from here, and none of it belongs in the machine's file: a project's file
-# applies whole over the machine's, so a setting written there is the whole machine's version of
-# it, hanging under every project on the list rather than under this checkout alone.
-
-# What a server does not read is a ./config.yaml in the directory it was started in: that is
-# where a person stood, and a process that runs for days cannot take its idea of what is running
-# from it. The commands that work on one project (`task`, `approve`, `complete`, `watch`,
-# `status`) read this file the same way: it is this project's config, found by the directory it
-# sits in, and `-C .` - or no flag at all, here - is what points a command at it.
-
 docker:
-  # The image every run here starts from, built from this repository's own Dockerfile. It is
-  # the project's to name: the machine's config is refused for writing it, and no default
-  # stands behind a project that says nothing.
   image: orc-ai:latest
   workDir: .
   agentDir: ./orc-agent
-  # Appended to the machine's list: the tmpfs and auth.json come from the global file, and
-  # these two are this project's because both paths are. They are absolute on purpose - a
-  # relative source means inside the run's tree, which is a ticket's worktree.
   mounts:
-    - {source: /home/cfrench/src/orc.ai/orc-agent/models.json, target: /tmp/.pi/agent/models.json}
-    - {source: /home/cfrench/src/orc.ai/orc-agent/mcp.json, target: /tmp/.pi/agent/mcp.json}
+    - {source: ./orc-agent/models.json, base: project, target: /tmp/.pi/agent/models.json}
+    - {source: ./orc-agent/mcp.json, base: project, target: /tmp/.pi/agent/mcp.json}
 
-# How this project decides its tree is sound. `orc.ai complete` runs this script after it
-# merges a ticket's branch into main and before the ticket may move: the first command that
-# exits non-zero fails the completion, main goes back to the commit it had before the merge,
-# and the whole of the output goes into the refusal. There is no default for it, so a project
-# that writes no checks.run cannot be completed - a merge nobody checked must not look like a
-# merge that passed, and "no checks" is a decision a person writes down as one rather than one
-# the tool takes from a blank.
-#
-# It runs in a container made from checks.image - unset below, so docker.image, the image
-# every run starts from - with this repository mounted read-only at /work and HOME, GOCACHE
-# and TMPDIR under /tmp. That is why finishing a ticket needs only the daemon and the image:
-# the host carries no go toolchain and no C compiler for it, and nothing the check builds can
-# land in the tree, because the tree cannot be written to.
-#
-# `sh -e`, starting at the repository's root whatever docker.workDir says (here they are one
-# directory), so the `cd src` below is load-bearing and not decoration: this module lives in
-# src/, and `go build ./...` at the repository root dies with "directory prefix . does not
-# contain main module or its selected dependencies". Transcribe the shape of the example in
-# the ticket without the cd and every completion in this project goes red.
-# And because -e stops at the first command that fails, a script that wants every failure
-# named in one run has to collect them itself - the shape of that is the gofmt pair below.
 checks:
   run: |
     cd src
@@ -72,10 +18,6 @@ checks:
 agent:
   logDir: ./logs
 
-# The mailbox lives beside this repository rather than inside it, in the tickets-orc.ai repo under
-# orc.dev: the queue is the record of the work, not part of the work, and a clone of the code should
-# not have to carry finished tickets with it. Paths are measured against this project's own directory
-# — what -C and the server both use — so they read the same wherever the root is checked out.
 mailbox:
   blocked: ../tickets/orc.ai/blocked
   active: ../tickets/orc.ai/active

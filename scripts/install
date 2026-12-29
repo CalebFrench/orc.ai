@@ -1,0 +1,70 @@
+#!/bin/sh
+# Install the built binary where a machine's server runs it from - /opt/orc.ai/orc.ai, which
+# is the path this setup uses and the one the restart recipe below names:
+#
+#   sudo ./scripts/install            # or: sudo ./scripts/install /some/other/path
+#
+# It copies, and nothing else. It does not restart, and that is not shyness: replacing the
+# file a running process was started from changes nothing about that process, so the install
+# is the reversible half and the restart is the half with consequences - every run in flight
+# is a container whose server is about to stop talking. The two commands that do it are
+# printed at the end instead, so whoever deployed gets to choose the moment.
+#
+# The target directory is root-owned on purpose, which is why this is run under sudo and why
+# `sudo -n` is what the script calls: a deploy that stops for a password on a headless box is
+# a deploy that hangs, and `-n` answers in one line instead. `su`-to-root and copy by hand
+# works equally well; this script is the shape, not the only way in.
+set -eu
+
+cd -- "$(dirname -- "$0")/.."
+
+target=${1:-/opt/orc.ai/orc.ai}
+
+if [ ! -f bin/orc.ai ]; then
+  echo "scripts/install: no bin/orc.ai here - run scripts/build first" >&2
+  exit 1
+fi
+
+# Refuse an unstamped binary. `dev` in the version means somebody ran a plain `go build` and
+# is about to install a binary that cannot say what commit it holds - which is the exact
+# condition this whole pair of scripts exists to end, and the reason it is a refusal rather
+# than a warning: nothing catches a lie about a running server later.
+stamped=$(./bin/orc.ai version)
+case "$stamped" in
+"orc.ai dev,"* | *"built unset"*)
+  echo "scripts/install: bin/orc.ai is unstamped (\"$stamped\")." >&2
+  echo "scripts/install: run scripts/build, which stamps the commit in, then install again." >&2
+  exit 1
+  ;;
+esac
+
+# -D makes the parent directory, so a fresh host needs nothing prepared first; -m 0755 because
+# this is the file a server is executed from and root's umask is not a thing to rely on.
+#
+# The copy is atomic enough for this: install writes a temp file in the target directory and
+# renames it, so a server that execs a second time sees one build or the other, never half.
+sudo -n install -D -m 0755 bin/orc.ai "$target" || {
+  echo "scripts/install: sudo could not write $target. Copy bin/orc.ai there as root." >&2
+  exit 1
+}
+
+echo "installed $target from: $("$target" version)"
+
+# The one thing worth knowing before the restart: an agent run is a container supervised by
+# this process, and a restart mid-run cancels it - the ticket comes back to blocked/ with the
+# work still on its branch, which is survivable, but it is not nothing. Asked of the daemon
+# through the label every run's container carries; a machine with no docker answers "0" here
+# rather than failing an install that has already happened.
+running=$(docker ps -q --filter label=managed-by=orc-ai 2>/dev/null | grep -c . || true)
+if [ "$running" != "0" ]; then
+  echo
+  echo "$running agent run(s) are up. A restart cancels them: the ticket returns to blocked/"
+  echo "with its branch and any work on it left where it is."
+fi
+
+# This box's restart: SIGTERM, wait for it to stop claiming, start again from the home
+# directory so relative state lands where the machine config says it does.
+echo
+echo "The running server keeps the bytes it started with. To make this one live:"
+echo "  pgrep -x orc.ai | while read p; do kill -TERM \"\$p\"; done"
+echo "  cd ~ && setsid nohup /opt/orc.ai/orc.ai serve >> ~/.local/state/orc.ai/server.log 2>&1 &"

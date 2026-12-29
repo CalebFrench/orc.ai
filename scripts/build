@@ -1,0 +1,49 @@
+#!/bin/sh
+# The deploy build: one static binary at bin/orc.ai, stamped with the commit it came from.
+#
+# Two people run this. Someone with devenv on this box, who types `devenv shell build`; and
+# someone on a machine that has a Go toolchain and no nix at all, which is what a box being
+# deployed to usually has. So it is a file in the repository rather than a shell history, and
+# it uses only /bin/sh and go.
+#
+# bin/ is in .gitignore for exactly this - "the binary a deploy builds here" - and installing
+# is a separate script, because /opt/orc.ai/orc.ai is the binary a live server is running
+# from. See scripts/install.
+set -eu
+
+cd -- "$(dirname -- "$0")/.."
+
+# The module lives in src/, so the build runs from there; the binary lands in bin/ beside
+# the repository root, which is where .gitignore reserves it.
+#
+# CGO_ENABLED=0 because this artifact travels. A dynamic link against this box's libc is a
+# binary that can fail on the next one for a reason nobody can read off the source, and the
+# runner needs no cgo: it talks to the daemon over a socket and to git over a pipe. Same
+# choice orc.man's Dockerfile makes for the same reason.
+#
+# -trimpath and -buildvcs=false so the result does not carry this machine's directory, and so
+# the same commit builds the same bytes.
+#
+# -s -w drops the symbol table and DWARF: nothing debugs a deployed runner, and it is another
+# 3 MB off an already small binary.
+#
+# The two -X lines are the point of this file. version comes from `git describe --always
+# --dirty`, and --dirty belongs there: a stamp that describes a tree with uncommitted edits as
+# though it were clean is trusted and wrong, which is worse than no stamp. buildDate is UTC to
+# the second, because "was this older than that merge" is the question it gets asked.
+#
+# `|| echo unknown` is not decoration: git is absent in a build from a tarball of the tree,
+# and a build script that dies on `git describe` there has made the stamp the reason a deploy
+# could not happen. `unknown` is a stamp that admits what it is.
+version=$(git describe --always --dirty 2>/dev/null || echo unknown)
+buildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+mkdir -p bin
+(cd src && CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+  -ldflags "-s -w -X main.version=$version -X main.buildDate=$buildDate" \
+  -o ../bin/orc.ai .)
+
+# Asking the binary what it is proves the stamp reached it, which a build cannot prove about
+# itself: -X into a variable the linker decides nobody reads is a silent success.
+printf '%s\t%s\n' "$(wc -c <bin/orc.ai | tr -d ' ')" "bin/orc.ai"
+./bin/orc.ai version

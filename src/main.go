@@ -34,6 +34,7 @@ Usage:
   orc.ai watch <ref>          follow one task until it is no longer in flight
   orc.ai status [bucket]      what is in the mailbox, one line per non-empty bucket
   orc.ai status -all [bucket] every project the machine's config lists, each with its path
+  orc.ai version              which build this binary is: the commit it was stamped with
   orc.ai help                 print this message
 
 Every <ref> is the task's full id, or a pattern with *, in the project the command is
@@ -108,6 +109,9 @@ func run(args []string) int {
 	switch cmd, rest := args[0], args[1:]; cmd {
 	case "help":
 		fmt.Print(usage)
+		return 0
+	case "version":
+		fmt.Println(versionLine())
 		return 0
 	case "serve":
 		// The one command that falls through, and so the only way to the server.
@@ -241,6 +245,10 @@ func serveConfig(machineFile string) (*OrcAiConfig, error) {
 // containers in the background. Containers never stop the server; only a
 // signal does.
 func serve(cfgPath string) {
+	// Which build is answering, said before anything else. It is the first line because a
+	// log that opens with a config leaves the reader to infer the binary from the date on
+	// the file beside it, and a date is not a commit.
+	log.Print(versionLine())
 	cfg, err := serveConfig(cfgPath)
 	if err != nil {
 		log.Fatal(err)

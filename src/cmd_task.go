@@ -48,6 +48,7 @@ const taskUsage = `Usage:
   orc.ai task cancel [-C dir] [-config file] <ref>
   orc.ai task remove [-C dir] [-config file] [-f] <ref>
   orc.ai task rename [-C dir] [-config file] <ref> <new name>
+  orc.ai task show [-C dir] [-config file] [-json] <ref>
   orc.ai task help
 
 The project these commands work on is the directory they were run in, or the one -C
@@ -96,6 +97,31 @@ rename     change a task's name where it stands: the file, and the id: in its
            full id, or a pattern with *, resolved across the mailbox's blocked
            and active directories. The reasons, in full: orc.ai task rename -h.
 
+show       print the ticket the reference names: the frontmatter that matters
+           - id, agent, priority, and every depends-on reference with whether
+           it is met - the body, and every submission its runs appended, in
+           the order they were appended, each attributed to the stage and the
+           run that wrote it and timed by that run's end when the ticket's
+           history records one. A ticket with no submissions says so; the
+           absence of a report is news, not silence.
+
+           It reads the ticket in every state it can be in: a .draft in
+           blocked/, a plain file in blocked/, active/ or complete/, and the
+           <id>.<run>.md.wip a run in flight holds - the state a person most
+           asks about and the name nobody would type. It writes nothing: not a
+           byte of the file, not its mtime.
+
+           Prose is the default, because a person at a terminal reads prose.
+           -json prints the same content as one machine-readable object - id,
+           state, run, file, agent, priority, depends_on, body, and each
+           submission with its stage, run, time, goal_not_completed and text -
+           which is what a caller over a network wants.
+
+           <ref> is the task's full id, or a pattern with *, resolved across
+           the mailbox's blocked, active and complete directories; a pattern
+           that matches several tasks is refused with the full id of each, and
+           a reference that matches nothing names the directories it searched.
+
 Exit codes for cancel: 0 one or more containers were stopped, 1 nothing was
 running for the task (said so, nothing changed), 2 usage.
 
@@ -105,6 +131,10 @@ refused or something could not be removed (named), 2 usage.
 Exit codes for rename: 0 renamed, and the new path printed, 1 refused or a step
 failed and what it had done was put back (the reason is named), 2 usage - which
 is also what a new name that task new would refuse gets.
+
+Exit codes for show: 0 the ticket was printed, 1 the reference matched nothing
+or more than one task, the ticket could not be read, or the print could not be
+written out (the reason is named), 2 usage.
 
 A depends-on: line in a ticket's frontmatter holds it until the tasks its references
 reach complete/, and a reference there names a ticket in this project's mailbox: no
@@ -120,6 +150,8 @@ Flags:
   -agent string      first agent to run it (default "human")
   -priority int      priority, 1 is highest (default 5)
   -f                 task remove only: past every refusal, and ask nothing
+  -json              task show only: one machine-readable JSON object in place
+                     of the prose
 `
 
 // taskRemoveUsage is the long form of the one task command with refusals of its
@@ -370,6 +402,8 @@ func runTask(args []string) {
 		taskRemove(rest)
 	case "rename":
 		taskRename(rest)
+	case "show":
+		taskShow(rest)
 	default:
 		fmt.Fprintf(os.Stderr, "orc.ai task: unknown command %q\n\n", cmd)
 		fmt.Fprint(os.Stderr, taskUsage)

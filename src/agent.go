@@ -1239,9 +1239,12 @@ const containerRepoGit = "/repo.git"
 // mountsFor is everything the container gets, as one ordered list, or the reason it gets
 // nothing: the automatic /work entry, then docker.mounts, then the agent's, each replacing
 // what it meets at its target whole - source and mode, not field by field, the rule config
-// layering already uses. A relative source means inside the tree this run was given, so it
-// is resolved here against workSource - there is no tree until a task is claimed - and a
-// relative source that is not there stops the run before it starts.
+// layering already uses. A relative source is resolved here rather than at load, because
+// there is nothing to resolve it against until a task is claimed: base worktree means
+// inside the tree this run was given, and so hangs under workSource, and base project
+// means inside the checkout the config was read from, and so hangs under docker.workDir
+// (see mountBaseWorktree for why a run needs two trees to measure from). A relative
+// source that is not where its own base says stops the run before it starts.
 func mountsFor(cfg *OrcAiConfig, agent AgentSpec, workSource string) ([]mount.Mount, error) {
 	byTarget := map[string]mount.Mount{}
 	order := []string{}
@@ -1262,13 +1265,13 @@ func mountsFor(cfg *OrcAiConfig, agent AgentSpec, workSource string) ([]mount.Mo
 	add(mount.Mount{Type: mount.TypeBind, Source: workSource, Target: "/work",
 		ReadOnly: !agent.Writable()})
 
-	common, err := toMounts(cfg.Docker.Mounts.Entries, workSource) // every agent
+	common, err := toMounts(cfg.Docker.Mounts.Entries, workSource, cfg.Docker.WorkDir) // every agent
 	if err != nil {
 		return nil, err
 	}
 	add(common...)
 
-	own, err := toMounts(agent.Mounts.Entries, workSource) // this one
+	own, err := toMounts(agent.Mounts.Entries, workSource, cfg.Docker.WorkDir) // this one
 	if err != nil {
 		return nil, err
 	}
@@ -1283,7 +1286,14 @@ func mountsFor(cfg *OrcAiConfig, agent AgentSpec, workSource string) ([]mount.Mo
 
 // toMounts is a declared entry made into what Docker takes: a bind, read-only
 // unless its mode says rw.
-func toMounts(entries []Mount, tree string) ([]mount.Mount, error) {
+//
+// tree is the worktree this run was cut into and project is docker.workDir, the checkout
+// the config was read from, and a relative source hangs under whichever its Base names.
+// The loader could have picked one for every entry - it knows docker.workDir by the time
+// it walks the list - and every list written before Base existed means the tree, which is
+// why the word defaults to it. Picking one at load is also picking up the stat, and the
+// stat cannot move: see the comment where it is made.
+func toMounts(entries []Mount, tree, project string) ([]mount.Mount, error) {
 	mounts := make([]mount.Mount, 0, len(entries))
 	for _, e := range entries {
 		if e.Type == mountTypeTmpfs {
@@ -1292,12 +1302,29 @@ func toMounts(entries []Mount, tree string) ([]mount.Mount, error) {
 		}
 		source := e.Source
 		if !filepath.IsAbs(source) {
-			// Relative means inside the tree this run was given, which is the only tree
-			// a container can see. It is also the only source the load-time check could
-			// not look at, so it is looked at now.
-			source = filepath.Join(tree, source)
+			// Which of the two directories, said once here so the refusal below can name
+			// the one this entry was measured from: a person reading why a run did not
+			// start needs to know where to put the file, and the two are different
+			// checkouts of the same repository.
+			base, where := tree, "the task's tree"
+			if e.Base == mountBaseProject {
+				// An unset docker.workDir is not a directory to measure from, and
+				// joining onto it would ask for the source relative to wherever the
+				// server happened to be started - a wrong answer where the setting is
+				// missing, which is the one case a sentence can fix.
+				if strings.TrimSpace(project) == "" {
+					return nil, fmt.Errorf("mount source %q is given base %q, but docker.workDir is unset, so there is no checkout to measure it from", e.Source, mountBaseProject)
+				}
+				base, where = project, "the checkout the config was read from"
+			}
+			// This is the source the load-time check cannot look at, so it is looked at
+			// now, and it stays now even for the project base, whose directory the
+			// loader does know: the files that base exists for are the two the server
+			// writes into docker.agentDir as it starts, so a check made at load would
+			// refuse the first server ever run on a fresh checkout.
+			source = filepath.Join(base, source)
 			if _, err := os.Stat(source); err != nil {
-				return nil, fmt.Errorf("mount source %q is not in the task's tree: %v", e.Source, err)
+				return nil, fmt.Errorf("mount source %q is not in %s %s: %v", e.Source, where, base, err)
 			}
 		}
 		mounts = append(mounts, mount.Mount{

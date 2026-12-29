@@ -252,6 +252,23 @@ const (
 	mountTypeTmpfs = "tmpfs"
 )
 
+// The two directories a relative mount source hangs under, which is a question the entry
+// has to answer because a run is given two trees and they are not the same checkout.
+//
+// A worktree source is the tree this run was cut into: the branch's own copy of a file
+// committed to the repository, which is what a fixture or a project config wants to be.
+//
+// A project source is the checkout the config was read from, and it exists for what no
+// branch holds: the two files the server writes into docker.agentDir at startup. Those
+// are never in a run's tree, because nothing commits them, so a mount of them measured
+// from the tree would refuse the claim for a file that cannot exist on any branch. This
+// is the setting that lets a project name those mounts without naming where the machine
+// keeps it.
+const (
+	mountBaseWorktree = "worktree"
+	mountBaseProject  = "project"
+)
+
 // Writable reports whether this agent's container gets /work read-write.
 func (a AgentSpec) Writable() bool { return a.WorkMode == WorkModeReadWrite }
 
@@ -265,21 +282,32 @@ func (a AgentSpec) Writable() bool { return a.WorkMode == WorkModeReadWrite }
 // rather than getting that by omission - leaving it off cannot hand out write access by
 // accident. A tmpfs is writable and has no mode: say neither source nor mode with one.
 //
-// Source is resolved at load: ~ expands to the home directory, an absolute path
-// stands as it is, and a relative one resolves against docker.workDir rather than
-// the working directory the server was started from - deliberate, and different
-// from mailbox.* and agent.logDir, which still mean that. Target is the path inside
-// the container, made absolute and cleaned. A mount at /work replaces the
+// Source is resolved at load only as far as it can be: ~ expands to the home directory
+// and an absolute path stands as it is. A relative source is left exactly as written -
+// the one setting in this file that is, where mailbox.* and agent.logDir become absolute
+// as they are read - because which directory it hangs under is Base's answer, and neither
+// of the two is a directory with the file in it until a task is claimed. toMounts does the
+// joining, and stops the run when the source is not there. Target is the path inside the
+// container, made absolute and cleaned. A mount at /work replaces the
 // automatic entry workMode provides, source and mode alike.
 type Mount struct {
 	// Type is "bind", the default, or "tmpfs".
 	//
 	// reload: the entry as a whole is read when a run's container is built, so every
 	// field below travels with it - a mount list is one setting to a reload, not four.
-	Type   string `yaml:"type"`
+	Type string `yaml:"type"`
+	// Source is the file or directory on the host. Absolute, or relative to Base.
 	Source string `yaml:"source"` // reload: with the list it belongs to
 	Target string `yaml:"target"` // reload: with the list it belongs to
 	Mode   string `yaml:"mode"`   // reload: with the list it belongs to
+	// Base is which directory a relative Source hangs under: "worktree", the default
+	// and what every list written before it meant, or "project", the checkout the
+	// config was read from - see mountBaseWorktree for the difference and why a run
+	// needs both. An absolute Source is already somewhere, so naming a base beside one
+	// is refused rather than ignored.
+	//
+	// reload: with the list it belongs to, and read again by the next run planned.
+	Base string `yaml:"base"`
 }
 
 // MergeKind is what one config layer's mount list does to the lists the layers below
@@ -1510,8 +1538,10 @@ func absIn(base, path string) (string, error) {
 // which is what every caller until -C existed meant, and what a server still means: it
 // has no project's directory to mean, reading none.
 //
-// Mount sources are the exception, as they have always been: they resolve against
-// docker.workDir, which took this same base on the way through.
+// Mount entries come after the directories above because one of their two bases is
+// docker.workDir, which has just taken this same base on the way through: base project
+// means the checkout the config was read from, so a project can name the files the server
+// writes into its own agent directory without naming where the machine keeps it.
 func (c *OrcAiConfig) resolvePathsIn(base string) error {
 	for _, dir := range []*string{
 		&c.Mailbox.Blocked, &c.Mailbox.Active, &c.Mailbox.Complete,
@@ -1532,9 +1562,9 @@ func (c *OrcAiConfig) resolvePathsIn(base string) error {
 	// of the repository, which git has to be asked for, so it is worked out in worktreeRoot
 	// when a worktree is first needed rather than here.
 
-	// Mount entries come after docker.workDir, because a relative source resolves
-	// against it: <workDir>/source no matter where the server was started from, so
-	// the config names the same container from any directory.
+	// Only the shape of the source is settled here, not its directory: ~ expands and an
+	// absolute path is cleaned, and a relative one is left for the run, which is the only
+	// thing that knows its own tree. See Mount.Source.
 	for i := range c.Docker.Mounts.Entries {
 		if err := c.resolveMount(&c.Docker.Mounts.Entries[i]); err != nil {
 			return fmt.Errorf("config: docker.mounts[%d]: %w", i, err)
@@ -1634,8 +1664,13 @@ func (c *OrcAiConfig) resolveMount(m *Mount) error {
 
 // resolveMountSource is what can be settled about a source without a run: ~ expands
 // to the home directory, and an absolute path is cleaned. A relative path is left exactly
-// as it was written, because it means "inside the tree this run was given" and there is
-// no tree until a task is claimed - see toMounts.
+// as it was written, because it means "under the directory my base names" and neither of
+// the two is known until a task is claimed - see toMounts.
+//
+// Expanding ~ is what makes a home-directory source absolute before validateMounts sees
+// it, which is the right order: a source that says where it is has no distance left to
+// measure, so a base written beside one is refused rather than obeyed by whoever reads
+// the entry first.
 func resolveMountSource(source string) (string, error) {
 	source = strings.TrimSpace(source)
 	if source == "" {
@@ -1762,9 +1797,31 @@ func (c *OrcAiConfig) validateMounts() error {
 				if m.Mode != "" {
 					return fmt.Errorf("config: %s.mounts[%d] is a tmpfs with a mode; a tmpfs is writable by definition", what, i)
 				}
+				if m.Base != "" {
+					return fmt.Errorf("config: %s.mounts[%d] is a tmpfs with a base; a tmpfs comes from nowhere", what, i)
+				}
 			default:
 				return fmt.Errorf("config: %s.mounts[%d].type is %q, want %q or %q",
 					what, i, m.Type, mountTypeBind, mountTypeTmpfs)
+			}
+			// One of two words, or nothing, which is the worktree base every entry had
+			// before the word existed. Recorded on the entry rather than left blank, so
+			// what a run resolves a source against is a fact about the loaded config and
+			// not a rule the resolver has to remember.
+			switch m.Base {
+			case "":
+				mounts[i].Base = mountBaseWorktree
+			case mountBaseWorktree, mountBaseProject:
+			default:
+				return fmt.Errorf("config: %s.mounts[%d].base is %q, want %q or %q",
+					what, i, m.Base, mountBaseWorktree, mountBaseProject)
+			}
+			// A base measures a relative source. An absolute one has no distance to
+			// travel, so the pair says two things at once and only Docker gets to say
+			// which it obeyed.
+			if mounts[i].Base == mountBaseProject && filepath.IsAbs(m.Source) {
+				return fmt.Errorf("config: %s.mounts[%d] gives base %q to the absolute source %q: the source is already where it is, so say nothing about where to measure from",
+					what, i, mountBaseProject, m.Source)
 			}
 			if typ == mountTypeBind {
 				switch m.Mode {

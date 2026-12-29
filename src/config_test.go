@@ -575,9 +575,18 @@ docker:
 	if cfg.Docker.Mounts.Entries[2].Target != "/docs" {
 		t.Errorf("target = %q, want /docs", cfg.Docker.Mounts.Entries[2].Target)
 	}
-	// An entry without a mode settles to read-only, like an agent's workMode does.
+	// An entry without a mode settles to read-only, like an agent's workMode does, and one
+	// without a base settles to the tree - the base every list written before the word
+	// existed meant - so what a run measures a source from is a fact about the loaded config
+	// rather than a rule the resolver has to remember.
 	if cfg.Docker.Mounts.Entries[0].Mode != WorkModeReadOnly {
 		t.Errorf("unset mode settled to %q, want %q", cfg.Docker.Mounts.Entries[0].Mode, WorkModeReadOnly)
+	}
+	for i, m := range cfg.Docker.Mounts.Entries {
+		if m.Base != mountBaseWorktree {
+			t.Errorf("entries[%d] base = %q, want %q: a source says nothing about where it hangs, so the loader has to say it",
+				i, m.Base, mountBaseWorktree)
+		}
 	}
 }
 
@@ -696,6 +705,68 @@ docker:
 		_, err := loadConfig("")
 		if err == nil || !strings.Contains(err.Error(), "docker.mounts") {
 			t.Errorf("err = %v, want it naming the entry", err)
+		}
+	})
+
+	// A base is which directory a relative source hangs under, so it is only ever a word,
+	// never a path: the alternative is a second spelling of a place, resolved by a different
+	// rule than the source beside it.
+	t.Run("a base that is neither word", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		writeLocal(t, `
+docker:
+  mounts:
+    - {source: ./orc-agent, target: /tmp/.pi/agent, base: repo}
+`)
+		_, err := loadConfig("")
+		if err == nil || !strings.Contains(err.Error(), `base is "repo"`) {
+			t.Errorf("err = %v, want it naming the bad base and the two words", err)
+		}
+	})
+
+	// A tmpfs comes from nowhere, so a base on one is a misunderstanding of the type rather
+	// than a wrong directory - the same reason it already refuses a source and a mode.
+	t.Run("a base on a tmpfs", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		writeLocal(t, `
+docker:
+  mounts:
+    - {type: tmpfs, target: /tmp/.pi/agent, base: project}
+`)
+		_, err := loadConfig("")
+		if err == nil || !strings.Contains(err.Error(), "a tmpfs comes from nowhere") {
+			t.Errorf("err = %v, want it refusing a base on a tmpfs", err)
+		}
+	})
+
+	// A base measures a relative source. An absolute one - and a ~ source, which the loader
+	// has already expanded by the time this is asked - is already where it is, so the pair
+	// says two things about one entry and only Docker gets to say which it obeyed.
+	t.Run("a base beside an absolute source", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		writeLocal(t, `
+docker:
+  mounts:
+    - {source: /srv/orc.ai/orc-agent/models.json, target: /tmp/.pi/agent/models.json, base: project}
+`)
+		_, err := loadConfig("")
+		if err == nil || !strings.Contains(err.Error(), "the source is already where it is") {
+			t.Errorf("err = %v, want it refusing a base on an absolute source", err)
+		}
+	})
+
+	t.Run("a base beside a ~ source, which is absolute by then", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		writeLocal(t, `
+docker:
+  mounts:
+    - {source: ~/.pi/agent/auth.json, target: /tmp/.pi/agent/auth.json, base: project}
+`)
+		_, err := loadConfig("")
+		if err == nil || !strings.Contains(err.Error(), "the source is already where it is") {
+			t.Errorf("err = %v, want it refusing a base on a source ~ has made absolute", err)
 		}
 	})
 

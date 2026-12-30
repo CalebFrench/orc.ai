@@ -807,42 +807,95 @@ func TestWorktreeRoot(t *testing.T) {
 	}
 }
 
-// TestSuitePassesUnderAmbientGitEnv is the proof that the suite does not depend
-// on ambient git variables: it re-runs itself in a process carrying GIT_DIR,
-// GIT_WORK_TREE and GIT_INDEX_FILE pointing at a throwaway repository the suite
-// does not own - exactly the environment an agent container carries - and the
-// inner run must finish green. Without the scrub in TestMain and the filtering
-// in gitEnv, the inner run fails every test that touches git.
-func TestSuitePassesUnderAmbientGitEnv(t *testing.T) {
-	if os.Getenv("ORC_AI_TEST_AMBIENT_GIT") != "" {
-		return // the inner run: its result is the outer test's to check
+// TestTheSuiteCarriesNobodySRepository is all of what the re-run used to establish, at the cost
+// of three Getenv calls instead of a second run of the suite: TestMain clears GIT_DIR,
+// GIT_WORK_TREE and GIT_INDEX_FILE before the first test starts, because an agent container
+// carries all three and a suite that inherits them from whatever shell started it has been testing
+// the environment rather than the code.
+//
+// What this holds is the scrub. If it fails, the tests that touch git are green or red depending
+// on where the suite was started from, which is the worst kind of green there is - and the way to
+// fix a failure here is TestMain, not a longer test.
+func TestTheSuiteCarriesNobodySRepository(t *testing.T) {
+	for _, name := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"} {
+		if got := os.Getenv(name); got != "" {
+			t.Errorf("%s = %q in the test process: TestMain clears these, and with them set every git "+
+				"test here answers some repository that has nothing to do with the one it named", name, got)
+		}
 	}
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git is not installed")
-	}
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go is not installed")
-	}
+}
 
-	// A repository the suite under test does not own, with a worktree and an index
-	// of its own: the container's three variables, in miniature.
-	dir := t.TempDir()
-	gitRepo(t, dir)
-
-	wd, err := os.Getwd()
+// TestNoTestRunsTheTestSuite keeps a promise this repository made out loud, in the shape of a
+// check rather than a comment: a test may not shell out to the go tool to run the suite, because
+// that is not a test, it is a second CI run with a name on it.
+//
+// The one that lived here re-ran ./... with the cache defeated to prove TestMain's scrub worked.
+// It took 114 seconds, which was about half of every gate run on every machine, made it the
+// slowest test in the repository by more than a factor of ten, and went red for whatever the
+// suite happened to contain that day - so it charged time for the whole suite and reported other
+// tests' failures as its own. Its property is held by the test above, which answers in
+// microseconds.
+//
+// Re-execing *this* test binary as a child with `-test.run=` and its own environment marker stays
+// legal, and stays used: the lock and usage tests need a real second process. What is forbidden is
+// asking for the suite.
+//
+// guard:runs-the-suite - this file is the scanner, and is exempt from it; see below.
+func TestNoTestRunsTheTestSuite(t *testing.T) {
+	files, err := filepath.Glob("*_test.go")
 	if err != nil {
-		t.Fatalf("Getwd: %v", err)
+		t.Fatalf("listing the test files: %v", err)
 	}
-	cmd := exec.Command("go", "test", "-count=1", "./...")
-	cmd.Dir = wd
-	cmd.Env = append(os.Environ(),
-		"GIT_DIR="+filepath.Join(dir, ".git"),
-		"GIT_WORK_TREE="+dir,
-		"GIT_INDEX_FILE="+filepath.Join(dir, ".git", "index"),
-		"ORC_AI_TEST_AMBIENT_GIT=1")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("go test under ambient git variables: %v:\n%s", err, out)
+	if len(files) < 10 {
+		t.Fatalf("found %d test files here, which is not the suite: the glob is wrong", len(files))
 	}
+
+	for _, name := range files {
+		text, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+
+		// A source scanner cannot be its own subject: the shapes below are the very strings this
+		// file is made of, and reading it would report the guard as the crime. The file that holds
+		// the guard says so with this marker, which is also the file a copy of the guard would
+		// arrive in - so copying it here carries the exemption with it, and nothing else gains one.
+		if strings.Contains(string(text), "guard:runs-the-suite") {
+			continue
+		}
+
+		for i, line := range strings.Split(string(text), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "//") {
+				continue // this test's own prose about the thing it forbids
+			}
+			if runsTheSuite(trimmed) {
+				t.Errorf("%s:%d runs the suite from inside a test:\n\t%s\nA test builds the one "+
+					"environment it needs and asserts one thing about it. If the property you want needs "+
+					"the whole suite to hold, it belongs in TestMain or in the code - and either way it "+
+					"does not belong at 100 seconds.", name, i+1, trimmed)
+			}
+		}
+	}
+}
+
+// runsTheSuite spots the two shapes this takes: the go tool asked to test, and the test binary
+// asked to test. Whitespace is gone from the line before the comparison, so a call broken over
+// two lines in the source still matches once joined, and a child run under `-test.run=` does not.
+func runsTheSuite(line string) bool {
+	flat := strings.ReplaceAll(line, " ", "")
+	for _, shape := range []string{
+		`exec.Command("go","test"`,
+		`exec.CommandContext(ctx,"go","test"`,
+		`exec.Command(goBin,"test"`,
+		`exec.Command(self,"test"`,
+		`exec.Command(os.Args[0],"test"`,
+	} {
+		if strings.Contains(flat, shape) {
+			return true
+		}
+	}
+	return false
 }
 
 // A written git.workDir still resolves against the working directory, the way the other

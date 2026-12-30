@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -71,27 +72,41 @@ func TestInstallRefusesTheUnstampedSpelling(t *testing.T) {
 // compiling - the linker deletes what nothing reads, and "the build succeeded" is not evidence
 // that a stamp arrived.
 //
-// It is skipped where it cannot run: no git to ask for a commit, or a tree that cannot take the
-// binary. The second is not hypothetical - the merge check runs `go test ./...` with the
+// It brings its own git rather than asking the tree's, because what is under test is the -X
+// plumbing and not this checkout's history: a fake first on PATH answers one commit, and the
+// assertion is that this exact value comes back out of the binary. That is both weaker about
+// nothing and stronger than what it replaced - "is the stamp a prefix of HEAD" could only be
+// answered where git can resolve the repository, and the tree an agent works in is a worktree
+// whose gitdir is outside the mount, so git answers 128 there. The old form of this test was
+// therefore red on every coder run from the day it was written, and told the truth about nothing.
+//
+// It still skips where it cannot write the binary: the merge check runs `go test ./...` with the
 // repository mounted read-only, and a test that insists on writing bin/ there would fail a
 // completion over an artifact nobody commits.
 func TestBuiltBinaryCarriesTheStamp(t *testing.T) {
-	if _, err := os.Stat("../.git"); err != nil {
-		t.Skipf("no git repository beside this module (%v), so there is no commit to stamp", err)
-	}
 	if !treeTakesABinary(t) {
 		t.Skip("this tree will not take bin/orc.ai (mounted read-only?), so the deploy build cannot run here")
 	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is not installed, so there is no deploy build to check")
+	}
 
-	// What was beside bin/orc.ai before this test is what should be beside it after. A
-	// developer's build of the same commit is not this test's to throw away - but neither is
-	// an artifact left behind by a test nobody asked to deploy anything.
-	_, existed := os.Stat("../bin/orc.ai")
-	t.Cleanup(func() {
-		if existed != nil {
-			_ = os.Remove("../bin/orc.ai")
-		}
-	})
+	const stamp = "cafe1234deadbeefcafe1234deadbeefcafe1234"
+	t.Setenv("PATH", fakeGitDescribe(t, stamp)+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// Whatever was beside bin/orc.ai before this test is beside it after. A developer's build of
+	// the same commit is not this test's to throw away, and neither is a fake-stamped artifact
+	// this test left where a real one was: the bytes that were there come back.
+	if before, err := os.ReadFile("../bin/orc.ai"); err == nil {
+		t.Cleanup(func() {
+			if err := os.WriteFile("../bin/orc.ai", before, 0o755); err != nil {
+				t.Errorf("the built binary is still where this test put it and the old one could not "+
+					"be put back: %v", err)
+			}
+		})
+	} else {
+		t.Cleanup(func() { _ = os.Remove("../bin/orc.ai") })
+	}
 
 	out, err := exec.Command("sh", "../scripts/build").CombinedOutput()
 	if err != nil {
@@ -104,26 +119,34 @@ func TestBuiltBinaryCarriesTheStamp(t *testing.T) {
 	}
 
 	line := strings.TrimSpace(string(stamped))
-	if strings.HasPrefix(line, "orc.ai dev,") {
-		t.Errorf("the deploy build produced an unstamped binary: %q\nbuild said:\n%s", line, out)
-	}
-	if strings.Contains(line, "built unset") {
-		t.Errorf("the built binary carries no build date: %q", line)
+	if !strings.HasPrefix(line, "orc.ai "+stamp+", built ") {
+		t.Errorf("the deploy build stamped %q, want the commit the git on PATH answered (%s)\nbuild said:\n%s",
+			line, stamp, out)
 	}
 
-	// What it claims to be has to be a commit this repository has. `git describe --always`
-	// answers with the abbreviated hash when there is no tag to name, and an abbreviation is
-	// always a prefix of the full one; `-dirty` is the tail this tree may add.
-	rest := strings.TrimPrefix(line, "orc.ai ")
-	commit, _, ok := strings.Cut(rest, ", built ")
-	if !ok {
-		t.Fatalf("the built binary's line carries no build date to cut at: %q", line)
+	// The date is the other half of the line and the answer to "was this older than that merge",
+	// so it gets to be one timestamp and nothing else.
+	date := strings.TrimPrefix(line, "orc.ai "+stamp+", built ")
+	if date == "" || date == "unset" || strings.ContainsAny(date, " \n") {
+		t.Errorf("the built binary's build date is %q, want one UTC timestamp", date)
 	}
-	if sha := strings.TrimSuffix(commit, "-dirty"); sha == "" {
-		t.Errorf("the built binary's version is %q, want a commit", line)
-	} else if head := headSHA(t); !strings.HasPrefix(head, sha) {
-		t.Errorf("the built binary says %q, which is not a prefix of HEAD (%s)", commit, head)
+}
+
+// fakeGitDescribe leaves a directory holding a `git` that answers `describe` with one fixed string
+// and everything else with success, and returns the directory to put first on PATH - where the
+// real git stays reachable behind it for the compiler. scripts/build asks git exactly one question,
+// `git describe --always --dirty`; answering it without being a repository is what lets this test
+// run in a container, a tarball, or a shallow clone, and what stops the test from caring what the
+// tree it sits in happens to be.
+func fakeGitDescribe(t *testing.T, stamp string) string {
+	t.Helper()
+
+	dir := t.TempDir()
+	script := "#!/bin/sh\nif [ \"$1\" = describe ]; then printf '%s\\n' '" + stamp + "'; fi\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write the fake git: %v", err)
 	}
+	return dir
 }
 
 // treeTakesABinary asks the question the test below cannot assume: whether a file can be
@@ -139,15 +162,4 @@ func treeTakesABinary(t *testing.T) bool {
 	}
 	_ = os.Remove(probe)
 	return true
-}
-
-// headSHA is the full hash HEAD points at, so a stamped abbreviation can be checked against
-// it. Asked of the repository this module sits in, which is the one scripts/build stamped from.
-func headSHA(t *testing.T) string {
-	t.Helper()
-	out, err := exec.Command("git", "-C", "..", "rev-parse", "HEAD").Output()
-	if err != nil {
-		t.Fatalf("git rev-parse HEAD: %v", err)
-	}
-	return strings.TrimSpace(string(out))
 }

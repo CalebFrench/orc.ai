@@ -268,7 +268,7 @@ type operatorSide interface {
 	reload() (reloadResult, error)
 }
 
-// newOperatorMCPServer is the operator's tool set: the eleven of operator_tools.go, and
+// newOperatorMCPServer is the operator's tool set: the twelve of operator_tools.go, and
 // nothing else. It is a function of its own so a test can list what the surface exposes
 // without binding a port.
 func newOperatorMCPServer(tools *operatorTools) *mcp.Server {
@@ -283,8 +283,8 @@ func newOperatorMCPServer(tools *operatorTools) *mcp.Server {
 // look like, and the three habits that follow from that.
 const operatorInstructions = `This is orc.ai, a queue of tickets that software agents work on. Every answer is prose
 written for a phone screen: read it out rather than reformat it, and pass it on as it came.
-Every call names its project; project_list says what there is to name and project_add adds to
-it. A call that comes back as an error is an answer, not a crash: its text says what was
+Every call names its project; project_list says what there is to name, agents says who a named
+project can send work to, and project_add adds to the list. A call that comes back as an error is an answer, not a crash: its text says what was
 refused and what would have been accepted, so quote it rather than retrying the same call.`
 
 // versionLine is the build this process is; the run-facing server hands the SDK a bare

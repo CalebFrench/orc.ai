@@ -262,8 +262,8 @@ func TestOperatorEndpointOffersExactlyTheElevenTools(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("the operator server offers %v, want exactly %v", got, want)
 	}
-	if len(got) != 11 {
-		t.Errorf("the operator server offers %d tools, want eleven", len(got))
+	if len(got) != 12 {
+		t.Errorf("the operator server offers %d tools, want twelve", len(got))
 	}
 	if slices.Contains(got, "SubmitResults") {
 		t.Error("the operator server offers SubmitResults, which is a run's tool and nobody else's")
@@ -566,6 +566,7 @@ func TestOperatorToolsRefuseAProjectThatIsNotOnTheMachinesList(t *testing.T) {
 		{"complete", map[string]any{"project": "gamma", "ref": "somework-1a2b3c4d"}},
 		{"task_remove", map[string]any{"project": "gamma", "ref": "somework-1a2b3c4d"}},
 		{"watch", map[string]any{"project": "gamma", "ref": "somework-1a2b3c4d", "timeout": "30s"}},
+		{"agents", map[string]any{"project": "gamma"}},
 	}
 	for _, tc := range cases {
 		text, refused := opCall(t, f.tools, tc.tool, tc.args)
@@ -1291,6 +1292,57 @@ func TestOperatorProjectListSaysASetLevelFaultWithTheNameOnIt(t *testing.T) {
 // project argument: what it names is a directory, and the machine's list is what it writes.
 // It goes through the networked rules - the ones that refuse to decide about a mailbox on a
 // caller's behalf - and finishes by saying whether the running server took the new project on.
+// TestOperatorAgentsListsOneProjectOwnNamesAlone holds the shape the tool exists to answer:
+// the agents of the project named, one per line, and nothing beside them. A header ("alpha runs
+// 2 agents:") or a path on the line would be read back as another agent by the caller that asks
+// in order to check a name before it sends work somewhere, so the list is the whole answer.
+func TestOperatorAgentsListsOneProjectOwnNamesAlone(t *testing.T) {
+	f := newOpFixture(t)
+
+	text, refused := opCall(t, f.tools, "agents", map[string]any{"project": "alpha"})
+	wantSaid(t, "agents alpha", text, refused, "coder", "review")
+	if lines := strings.Split(strings.TrimSpace(text), "\n"); len(lines) != 2 || lines[0] != "coder" || lines[1] != "review" {
+		t.Errorf("agents alpha answered\n%q\nwant exactly the two configured names, one per line, sorted", text)
+	}
+
+	// Sorted, and steady: two reads of one project say the same thing in the same order, so a
+	// caller comparing answers is comparing projects and not a map's mood.
+	again, _ := opCall(t, f.tools, "agents", map[string]any{"project": "alpha"})
+	if again != text {
+		t.Errorf("agents alpha answered %q and then %q: the list is a map read, so it has to be sorted", text, again)
+	}
+
+	// The other project's list is its own. This is the half a shared fixture hides: with both
+	// projects configured alike, a tool that ignored its argument still passes the test above.
+	betaConfig := strings.Replace(opProjectConfig, "  coder:\n", "  sweeper:\n", 1)
+	if err := os.WriteFile(filepath.Join(f.beta, projectConfigName), []byte(betaConfig), 0o600); err != nil {
+		t.Fatalf("rewrite beta: %v", err)
+	}
+	text, refused = opCall(t, f.tools, "agents", map[string]any{"project": "beta"})
+	wantSaid(t, "agents beta", text, refused, "sweeper")
+	if strings.Contains(text, "coder") {
+		t.Errorf("agents beta carried alpha's agents: %q", text)
+	}
+	if lines := strings.Split(strings.TrimSpace(text), "\n"); len(lines) != 2 || lines[0] != "review" || lines[1] != "sweeper" {
+		t.Errorf("agents beta answered\n%q\nwant exactly its own two names, sorted, and no other", text)
+	}
+	// alpha is unchanged by what beta was configured with.
+	if text, _ = opCall(t, f.tools, "agents", map[string]any{"project": "alpha"}); strings.Contains(text, "sweeper") {
+		t.Errorf("agents alpha carried beta's agent: %q", text)
+	}
+
+	// A project that runs nothing is refused rather than answered with silence: an empty list
+	// and a failed read have to be two different sentences, or a caller tells nobody that there
+	// is nowhere to send the ticket.
+	if err := os.WriteFile(filepath.Join(f.beta, projectConfigName),
+		[]byte(strings.Replace(opProjectConfig, "agents:\n", "agents: {}\n", 1)), 0o600); err != nil {
+		t.Fatalf("strip beta's agents: %v", err)
+	}
+	if text, refused = opCall(t, f.tools, "agents", map[string]any{"project": "beta"}); !refused {
+		t.Errorf("agents answered a project that runs nothing with %q, want a refusal that says so", text)
+	}
+}
+
 func TestOperatorProjectAddNeedsTheAssentAndSaysWhatTheServerDid(t *testing.T) {
 	f := newOpFixture(t)
 
@@ -1625,7 +1677,7 @@ func TestServeOpensTheOperatorDoorOnItsOwnPort(t *testing.T) {
 		"server:\n  port: %d\n  operatorPort: %d\n  operatorTokenFile: %s\n  projects:\n    - %s\n",
 		runPort, opPort, tokenFile, pair.alpha))
 
-	// What the two sockets say, read while the server is up: the eleven tools behind the
+	// What the two sockets say, read while the server is up: the operator tools behind the
 	// token, nothing behind its absence, and one tool behind the run-facing port whether
 	// the token is offered there or not - the key to one door opens neither the other nor
 	// the first twice.
@@ -1683,7 +1735,7 @@ func TestServeOpensTheOperatorDoorOnItsOwnPort(t *testing.T) {
 	}
 
 	if want := slices.Sorted(slices.Values(operatorToolNames)); !slices.Equal(operator, want) {
-		t.Errorf("the operator port offered %v, want the eleven:\n%v", operator, want)
+		t.Errorf("the operator port offered %v, want the twelve:\n%v", operator, want)
 	}
 	for _, offered := range [][]string{runsNoKey, runsKeyed} {
 		if !slices.Equal(offered, []string{"SubmitResults"}) {

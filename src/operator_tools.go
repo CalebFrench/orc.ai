@@ -1,5 +1,14 @@
 // The operator tools: the eleven commands a person can run away from a keyboard,
-// wrapped for a model to call and a phone to read.
+// wrapped for a model to call and a phone to read - and one read, `agents`, that has no
+// command of its own.
+//
+// `agents` is the exception to that rule, and it earns its place by being the question a message
+// has to ask and a person never does. Someone at a keyboard runs `task send` inside the project,
+// with its config open in the next buffer, and gets the list inside the refusal when they guess
+// wrong; a call from a phone has neither the directory nor the buffer, and finding out by being
+// refused costs the round trip and reads like a mistake. It is not a second implementation either: it
+// prints the same map `task_send` refuses against, so the answer and the refusal cannot drift into
+// disagreeing about what a project's agents are.
 //
 // Each one is the real command path, not a reimplementation of it: the same resolver,
 // the same refusals, the same writes. What the wrapper adds is three things a terminal
@@ -71,10 +80,11 @@ var operatorToolNames = []string{
 	"task_remove",
 	"watch",
 	"project_list",
+	"agents",
 	"project_add",
 }
 
-// register puts the eleven on an MCP server.
+// register puts the twelve on an MCP server.
 func (o *operatorTools) register(srv *mcp.Server) {
 	addOperatorTool(srv, "status",
 		"Print one project's mailbox: every bucket with how many tickets it holds. Pass a bucket - executing, executing <agent>, queued, waiting, stuck, draft, blocked or complete - for the tickets in it, each with its agent, its run when it has one, its log and how long ago that was.",
@@ -106,6 +116,9 @@ func (o *operatorTools) register(srv *mcp.Server) {
 	addOperatorTool(srv, "project_list",
 		"List the projects this machine serves, with the path each one is at and any project it cannot serve and why.",
 		o.projectList)
+	addOperatorTool(srv, "agents",
+		"List the agents one project runs, one name per line and nothing else - what task_send and approve will accept for that project. An unknown project is refused with the names this machine serves.",
+		o.agents)
 	addOperatorTool(srv, "project_add",
 		"Add a directory to the machine's list of projects so its mailbox starts being watched. It must stand inside one of server.projectsRoots. A directory with no config.yaml of its own takes the default mailbox under itself, and this refuses until acceptDefaultMailbox says that is what is meant.",
 		o.projectAdd)
@@ -719,6 +732,33 @@ func (o *operatorTools) projectList(_ context.Context, _ noIn) (string, bool) {
 	}
 	b.WriteString("Name a project by the first word on its line.")
 	return said(b.String())
+}
+
+// agentsIn is the project whose agents to list.
+type agentsIn struct {
+	Project string `json:"project" jsonschema:"the project whose agents to list, named as project_list prints it, or by its whole path"`
+}
+
+// agents names the agents one project runs - what `task send` and `approve` will take for it.
+//
+// The answer is one name per line with nothing else beside it, deliberately: a caller that has
+// to check a name before it sends work reads these lines back as data, and a person asking what
+// the agents are gets a list, which is the shape of the question. A sentence wrapped around it
+// - "orc.man runs 3 agents:" - would arrive as a third agent.
+//
+// It is a read of the same config map `task_send` refuses against a few lines below, not a
+// second opinion about what an agent is: one list, one truth, and the refusal and this answer
+// cannot drift.
+func (o *operatorTools) agents(_ context.Context, in agentsIn) (string, bool) {
+	proj, err := o.project(in.Project)
+	if err != nil {
+		return refused(err.Error())
+	}
+	names := agentNames(proj.cfg)
+	if len(names) == 0 {
+		return refused(fmt.Sprintf("%s runs no agents: its config has none, so there is nothing here to send work to.", proj.name()))
+	}
+	return said(strings.Join(names, "\n"))
 }
 
 // addIn is a directory to open, and the assent a directory with no config of its own needs.

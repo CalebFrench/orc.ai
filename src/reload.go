@@ -10,9 +10,10 @@ package main
 // which is exactly when a person wants to change them and exactly what a restart
 // would destroy.
 //
-// Five settings are not reloadable, because they are not a value the loop reads but a
-// fact the process is committed to: server.port (a bound socket), docker.workDir (the
-// repository every worktree is cut from) and the three mailbox directories (where the
+// Six settings are not reloadable, because they are not a value the loop reads but a
+// fact the process is committed to: server.port and server.operatorPort (two bound
+// sockets, and a reload opens no listener), docker.workDir (the repository every
+// worktree is cut from) and the three mailbox directories (where the
 // ticket files already are). A reload that moves one is refused with every one of them
 // named and the reason given, and the live config keeps serving. The reasons live in
 // restartOnly below, which is the list the doc of OrcAiConfig carries as well.
@@ -367,11 +368,12 @@ func (e *structuralChange) Error() string {
 // restartOnly is the set a reload cannot move, with the reason for each. It is the
 // same set the doc comment of OrcAiConfig lists and each restart field repeats.
 var restartOnly = map[string]string{
-	"server.port":      "it is a bound socket",
-	"docker.workDir":   "it is the repository every worktree is cut from",
-	"mailbox.blocked":  "the ticket files are already there",
-	"mailbox.active":   "the ticket files are already there",
-	"mailbox.complete": "the ticket files are already there",
+	"server.port":         "it is a bound socket",
+	"server.operatorPort": "it is a bound socket too, and no reload opens a listener",
+	"docker.workDir":      "it is the repository every worktree is cut from",
+	"mailbox.blocked":     "the ticket files are already there",
+	"mailbox.active":      "the ticket files are already there",
+	"mailbox.complete":    "the ticket files are already there",
 }
 
 // structuralRefusal compares the changed paths with the set a running server cannot

@@ -290,14 +290,18 @@ func completeTaskLocked(cfg *OrcAiConfig, repo, ref string, out io.Writer) (int,
 			why, said = "the merged main was never checked at all", "The reason was"
 		}
 		if _, rerr := gitRun(repo, "reset", "--hard", preMerge); rerr != nil {
-			return 1, fmt.Errorf("%s, and resetting main to %s failed: %v; %s:\n%s", why, preMerge, rerr, said, err)
+			return 1, mergeLeftInMain{fmt.Errorf("%s, and resetting main to %s failed: %v; %s:\n%s", why, preMerge, rerr, said, err)}
 		}
-		return 1, fmt.Errorf("%s; main was reset to %s, nothing was removed, and the ticket stays in blocked/. %s:\n%s", why, preMerge, said, err)
+		return 1, mainRolledBack{fmt.Errorf("%s; main was reset to %s, nothing was removed, and the ticket stays in blocked/. %s:\n%s", why, preMerge, said, err)}
 	}
 
 	to, err := moveTask(from, cfg.Mailbox.Complete, exts)
 	if err != nil {
-		return 1, fmt.Errorf("main is merged at %s, but the ticket could not move to %s: %v", mergedAt, cfg.Mailbox.Complete, err)
+		// Marked, because the sentence says main is merged and an unmarked error on
+		// this surface reads as "not merged": the work is in main, and only the
+		// ticket's rename failed. A caller choosing its first line off the marker -
+		// which is what the operator's `complete` does - must not pick that.
+		return 1, ticketLeftInBlocked{fmt.Errorf("main is merged at %s, but the ticket could not move to %s: %v", mergedAt, cfg.Mailbox.Complete, err)}
 	}
 	if merged {
 		fmt.Fprintf(out, "orc.ai complete: merged branch %s into main at %s\n", id, mergedAt)
@@ -693,6 +697,36 @@ type checkNotRun struct{ err error }
 
 func (e checkNotRun) Error() string { return e.err.Error() }
 func (e checkNotRun) Unwrap() error { return e.err }
+
+// mainRolledBack marks the completion that merged, had the check refuse, and put main back on
+// the commit it stood on before the merge. A type and not a sentence, for the reason
+// checkNotRun is one: a caller whose answer is which of the two outcomes it read - the
+// operator endpoint's `complete`, whose first line says merged or rolled back - must not be
+// left guessing from wording a later rewording changes.
+type mainRolledBack struct{ err error }
+
+func (e mainRolledBack) Error() string { return e.err.Error() }
+func (e mainRolledBack) Unwrap() error { return e.err }
+
+// mergeLeftInMain marks the completion that merged, had the check refuse, and then failed to
+// put main back. Main is holding a merge nobody checked, which is the one outcome of a
+// completion a caller must be told about in its first line: "rolled back" read over this would
+// send a person to trust a main that is exactly what the check said it was.
+type mergeLeftInMain struct{ err error }
+
+func (e mergeLeftInMain) Error() string { return e.err.Error() }
+func (e mergeLeftInMain) Unwrap() error { return e.err }
+
+// ticketLeftInBlocked marks the completion that merged, checked green, and then could not
+// move the ticket out of blocked/. It is the one failure that comes back after a success:
+// main holds the work and the rename refused, so "not merged" about it is as false as
+// "merged and closed" - and a caller picking its first line off the marker rather than off
+// the wording needs the two told apart by type, since the wrapped sentence is one rewording
+// away from either.
+type ticketLeftInBlocked struct{ err error }
+
+func (e ticketLeftInBlocked) Error() string { return e.err.Error() }
+func (e ticketLeftInBlocked) Unwrap() error { return e.err }
 
 // run is the check: one container, the whole of its output kept, and its exit
 // code answered with. A container that could not be started is the same kind

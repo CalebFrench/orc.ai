@@ -138,6 +138,11 @@ func TestSettingLevelOfClassifiesEachSetting(t *testing.T) {
 	}{
 		{"server.port", serverLevel},
 		{"server.projects", serverLevel},
+		// The operator endpoint's two, for the same shape of reason as the port: one
+		// process binds one operator socket, and the key behind it opens every project,
+		// so neither is a setting one project's file owns.
+		{"server.operatorPort", serverLevel},
+		{"server.operatorTokenFile", serverLevel},
 		{"agent.max", serverLevel},
 		{"agent.showEvents", serverLevel},
 		{"mailbox.poll", serverLevel},

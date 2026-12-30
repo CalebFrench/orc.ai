@@ -11,10 +11,18 @@
 # router, the judge, the machine's cap and the three agents, and this file adds or overrides
 # only what is about this repository.
 
-# The five settings a process can only have one of are the machine's, so naming them here
-# is refused rather than ignored: server.port, server.projects, agent.max,
-# agent.showEvents and mailbox.poll. The port containers reach this server on, through
-# host.docker.internal, is one of them; so is the cap on how many containers are up.
+# The eight settings a process can only have one of are the machine's, so naming them here
+# is refused rather than ignored: server.port, server.operatorPort, server.operatorTokenFile,
+# server.projects, server.projectsRoots, agent.max, agent.showEvents and mailbox.poll. The
+# port containers reach this server on, through host.docker.internal, is one of them; so is
+# the cap on how many containers are up.
+#
+# The two operator settings are refused for a second reason as well, and it is not only that
+# a process can hold one of them: they name a door into the machine and where its key is
+# kept, and a project's file is the layer a run's config is built out of. Both are taken out
+# of a project's config before any run is planned from it, so neither the token's value nor
+# the path it is read from can reach a container's environment, mounts, prompt, or the
+# mcp.json and models.json written for it - whatever a project's own file says.
 
 # No secrets belong here: the model's credentials are ~/.pi/agent/auth.json, which the
 # container mounts. Only docker.workDir and the mailbox directories need a restart to

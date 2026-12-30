@@ -295,6 +295,21 @@ func serve(cfgPath string) {
 
 	srv := newMCPServer(projects, submissions)
 
+	// The second listener, for the people rather than for the runs: one process, a second
+	// port, a second set of tools and a second way of proving who is calling - a bearer token
+	// where a run carries the id this process minted for it. It is nil when the machine has
+	// not asked for one, which is every machine that has not written server.operatorPort.
+	//
+	// An unreadable token file is fatal here and nowhere else. Here, the endpoint would open
+	// and refuse everything - the person who is about to wonder why it will not answer
+	// included - and the reason is a file mode or a missing path that the message says. Later
+	// than here the server is running other people's tickets, and a secret rotated into a bad
+	// file is a refusal of the next request, not a server that stops.
+	opSrv, err := newOperatorServer(projects, cfgPath)
+	if err != nil {
+		log.Fatalf("operator endpoint: %v", err)
+	}
+
 	// Bind before the mailbox starts. A task lifted out of the backlog becomes a
 	// container, and the first thing that container wants is this endpoint, so a port
 	// already in use should fail here, with nothing claimed and nothing running,
@@ -307,9 +322,32 @@ func serve(cfgPath string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Printf("MCP server listening @%s/mcp", srv.Addr)
+	log.Printf("MCP server for runs listening @%s/mcp", srv.Addr)
+
+	// Both ports, named at startup, on adjacent lines. They answer two different callers, and
+	// whoever is wiring an agent app onto one of them has to be able to see from the log which
+	// one this process thinks it is serving - and whether it is serving the operator one at
+	// all, which is the question a machine that only wrote server.port answers in the negative.
+	var opLn net.Listener
+	if opSrv != nil {
+		if opLn, err = net.Listen("tcp", opSrv.Addr); err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("MCP server for operators listening @%s/mcp, opened by the bearer token in %s",
+			opSrv.Addr, operatorTokenWord(projects))
+	} else {
+		log.Print("no MCP server for operators: server.operatorPort is unset, so the command line stays the only way in")
+	}
 
 	go shutdownOnSignal(ctx, srv)
+	if opSrv != nil {
+		go shutdownOnSignal(ctx, opSrv)
+		go func() {
+			if err := opSrv.Serve(opLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("operator endpoint: %v", err)
+			}
+		}()
+	}
 
 	// SIGHUP re-reads the machine's file, the list, and every project's config over the
 	// machine's, which is the reload a person at a terminal has; POST /reload on the
@@ -340,6 +378,16 @@ func serve(cfgPath string) {
 	// claim: a ticket renamed to a `.wip` whose container nobody starts is found that way by the
 	// next server and is only explained by its mtime.
 	projects.stop()
+}
+
+// operatorTokenWord is the operator endpoint's key file for the startup line, as the live
+// config names it. The path is printed and the token never is: the path is where to look when
+// the door will not open, and the value is the thing that must never reach a log.
+func operatorTokenWord(s serverSide) string {
+	if file := strings.TrimSpace(s.current().Server.OperatorTokenFile); file != "" {
+		return file
+	}
+	return defaultOperatorTokenDir + "/" + operatorTokenFileName
 }
 
 // machineCapWord is agent.max for the startup line: the number when the machine has one,

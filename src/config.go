@@ -786,9 +786,16 @@ var serverSettings = map[string]string{
 	"server.port":          "a process binds one port, and every container it starts is told that one",
 	"server.projects":      "the projects one server watches belong to that process, not to a tree",
 	"server.projectsRoots": "the ring a project may be opened from is the whole machine's answer, not one tree's",
-	"agent.max":            "it holds to one number of containers up on this machine at once, counted across every project",
-	"agent.showEvents":     "one process renders every log line the same way",
-	"mailbox.poll":         "a process scans on one cadence, and it cannot scan two",
+
+	// The operator endpoint's two settings, for the port's shape of reason and one
+	// more besides: the socket is the machine's to bind, and the secret that opens it
+	// opens every project on the machine, so it is nothing a project gets to write -
+	// least of all in a file that travels with a repository.
+	"server.operatorPort":      "a process binds one operator socket, and it binds it once, at startup",
+	"server.operatorTokenFile": "the bearer token that opens the operator endpoint opens every project on the machine, so it is the machine's secret and not one project's",
+	"agent.max":                "it holds to one number of containers up on this machine at once, counted across every project",
+	"agent.showEvents":         "one process renders every log line the same way",
+	"mailbox.poll":             "a process scans on one cadence, and it cannot scan two",
 }
 
 // projectOnlySettings are the project's settings that the machine's file may not write
@@ -855,13 +862,14 @@ const (
 //     docker.image, docker.mounts, docker.modelBaseURL.
 //
 //   - restart, a fact the process is committed to rather than a value it reads.
-//     There are five, and a reload that moves one is refused with the setting named:
+//     There are six, and a reload that moves one is refused with the setting named:
 //
-//     server.port      it is a bound socket
-//     docker.workDir   it is the repository every worktree is cut from
-//     mailbox.blocked  the ticket files are already there
-//     mailbox.active   the ticket files are already there
-//     mailbox.complete the ticket files are already there
+//     server.port          it is a bound socket
+//     server.operatorPort  it is a bound socket too, and no reload opens a listener
+//     docker.workDir       it is the repository every worktree is cut from
+//     mailbox.blocked      the ticket files are already there
+//     mailbox.active       the ticket files are already there
+//     mailbox.complete     the ticket files are already there
 //
 // A run keeps the config it claimed its ticket with, so nothing a reload changes
 // reaches a run already going. See reload.go and, for what a reload answers, the
@@ -980,6 +988,47 @@ type OrcAiConfig struct {
 		// machine's file fresh on every add, so a written root binds the next add the
 		// way it is written; no run, container or watch reads it at all.
 		ProjectsRoots []string `yaml:"projectsRoots"`
+
+		// OperatorPort is the second listener: the port the operator-facing MCP
+		// endpoint binds, beside the run-facing one at server.port. Zero, which is the
+		// default, means there is no operator endpoint at all and the keyboard stays
+		// the only way in - the shape every machine had before this setting existed,
+		// and the safe answer for a machine that has not decided to expose itself.
+		//
+		// It is a second port rather than a second set of tools on server.port because
+		// the two surfaces prove their caller differently. A run proves itself with the
+		// run id this process minted and handed it, in a header, from a container on
+		// this machine; an operator proves itself with a bearer token, because it is
+		// whoever is holding a phone. Two doors and two locks - and neither lock
+		// unlocked by a request that happens to carry the other's credentials.
+		//
+		// server-level, like the port beside it: one process binds one socket.
+		//
+		// restart: it is a bound socket, and no reload opens a listener.
+		OperatorPort int16 `yaml:"operatorPort"`
+
+		// OperatorTokenFile is the file the operator endpoint reads its bearer token
+		// from, and the only place that token is written down. It is read on every
+		// request rather than once at startup, because the way to take back access to
+		// a machine you exposed is to rewrite the file, and a token cached in memory
+		// would keep working until a restart nobody was waiting for.
+		//
+		// The file holds nothing but the token: one line, trailing newline optional.
+		// It must be mode 0600, and it must sit outside every repository, worktree
+		// directory, log directory and agent directory on the machine - a secret
+		// inside a tree a run mounts, or a directory a run is handed, is a secret
+		// every run can read. That is the leak this endpoint must not create, so it is
+		// refused at load rather than left to whoever wrote the file: see
+		// validateOperatorEndpoint.
+		//
+		// server-level, like the port: the key opens every project on the machine, so
+		// a project's file naming it would be a project handing out its own keys.
+		//
+		// reload: the path is read off the live config with every request, so pointing
+		// it at a new file is a reload, which is what rotating the secret into a new
+		// file needs. Whether the endpoint exists at all is server.operatorPort's,
+		// which is a bound socket and a restart.
+		OperatorTokenFile string `yaml:"operatorTokenFile"`
 	} `yaml:"server"`
 
 	Docker struct {
@@ -1298,6 +1347,19 @@ func loadLayers(serverFile, projectFile, base string, policy projectConfigPolicy
 	}
 	if err := cfg.validateProjects(serverFile); err != nil {
 		return nil, err
+	}
+	if err := cfg.validateOperatorEndpoint(); err != nil {
+		return nil, err
+	}
+	// The endpoint is this process's own business - the socket it binds and the file its
+	// one key lives in - and a project's config is what a run is built from. Machine-level
+	// and read as machine-level, the two settings are still in every project's config
+	// because a project is loaded over the machine's file; they are taken out here, at the
+	// one place every project config is made, so no run's config, prompt, environment or
+	// generated agent file can carry the path to the machine's key. The server keeps its own
+	// copy on the machine config it loaded at startup and re-reads on reload.
+	if policy != projectConfigNone {
+		cfg.stripOperatorEndpoint()
 	}
 	if err := cfg.validateMounts(); err != nil {
 		return nil, err
@@ -1684,6 +1746,131 @@ func (c *OrcAiConfig) validateProjects(machineFile string) error {
 		}
 	}
 	return nil
+}
+
+// The three settings the operator endpoint is made of, spelled the way a person writes
+// them and the way a fault quotes them.
+const (
+	serverPortSetting        = "server.port"
+	operatorPortSetting      = "server.operatorPort"
+	operatorTokenFileSetting = "server.operatorTokenFile"
+)
+
+// validateOperatorEndpoint checks the two halves of the operator endpoint against each
+// other, and the token file against where this machine keeps everything a run can reach.
+//
+// A port with no token file, and a token file with no port, are one door built twice and
+// finished neither: the first can only ever refuse, the second is a secret written down for
+// nothing to read. Both are refused at load, because the person who wrote one is going to
+// stand in front of an endpoint that does not answer and had best be told which line of
+// which file to mend.
+//
+// The containment rule is what lets this endpoint exist at all. The token must not stand
+// inside a repository, a worktree directory, a log directory, an agent directory or any
+// listed project, because every one of those is mounted into a container or written where a
+// run can read: a secret a run can read is in whatever that run logs, and the whole point of
+// a second, keyed door is that the people running tickets are not the people holding the key.
+// Directories are compared by identity, symlinks walked, so a token file reached through a
+// link into a tree is caught and one that merely looks nested is not.
+//
+// A zero port with no token file is the shape every machine had before this endpoint
+// existed, and nothing is checked: no door, nothing to check its key for.
+func (c *OrcAiConfig) validateOperatorEndpoint() error {
+	port := c.Server.OperatorPort
+	file := strings.TrimSpace(c.Server.OperatorTokenFile)
+	if port == 0 && file == "" {
+		return nil
+	}
+	if port == 0 {
+		return fmt.Errorf("config: %s names %s and %s is unset, so nothing would ever take that token. Write the port the operator endpoint should bind in %s, or take %s out",
+			operatorTokenFileSetting, file, operatorPortSetting, operatorPortSetting, operatorTokenFileSetting)
+	}
+	if file == "" {
+		return fmt.Errorf("config: %s is %d and %s is unset, so the operator endpoint has no token to answer with and would refuse every request, the right ones included. Name the file holding the token in %s, or set %s back to 0 to serve no operator endpoint",
+			operatorPortSetting, port, operatorTokenFileSetting, operatorTokenFileSetting, operatorPortSetting)
+	}
+	if port == c.Server.Port {
+		return fmt.Errorf("config: %s and %s are both %d. The run-facing listener and the operator listener are two doors with two different locks, and one port cannot be both: the socket a run reaches would be the socket holding the key to the machine",
+			operatorPortSetting, serverPortSetting, port)
+	}
+
+	expanded, err := expandOperatorTokenFile(file)
+	if err != nil {
+		return fmt.Errorf("config: %s: %w", operatorTokenFileSetting, err)
+	}
+	c.Server.OperatorTokenFile = expanded
+
+	for _, guarded := range c.runReachableDirs() {
+		if !pathWithinRoot(dirIdentity(expanded), dirIdentity(guarded.dir)) {
+			continue
+		}
+		return fmt.Errorf("config: %s is %s, which stands inside %s (%s), and a run can read that directory: a token a run can read is a token every run has. Move the file somewhere no run reaches - %s/%s is the usual place - and chmod 600 it",
+			operatorTokenFileSetting, expanded, guarded.setting, guarded.dir, defaultOperatorTokenDir, operatorTokenFileName)
+	}
+	return nil
+}
+
+// guardedDir is one directory a run can reach, named by the setting that names it, since
+// whoever is told about it has a file to open and a line to find.
+type guardedDir struct {
+	setting string
+	dir     string
+}
+
+// runReachableDirs are the directories an operator token must not stand in: the two trees a
+// run works in, the two the machine writes for it, and every listed project - which is a
+// tree by definition, and the one entry of the four a machine can hold many of.
+//
+// Unset settings are left out: an empty path claims no directory, and a default that is
+// derived from a setting is already covered by the setting it came from.
+func (c *OrcAiConfig) runReachableDirs() []guardedDir {
+	guarded := []guardedDir{
+		{"docker.workDir", strings.TrimSpace(c.Docker.WorkDir)},
+		{"docker.agentDir", strings.TrimSpace(c.Docker.AgentDir)},
+		{"agent.logDir", strings.TrimSpace(c.Agent.LogDir)},
+		{"git.worktreeDir", strings.TrimSpace(c.Git.WorktreeDir)},
+	}
+	for i, dir := range c.Server.Projects {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		guarded = append(guarded, guardedDir{fmt.Sprintf("server.projects[%d]", i), dir})
+	}
+	return guarded
+}
+
+// expandOperatorTokenFile is the rule the machine's other hand-written paths already
+// follow: `~` is the home directory, and a relative path is refused, because the machine's
+// file has no directory to measure one from.
+func expandOperatorTokenFile(path string) (string, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return "", errors.New("an empty path names no file")
+	}
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		path = filepath.Join(home, strings.TrimPrefix(path, "~"))
+	}
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("%q is a relative path: %s is the machine's setting, which has no directory to measure from, so write the whole path", path, operatorTokenFileSetting)
+	}
+	return filepath.Clean(path), nil
+}
+
+// stripOperatorEndpoint takes the operator endpoint out of a config that is going anywhere
+// other than the process that binds it.
+//
+// The two settings are the machine's and they are read off the machine's layer, which every
+// project is loaded onto - so without this, a project's config, and everything planned from
+// it, would be holding the path to the key that opens the machine. Nothing below the server
+// has a use for them: no run, no container, no prompt and no generated agent file asks
+// either one, which is what makes taking them out cost nothing.
+func (c *OrcAiConfig) stripOperatorEndpoint() {
+	c.Server.OperatorPort = 0
+	c.Server.OperatorTokenFile = ""
 }
 
 // resolveMount makes one entry absolute on both sides: the source on the host,

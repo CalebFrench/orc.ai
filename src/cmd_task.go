@@ -874,45 +874,75 @@ func taskSend(args []string) {
 	}
 	cfg := proj.cfg
 
+	to, err := sendTask(cfg, ref, agent)
+	if err != nil {
+		// A reference that matches nothing is a mistyped argument, and a mistyped argument
+		// has always cost 2 rather than the 1 a refused ticket costs; every other refusal is
+		// the state of a real file, and the frozen ones leave that file in active/ with the
+		// way out written in the error, which is the whole of what a person needs.
+		var unresolved *refUnresolved
+		if errors.As(err, &unresolved) {
+			fmt.Fprintf(os.Stderr, "orc.ai task send: %v\n", err)
+			os.Exit(2)
+		}
+		log.Fatalf("orc.ai task send: %v", err)
+	}
+	fmt.Println(to)
+}
+
+// sendTask hands the plain ticket ref points at to agent: the same three steps
+// taskSend runs, in the same order, with the same refusal for a ticket in a state
+// that cannot be sent. It is the command minus the terminal, so the operator
+// surface can send a ticket and get the answer as text instead of as a process
+// that exited.
+//
+// Freeze first: the header changes on the way in, already inside the watched
+// directory, and the unfreeze is the one event that starts the run. Nothing is
+// ever rewritten while it sits where a person is working. A step that fails after
+// the freeze leaves the ticket frozen and says so, naming the file and the way out;
+// nothing here silently moves it back, because a half-sent ticket is a thing a
+// person has to be able to see.
+func sendTask(cfg *OrcAiConfig, ref, agent string) (string, error) {
 	exts := cfg.Mailbox.TaskExt
+
 	m, err := resolveOne([]string{cfg.Mailbox.Blocked}, ref, exts)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "orc.ai task send: %v\n", err)
-		os.Exit(2)
+		return "", &refUnresolved{err}
 	}
 	from := m.Path
 	switch {
 	case strings.HasSuffix(from, task.DraftSuffix):
-		fmt.Fprintf(os.Stderr, "orc.ai task send: %s is still a draft; rename it to %s to send it\n",
+		return "", fmt.Errorf("%s is still a draft; rename it to %s to send it, or approve it with an agent, which sends it as it approves",
 			filepath.Base(from), task.Stem(from, exts)+taskFileExt(from, exts))
-		os.Exit(2)
 	case strings.HasSuffix(from, task.WIPSuffix):
-		fmt.Fprintf(os.Stderr, "orc.ai task send: %s is running; stop it first\n", task.Stem(from, exts))
-		os.Exit(2)
+		return "", fmt.Errorf("%s is running; stop it first", task.Stem(from, exts))
 	case strings.HasSuffix(from, task.FrozenSuffix):
-		fmt.Fprintf(os.Stderr, "orc.ai task send: %s is being edited; try again\n", task.Stem(from, exts))
-		os.Exit(2)
+		return "", fmt.Errorf("%s is being edited; try again", task.Stem(from, exts))
 	}
 
-	// Freeze first: the header changes on the way in, already inside the watched
-	// directory, and the unfreeze is the one event that starts the run. Nothing is
-	// ever rewritten while it sits where a person is working.
 	frozen, err := freeze(from, cfg.Mailbox.Active, "", exts)
 	if err != nil {
-		log.Fatalf("orc.ai task send: %v", err)
+		return "", err
 	}
-
 	if err := setTaskAgent(frozen, agent, exts); err != nil {
-		log.Fatalf("orc.ai task send: %v\n%s is frozen; fix it by hand, or move it back to %s",
-			err, frozen, cfg.Mailbox.Blocked)
+		return "", fmt.Errorf("%v; %s is frozen; fix it by hand, or move it back to %s", err, frozen, cfg.Mailbox.Blocked)
 	}
-
 	to, err := unfreeze(frozen, plainName(frozen, exts))
 	if err != nil {
-		log.Fatalf("orc.ai task send: %v\n%s is frozen; rename it to start the run", err, frozen)
+		return "", fmt.Errorf("%v; %s is frozen; rename it to start the run", err, frozen)
 	}
-	fmt.Println(to)
+	return to, nil
 }
+
+// refUnresolved marks the refusal that is about the reference and not about a ticket: no
+// file matched, so nothing was read and nothing moved. The CLI costs 2 for that, because a
+// reference that matches nothing is a mistyped argument, and the two codes mean different
+// things to whoever is reading a script's exit status. The operator surface has no exit
+// status, so it reads the flag off the error instead of the code behind it.
+type refUnresolved struct{ err error }
+
+func (e *refUnresolved) Error() string { return e.err.Error() }
+func (e *refUnresolved) Unwrap() error { return e.err }
 
 // setTaskAgent rewrites a task file in place with a new agent, which is all `task
 // send` writes: the body and the rest of the header are copied verbatim, and the id is
@@ -1271,6 +1301,25 @@ type removal struct {
 // every step that can fail afterwards fails with the ticket still in place, so
 // the task is either gone or findable and the same command finishes it.
 func removeTask(cfg *OrcAiConfig, ref string, force bool, in io.Reader, out io.Writer) (int, error) {
+	return removeTaskAsking(cfg, ref, force, in, out)
+}
+
+// removeTaskNoAsk is the removal without the question: every refusal removeTask makes
+// before it asks still happens, and what would have been asked is simply not asked.
+//
+// It exists for the operator endpoint, where there is nobody to answer a prompt and an
+// answer typed into a chat window a minute later is not consent to a deletion the tool
+// already made. The caller that means to delete says so with force; the caller that does
+// not gets the plan back, which names the ticket, its worktree and its branch, and says
+// what force would take with it.
+func removeTaskNoAsk(cfg *OrcAiConfig, ref string, force bool, out io.Writer) (int, error) {
+	return removeTaskAsking(cfg, ref, force, nil, out)
+}
+
+// removeTaskAsking is removeTask with the question's reader as an argument, so the two
+// ways a removal is asked for - a terminal, and a message - are one implementation. A nil
+// in is the one difference: no question, and no answer to wait for.
+func removeTaskAsking(cfg *OrcAiConfig, ref string, force bool, in io.Reader, out io.Writer) (int, error) {
 	exts := cfg.Mailbox.TaskExt
 
 	// The one resolver every task command uses, over the three directories a
@@ -1312,7 +1361,7 @@ func removeTask(cfg *OrcAiConfig, ref string, force bool, in io.Reader, out io.W
 			plan.id, cfg.Mailbox.Complete)
 	}
 
-	if !force {
+	if !force && in != nil {
 		yes, err := confirmRemove(in, out, plan)
 		if err != nil {
 			return 1, err
@@ -1320,6 +1369,14 @@ func removeTask(cfg *OrcAiConfig, ref string, force bool, in io.Reader, out io.W
 		if !yes {
 			return 1, fmt.Errorf("%s was not removed: the answer was no", plan.id)
 		}
+	}
+	if !force && in == nil {
+		// The question nobody is there to answer. The plan is the answer: the same list
+		// the terminal would have been shown, and the one word that says it may go.
+		fmt.Fprintf(out, "%s was not removed: nothing was there to answer whether it should go. It would take:\n", plan.id)
+		writeRemovalPlan(out, plan)
+		fmt.Fprintf(out, "Send the removal again with force to take them.\n")
+		return 1, nil
 	}
 
 	return carryOut(plan, force, out)
@@ -1507,16 +1564,7 @@ func inFlightRefusal(path string, exts []string) error {
 // not happen, not a success.
 func confirmRemove(in io.Reader, out io.Writer, plan removal) (bool, error) {
 	fmt.Fprintf(out, "remove task %s?\n", plan.id)
-	fmt.Fprintf(out, "  ticket   %s\n", plan.file)
-	if plan.worktree != "" {
-		fmt.Fprintf(out, "  worktree %s\n", plan.worktree)
-	}
-	if plan.branch {
-		fmt.Fprintf(out, "  branch   %s\n", plan.id)
-	}
-	if plan.logs != "" {
-		fmt.Fprintf(out, "  logs     %s\n", plan.logs)
-	}
+	writeRemovalPlan(out, plan)
 	fmt.Fprint(out, "[y/N] ")
 
 	line, err := bufio.NewReader(in).ReadString('\n')
@@ -1531,6 +1579,26 @@ func confirmRemove(in io.Reader, out io.Writer, plan removal) (bool, error) {
 		return true, nil
 	}
 	return false, nil
+}
+
+// writeRemovalPlan is the list behind the removal question: the ticket and everything
+// of the task's that would go with it, one column-aligned line each, with the rows for
+// things that are not there left out.
+//
+// It is its own function because two callers show the same list: the question at a
+// terminal, and the answer that says nobody was there to ask it - where the list is not a
+// prelude to a deletion but the whole of what the caller gets back.
+func writeRemovalPlan(out io.Writer, plan removal) {
+	fmt.Fprintf(out, "  ticket   %s\n", plan.file)
+	if plan.worktree != "" {
+		fmt.Fprintf(out, "  worktree %s\n", plan.worktree)
+	}
+	if plan.branch {
+		fmt.Fprintf(out, "  branch   %s\n", plan.id)
+	}
+	if plan.logs != "" {
+		fmt.Fprintf(out, "  logs     %s\n", plan.logs)
+	}
 }
 
 // taskLogDir is the log directory a task's runs write to: <agent.logDir>/<id>,

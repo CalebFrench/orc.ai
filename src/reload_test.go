@@ -54,6 +54,15 @@ type reloadFixture struct {
 	port      int
 	poll      string // the scan interval as the file spells it
 
+	// operatorPort and operatorTokenFile are the machine's operator endpoint, which
+	// a test turns on to watch a reload refuse it: the port is a bound socket like
+	// the run-facing one, and no reload opens a listener. The token file is a path
+	// of its own, outside every directory a run reaches; it is named, not written -
+	// load checks a path's shape, and the refusal the test wants lands before any
+	// listener would have opened the file anyway.
+	operatorPort      int
+	operatorTokenFile string
+
 	// machinePath is the machine's own layer, the file that holds the server's
 	// settings - the port and the scan interval above all - since a project's file is
 	// refused for naming them. A test moves one of those two by moving the field and
@@ -92,6 +101,10 @@ func reloadFixturePollFor(t *testing.T, agents, poll string) *reloadFixture {
 		complete:  complete,
 		port:      8765,
 		poll:      poll,
+
+		// Somewhere of its own for the key, wherever a test turns the endpoint on; a
+		// fixture that never sets operatorPort writes neither line.
+		operatorTokenFile: filepath.Join(t.TempDir(), "operator.token"),
 	}
 	gitRepo(t, f.repo)
 
@@ -133,12 +146,16 @@ mailbox:
 // machineConfigYaml is the machine's layer: the port this server listens on and the
 // cadence it scans on, which are the settings a process can only have one of.
 func (f *reloadFixture) machineConfigYaml() string {
+	endpoint := ""
+	if f.operatorPort != 0 {
+		endpoint = fmt.Sprintf("  operatorPort: %d\n  operatorTokenFile: %s\n", f.operatorPort, f.operatorTokenFile)
+	}
 	return fmt.Sprintf(`server:
   port: %d
-
+%s
 mailbox:
   poll: %s
-`, f.port, f.poll)
+`, f.port, endpoint, f.poll)
 }
 
 // write leaves the config file saying this. It is the edit a person makes in an editor;
@@ -707,6 +724,45 @@ func TestReloadRefusesWhatARunningServerCannotMove(t *testing.T) {
 		if got := f.holder.current().Server.Port; got != f.cfg.Server.Port {
 			t.Errorf("%s: the live port moved to %d anyway", c.what, got)
 		}
+	}
+}
+
+// server.operatorPort is restart-only like server.port, and the holder that answers for
+// it is the machine's, not a project's: every project config is stripped of the two
+// operator settings as it loads - they must not reach anything a run is built from - so a
+// project's reload cannot even see the setting move. The server's holder reads the machine
+// layer as the machine wrote it, and that is where the refusal lives: a file now naming an
+// operator socket is refused with the setting named, because no reload opens a listener,
+// and the live config keeps serving with the sockets the process came up on.
+func TestMachineReloadRefusesAnOperatorPortThatWouldMove(t *testing.T) {
+	f := reloadFixtureFor(t, agentsBlock("the prompt that stays", 1))
+
+	started, err := serveConfig(f.machinePath)
+	if err != nil {
+		t.Fatalf("serveConfig: %v", err)
+	}
+	if started.Server.OperatorPort != 0 {
+		t.Fatalf("the fixture came up with an operator port, want the refusal made from nothing")
+	}
+	side := newServerConfigHolder(f.machinePath, started)
+
+	f.operatorPort = f.port + 1
+	f.write(t, agentsBlock("the prompt that stays", 1))
+
+	res, err := side.reload()
+	if err == nil || res.Changed != nil || res.Watched != nil || res.Faults != nil {
+		t.Fatalf("the reload of a machine that gained an operator port = %+v, %v, want a refusal that published nothing", res, err)
+	}
+	if code := reloadStatus(err); code != http.StatusConflict {
+		t.Errorf("the refusal was %d (%v), want 409: a moved bound socket is a restart, not a bad file", code, err)
+	}
+	for _, want := range []string{"server.operatorPort", "restart", "changes from"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal %q does not say %s", err, want)
+		}
+	}
+	if got := side.current().Server.OperatorPort; got != 0 {
+		t.Errorf("the refused reload moved the live operator port to %d anyway", got)
 	}
 }
 

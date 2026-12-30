@@ -135,6 +135,59 @@ narrower of the two harms and the one with no other remedy.
 
 Putting the directory back on the list is the way back: the same entry is claimed from again.
 
+## The second door: the operator endpoint
+
+`server.port` is the port runs reach: the MCP server there offers the one tool a run has,
+`SubmitResults`, to whatever presents the run id its own generated `mcp.json` was written
+with. `server.operatorPort`, when the machine's file sets it, is a second MCP listener on the
+same process for a person's own client. It is a port of its own and not `mcp` on the first one
+because the two prove who they are talking to in different ways - a run by the id that came out
+of a claim, a person by a bearer token - and one mux cannot require each request to carry one
+of two proofs; and because `status`, `complete` and `project add` on the port every container
+can already reach is the machine's whole command set, offered twice, behind a door most of its
+traffic has already walked through.
+
+It speaks MCP rather than a line protocol because the thing on the other end is already an MCP
+client, and a server with eleven named tools and a schema each is a smaller thing to hold than
+a socket, a framing rule, an idempotency story and an auth handshake of our own devising.
+
+`server.operatorTokenFile` names the file holding the one bearer token it accepts: mode `0600`,
+absolute, read on every request - so rewriting the file rotates the key and replacing it
+revokes the old one, with no restart and with no second copy of the secret living in a config
+the reports print. A relative path, one standing inside a directory a run can reach (every
+project on the list, the worktrees, the log directory, the agent directory), and a half
+endpoint - a port with no file, a file with no port, or one port named for both doors - are
+refused at load. Whether the file is a usable key is asked of the file rather than of the
+config, and the first asking is when the listener opens: a file that is missing, not regular,
+group- or world-readable, or holding anything but one token line refuses the startup outright,
+and the same question is asked again on every request - so a file that goes loose or is taken
+away mid-run closes the door without a restart, while the run-facing port keeps answering. A
+`docker.mounts` source is deliberately not among the guarded directories: the guard lists the
+directories a run reaches by being a run on this machine, while a mount is a line the operator
+wrote saying what goes into the container, and a machine that mounts the token's own directory
+has written its own leak rather than missed one this check could catch. No operator tool takes
+a path below `server.projects` as an argument - each takes a project and a reference, and
+every file it opens is one the project's own layout names - so the ring around `project add`
+is the only place on this surface where a path a caller invented is opened, and that one goes
+through the same `server.projectsRoots` gate the command line does.
+
+Neither the token's value nor the file's path is ever handed downward: both are the machine's,
+a project's file naming either is refused, and both are stripped from a project's config before
+a run is planned from it, so they cannot reach a container's environment, mounts, prompt, or
+the `mcp.json` and `models.json` written for it. A test plans a run of every agent of every
+listed project and reads those files to hold that.
+
+The eleven tools are `status`, `task_new`, `task_show`, `approve`, `task_send`, `task_cancel`,
+`complete`, `task_remove`, `watch`, `project_list` and `project_add`. Each takes the project it
+means by name, by absolute directory, or by a path written from the home directory - there is no
+shell on this side to expand a `~`, so the tool does it, the way the machine expands one in every
+path a person writes by hand. A project that is not on `server.projects` is refused with the list
+it checked - the caller has no shell to run `project list` in. Each answers in
+prose a person can read on a phone, with the outcome of a completion in its first line, and a
+`watch` that reaches its timeout says the ticket is still running rather than that anything
+failed. What is not there is deliberate: `task rename` needs a terminal, and `project solo` and
+`project remove` move the machine under a person who is not standing at one.
+
 ## Building and testing without writing to the tree
 
 Whether your run can write here depends on which agent you are, so check before you rely

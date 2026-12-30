@@ -22,15 +22,52 @@
 # setting was written to remove. Each project names its own; one that does not is marked
 # invalid and claims nothing.
 #
-# Six settings here are the machine's because a process can only have one of them — a
+# Eight settings here are the machine's because a process can only have one of them — a
 # project's file that names any of them is refused rather than ignored: `server.port`,
-# `server.projects`, `server.projectsRoots`, `agent.max`, `agent.showEvents`,
-# `mailbox.poll`.
+# `server.operatorPort`, `server.operatorTokenFile`, `server.projects`,
+# `server.projectsRoots`, `agent.max`, `agent.showEvents`, `mailbox.poll`.
 
 server:
   # The one port every container on this machine reaches its own server on, through
   # host.docker.internal. Restart to change: it is a bound socket.
   port: 8765
+
+  # The second door: the MCP endpoint a person's own client connects to, so the machine can
+  # be worked from a chat instead of a shell. Unset on both settings means no such listener,
+  # and the command line stays the only way in.
+  #
+  # It is a port of its own rather than `mcp` on the first one because the two servers prove
+  # who they are talking to in different ways — a run by its run id, a person by a bearer
+  # token — and one mux cannot require each request to carry one of two proofs. The run-facing
+  # port offers the single tool a run has (`SubmitResults`) to anything that presents a run id;
+  # the two listeners are separate, and the first offers nothing the second has.
+  #
+  # Restart to change: it is a bound socket. A reload says so rather than leaving a server
+  # running a port its file no longer names.
+  operatorPort: 8766
+
+  # The file holding the one bearer token this endpoint accepts: a single line of secret,
+  # mode `0600`, absolute. It is read on every request, so rewriting the file rotates the key
+  # and replacing it revokes the old one without a restart — which is the reason the secret
+  # lives in a file rather than in this config, where `status -all` and a project's own layer
+  # would both be in a position to repeat it.
+  #
+  # Required when `operatorPort` is set, and refused with anything else: a file that is not
+  # there, one readable by anyone but its owner, a path relative to nowhere (this file has no
+  # directory of its own to measure from), and a path inside a directory a run can reach —
+  # every project in `projects`, the worktrees, the logs and `docker.agentDir` — because a
+  # mount a run can read is not a place to keep a secret from it. Neither the token's value
+  # nor the file's path is ever handed to a run: they are stripped from every project's
+  # config before a run is planned from it.
+  #
+  # Make one with:
+  #   install -m 600 /dev/null ~/.config/orc.ai/operator.token && \
+  #     head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > ~/.config/orc.ai/operator.token
+  #
+  # A refused request — no token, the wrong token, a token the file no longer holds — is
+  # answered with the same bytes every time, so an outsider cannot learn which of the three
+  # it was by asking.
+  operatorTokenFile: ~/.config/orc.ai/operator.token
 
   # The projects this server watches, as absolute paths. `orc.ai project add <path>` edits
   # this list, `orc.ai project list` reads it, and `serve` says which list it came up on.
